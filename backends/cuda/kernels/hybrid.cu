@@ -11,42 +11,47 @@
 #include <stdexcept>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/expert_base.cuh"
 
 namespace flyx::cuda {
 namespace {
+
+// Where the CPU reads expert e of `m`, whose rows are of K values in the mailbox's type dtype.
+__device__ HybridPlanes host_planes(const ExpertMat& m, int dtype, int K, int e) {
+  const uint8_t* const codes = m.blk.data ? m.blk.data : reinterpret_cast<const uint8_t*>(m.w);
+  const auto p = expert_planes(m.table, e, codes, reinterpret_cast<const uint8_t*>(m.blk.scales), m.rs);
+  const size_t row = size_t(p.at) * m.N;
+  return {uint64_t(uintptr_t(p.codes + row * cold_row_payload_bytes(dtype, K))),
+          uint64_t(uintptr_t(p.scales + row * cold_row_scale_bytes(dtype, K))), p.gain()};
+}
 
 // One block.  The candidates are the round's host experts whose gate|up the CPU can read (cpu_ok), each by its first
 // pair.  Offer up to kHybridMaxJobs to the split policy, fewest rows first (ties: first in the round), and none
 // while the mailbox's last generation is unanswered.  The CPU's pairs leave the GPU's ids (-1)
 // and take places in `out` job after job, each job's pairs in round order.
-__global__ void __launch_bounds__(kHybridPublishPairs) k_hybrid_publish(HybridPublish a) {
-  __shared__ int s_slot[kHybridPublishPairs], s_first[kHybridPublishPairs], s_rows[kHybridPublishPairs];
-  __shared__ int s_rank[kHybridPublishPairs], s_within[kHybridPublishPairs];
+__global__ void __launch_bounds__(kHybridPublishPairs) k_hybrid_publish(HybridPublish a, HybridWork w) {
+  __shared__ int s_slot[kHybridPublishPairs], s_rows[kHybridPublishPairs], s_rank[kHybridPublishPairs];
   __shared__ int s_take, s_job_rows[kHybridMaxJobs], s_offset[kHybridMaxJobs + 1];
   const int M = a.rows * a.top_k, t = int(threadIdx.x);
-  for (int p = t; p < M; p += blockDim.x) s_slot[p] = a.slots[p];
-  __syncthreads();
-  for (int p = t; p < M; p += blockDim.x) {
-    const int e = s_slot[p];
-    int first = p, rows = 0, within = 0;
+  // One pair per thread. A cache hit needs its id back, not a count of its other routes.
+  const int slot = t < M ? a.slots[t] : -1;
+  s_slot[t] = slot;
+  const bool eligible = unsigned(slot) < unsigned(a.gate_up.n_experts) && a.cpu_ok[slot];
+  if (t == 0 && !a.cache_busy) a.visit->timing.start = 0;  // discard an abandoned cache plan
+  const int cold_pairs = __syncthreads_count(eligible);
+  int first = t, rows = 0, within = 0;
+  // Only the priced non-cache split needs the number of distinct hot experts.
+  if (eligible || (cold_pairs && t < M && a.split.gpu_read_ns)) {
     for (int q = 0; q < M; ++q)
-      if (s_slot[q] == e) {
+      if (s_slot[q] == slot) {
         first = min(first, q);
         ++rows;
-        within += q < p;
+        within += q < t;
       }
-    s_first[p] = first;
-    s_rows[p] = rows;
-    s_within[p] = within;
   }
-  __syncthreads();
-  auto candidate = [&](int p) {
-    const int e = s_slot[p];
-    return s_first[p] == p && unsigned(e) < unsigned(a.experts) && a.cpu_ok[e];
-  };
-  const int n = __syncthreads_count(t < M && candidate(t));
+  s_rows[t] = eligible && first == t ? rows : 0;
+  const int n = __syncthreads_count(s_rows[t] != 0);
   if (t == 0) {
-    if (!a.cache_busy) a.visit->timing.start = 0;  // an abandoned cache plan cannot time a different visit
     // Read the host ticket only if the visit has work for the CPU.
     int take = min(n, kHybridMaxJobs);
     if (take > 0 && (a.box->ticket & ~kHybridRefused) != a.visit->gen) take = 0;
@@ -54,22 +59,25 @@ __global__ void __launch_bounds__(kHybridPublishPairs) k_hybrid_publish(HybridPu
   }
   __syncthreads();
   int take = s_take;
-  for (int p = t; p < M; p += blockDim.x) {
-    int rank = -1;
-    if (take && candidate(p)) {
-      rank = 0;
-      for (int q = 0; q < M; ++q)
-        if (q != p && candidate(q) && (s_rows[q] < s_rows[p] || (s_rows[q] == s_rows[p] && q < p))) ++rank;
-      if (rank >= take) rank = -1;
-    }
-    s_rank[p] = rank;
+  if (!take) {
+    if (t < M) a.ids_out[t] = slot;
+    if (t == 0) a.visit->count = 0;
+    return;
   }
+  int rank = -1;
+  if (s_rows[t]) {
+    rank = 0;
+    for (int q = 0; q < M; ++q)
+      if (s_rows[q] && (s_rows[q] < rows || (s_rows[q] == rows && q < t))) ++rank;
+    if (rank < take)
+      s_job_rows[rank] = rows;
+    else
+      rank = -1;
+  }
+  s_rank[t] = rank;
   __syncthreads();
-  if (t < M && s_rank[t] >= 0) s_job_rows[s_rank[t]] = s_rows[t];
-  __syncthreads();
-  if (a.split.gpu_read_ns && take) {
-    const int distinct = __syncthreads_count(t < M && s_first[t] == t);
-    const int cold_pairs = __syncthreads_count(t < M && unsigned(s_slot[t]) < unsigned(a.experts) && a.cpu_ok[s_slot[t]]);
+  if (a.split.gpu_read_ns) {
+    const int distinct = __syncthreads_count(t < M && first == t);
     if (t == 0)
       s_take = cold_split::choose(a.split, a.rows, distinct - n, M - cold_pairs, n, cold_pairs, s_job_rows, take);
     __syncthreads();
@@ -83,74 +91,20 @@ __global__ void __launch_bounds__(kHybridPublishPairs) k_hybrid_publish(HybridPu
   }
   __syncthreads();
   HybridMailbox* box = a.box;
-  for (int p = t; p < M; p += blockDim.x) {
-    const int job = s_rank[s_first[p]];
-    a.ids_out[p] = job >= 0 ? -1 : s_slot[p];
-    if (job < 0) continue;
-    const int q = s_offset[job] + s_within[p];
+  const int job = s_rank[first];
+  if (t < M) a.ids_out[t] = job >= 0 ? -1 : slot;
+  if (job >= 0) {
+    const int p = t;
+    const int q = s_offset[job] + within;
     a.visit->pair[q] = p;
     a.visit->slot[q] = s_slot[p];
-    box->job[job].x_rows[s_within[p]] = p / a.top_k;
-    box->job[job].out_rows[s_within[p]] = q;
-    if (s_first[p] == p) {
+    box->job[job].x_rows[within] = p / a.top_k;
+    box->job[job].out_rows[within] = q;
+    if (first == p) {
       const int e = s_slot[p];
-      if (a.paged_group_hosts && a.paged_group_experts > 0) {
-        const int g = e / a.paged_group_experts;
-        const int in_g = e - g * a.paged_group_experts;
-        const uint8_t* base = a.paged_group_hosts[g];
-        box->job[job].payload = uint64_t(uintptr_t(base + a.paged_gu_data_off + size_t(in_g) * a.expert_payload));
-        box->job[job].scales = uint64_t(uintptr_t(base + a.paged_gu_scales_off + size_t(in_g) * a.expert_scales));
-        box->job[job].gain = a.paged_gu_has_rs ? reinterpret_cast<const float*>(base + a.paged_gu_rs_off)[in_g] : 1.f;
-        if (a.up_dtype) {
-          box->job[job].up_payload =
-              uint64_t(uintptr_t(base + a.paged_up_data_off + size_t(in_g) * a.up_expert_payload));
-          box->job[job].up_scales =
-              uint64_t(uintptr_t(base + a.paged_up_scales_off + size_t(in_g) * a.up_expert_scales));
-          box->job[job].up_gain =
-              a.paged_up_has_rs ? reinterpret_cast<const float*>(base + a.paged_up_rs_off)[in_g] : 1.f;
-        } else {
-          box->job[job].up_payload = 0;
-          box->job[job].up_scales = 0;
-          box->job[job].up_gain = 1.f;
-        }
-        if (a.down_dtype) {
-          box->job[job].down_payload =
-              uint64_t(uintptr_t(base + a.paged_dn_data_off + size_t(in_g) * a.down_expert_payload));
-          box->job[job].down_scales =
-              uint64_t(uintptr_t(base + a.paged_dn_scales_off + size_t(in_g) * a.down_expert_scales));
-          box->job[job].down_gain =
-              a.paged_dn_has_rs ? reinterpret_cast<const float*>(base + a.paged_dn_rs_off)[in_g] : 1.f;
-        } else {
-          box->job[job].down_payload = 0;
-          box->job[job].down_scales = 0;
-          box->job[job].down_gain = 1.f;
-        }
-      } else {
-        box->job[job].payload = uint64_t(uintptr_t(a.payload + size_t(e) * a.expert_payload));
-        box->job[job].scales =
-            uint64_t(uintptr_t(static_cast<const uint8_t*>(a.scales) + size_t(e) * a.expert_scales));
-        box->job[job].gain = a.gains ? a.gains[e] : 1.f;
-        if (a.up_dtype) {
-          box->job[job].up_payload = uint64_t(uintptr_t(a.up_payload + size_t(e) * a.up_expert_payload));
-          box->job[job].up_scales =
-              uint64_t(uintptr_t(static_cast<const uint8_t*>(a.up_scales) + size_t(e) * a.up_expert_scales));
-          box->job[job].up_gain = a.up_gains ? a.up_gains[e] : 1.f;
-        } else {
-          box->job[job].up_payload = 0;
-          box->job[job].up_scales = 0;
-          box->job[job].up_gain = 1.f;
-        }
-        if (a.down_dtype) {
-          box->job[job].down_payload = uint64_t(uintptr_t(a.down_payload + size_t(e) * a.down_expert_payload));
-          box->job[job].down_scales =
-              uint64_t(uintptr_t(static_cast<const uint8_t*>(a.down_scales) + size_t(e) * a.down_expert_scales));
-          box->job[job].down_gain = a.down_gains ? a.down_gains[e] : 1.f;
-        } else {
-          box->job[job].down_payload = 0;
-          box->job[job].down_scales = 0;
-          box->job[job].down_gain = 1.f;
-        }
-      }
+      box->job[job].gate_up = host_planes(a.gate_up, w.dtype, w.K, e);
+      box->job[job].up = w.up_dtype ? host_planes(a.up, w.up_dtype, w.K, e) : HybridPlanes{};
+      box->job[job].down = w.down_dtype ? host_planes(a.down, w.down_dtype, w.I, e) : HybridPlanes{};
       box->job[job].rows = s_rows[p];
     }
   }
@@ -159,22 +113,22 @@ __global__ void __launch_bounds__(kHybridPublishPairs) k_hybrid_publish(HybridPu
     return;
   }
   // The round's inputs (8-bit with their groups' scales, or float32), then the visit's shape.
-  if (a.xf) {
-    const int xv = a.rows * a.K / 4;
-    const float4* xs = reinterpret_cast<const float4*>(a.xf);
+  if (a.in.x) {
+    const int xv = a.rows * w.K / 4;
+    const float4* xs = reinterpret_cast<const float4*>(a.in.x);
     float4* xd = reinterpret_cast<float4*>(box->x());
     for (int i = t; i < xv; i += blockDim.x) xd[i] = xs[i];
   } else {
-    const int xv = a.rows * a.K / 16, dv = a.rows * (a.K / 32);
-    const uint4* xs = reinterpret_cast<const uint4*>(a.q8_a);
+    const int xv = a.rows * w.K / 16, dv = a.rows * (w.K / 32);
+    const uint4* xs = reinterpret_cast<const uint4*>(a.in.q8_a);
     uint4* xd = reinterpret_cast<uint4*>(box->x());
     for (int i = t; i < xv; i += blockDim.x) xd[i] = xs[i];
     float* dd = box->dx();
-    for (int i = t; i < dv; i += blockDim.x) dd[i] = a.q8_d[i];
-    if (a.down_dtype && a.q8_s) {
-      const int sv = a.rows * (a.K / 16);
+    for (int i = t; i < dv; i += blockDim.x) dd[i] = a.in.q8_d[i];
+    if (a.in.q8_s) {
+      const int sv = a.rows * (w.K / 16);
       float* sd = box->ds();
-      for (int i = t; i < sv; i += blockDim.x) sd[i] = a.q8_s[i];
+      for (int i = t; i < sv; i += blockDim.x) sd[i] = a.in.q8_s[i];
     }
   }
   if (t == 0) {
@@ -182,20 +136,10 @@ __global__ void __launch_bounds__(kHybridPublishPairs) k_hybrid_publish(HybridPu
     // this layer (even by another sequence) must not recycle them until the CPU replies.
     box->cache_busy = a.cache_busy;
     if (a.cache_busy) *a.cache_busy = 1;
-    box->dtype = a.dtype;
-    box->up_dtype = a.up_dtype;
-    box->K = a.K;
-    box->N = a.N;
+    static_cast<HybridWork&>(*box) = w;
     box->jobs = take;
     box->active_rows = a.rows;
     box->work_kind = 0;
-    box->down_dtype = a.down_dtype;
-    box->down_N = a.down_N;
-    box->I = a.I;
-    box->situ_beta = a.situ_beta;
-    box->situ_linear_beta = a.situ_linear_beta;
-    box->gateless = a.gateless;
-    box->act_limit = a.act_limit;
   }
   __threadfence_system();  // every thread's writes reach the host before the doorbell
   __syncthreads();
@@ -244,22 +188,26 @@ __global__ void k_hybrid_wait(HybridMailbox* box, HybridVisit* visit, unsigned l
 }
 }  // namespace
 
-void hybrid_publish(const HybridPublish& a, cudaStream_t st) {
-  const int align = cold_split_block_align(a.dtype);
-  const int up_align = a.up_dtype ? cold_split_block_align(a.up_dtype) : align;
-  const int down_align = a.down_dtype ? cold_split_block_align(a.down_dtype) : 1;
-  if (a.rows < 1 || a.rows > kHybridMaxRows || a.rows * a.top_k > kHybridPublishPairs || align <= 0 || a.K <= 0 ||
-      a.K % align || a.K > kColdSplitMaxK || a.K > int(a.box_K) || a.N <= 0 || a.N > int(a.box_N) ||
-      (a.up_dtype && (up_align <= 0 || a.K % up_align || a.N % 2 != 0 ||
-                      !cold_hybrid_same_inputs(a.dtype, a.up_dtype))) ||
-      (a.down_dtype &&
-       (!cold_hybrid_whole_pair(a.dtype, a.down_dtype) || a.I <= 0 || a.I > kColdSplitMaxK ||
-        (a.gateless ? 1 : 2) * a.I != a.N || down_align <= 0 || a.I % down_align || a.down_N <= 0 ||
-        a.down_N > int(a.box_N))) ||
-      (a.gateless && !cold_hybrid_gateless(a.dtype, a.up_dtype, a.down_dtype, a.act_limit)) ||
-      (cold_split_f32_input(a.dtype) && !a.xf))
+void hybrid_publish(HybridPublish a, cudaStream_t st) {
+  HybridWork w;
+  w.dtype = hybrid_dtype(a.gate_up), w.K = a.K, w.N = a.gate_up.N;
+  if (a.up.n_experts) w.up_dtype = hybrid_dtype(a.up), w.N *= 2;
+  w.gateless = a.act.kind == FLYX_MOE_RELU2, w.act_limit = moe_relu2_limit(a.act);
+  w.situ_beta = moe_situ_beta(a.act), w.situ_linear_beta = moe_situ_linear_beta(a.act);
+  const bool f32 = cold_split_f32_input(w.dtype);
+  // The sums are for a late visit, whose gate|up the GPU computes from the mailbox's rows (the CPU adds up its own).
+  bool sums = false;
+  if (a.down.n_experts) {
+    w.down_dtype = hybrid_dtype(a.down), w.down_N = a.down.N, w.I = w.gateless ? w.N : w.N / 2;
+    sums = !f32 && (moe_q8_mins(a.gate_up) || (a.up.n_experts && moe_q8_mins(a.up)));
+  }
+  a.in = f32 ? HybridRows{a.in.x} : HybridRows{nullptr, a.in.q8_a, a.in.q8_d, sums ? a.in.q8_s : nullptr};
+  if (a.rows < 1 || a.rows > kHybridMaxRows || a.rows * a.top_k > kHybridPublishPairs ||
+      !(f32 ? a.in.x != nullptr : a.in.q8_a && a.in.q8_d && (a.in.q8_s || !sums)) ||
+      (w.down_dtype && !w.gateless && !moe_act_base(a.act)) || !hybrid_work_fits(w, a.box->K_max, a.box->N_max))
     throw std::logic_error("hybrid_publish: a round the mailbox does not take");
-  k_hybrid_publish<<<1, kHybridPublishPairs, 0, st>>>(a);
+  for (ExpertMat* m : {&a.gate_up, &a.up, &a.down}) *m = nvfp4_q8_view(*m);
+  k_hybrid_publish<<<1, kHybridPublishPairs, 0, st>>>(a, w);
 }
 
 void hybrid_wait(HybridMailbox* box, HybridVisit* visit, int wait_us, cudaStream_t st) {

@@ -2,6 +2,7 @@
 #include "backends/cuda/runtime/paged/expert_cache.h"
 
 #include "backends/cuda/runtime/paged/weight_publish.h"
+#include "backends/cuda/runtime/side_stream.h"
 
 #include <algorithm>
 #include <cstring>
@@ -51,7 +52,7 @@ Image image_of(uint8_t* base, const ExpertCache& c) {
 size_t due_at(int experts) { return aligned(size_t(experts) * sizeof(int32_t)); }
 size_t layer_image_bytes(int experts) { return due_at(experts) + aligned(size_t(experts) * sizeof(uint32_t)); }
 
-// Room for evictions in one pass. Fills into vacant slots need no staging.
+// Room for evictions in one batch of layer visits. Fills into vacant slots need no staging.
 // Three for every two layers: docs/design/weight-offload.md, "Why these defaults".
 int room_experts(const ExpertCache& c) { return std::max(8, int(c.layers.size()) * 3 / 2); }
 
@@ -67,34 +68,12 @@ bool swappable(const ExpertLayer& el) {
   return true;
 }
 
-// Whether decode rounds read this matrix's experts (inputs of K) through the layer's group tables (moe_layer): the
-// blocks' rounds on 8-bit inputs, MXFP4's on bf16 ones, NVFP4's, and bf16 rows' rounds.  Any other round reads each
-// group at its own address (paged_groups), where a cached layer's experts are not.
-bool rounds_read_tables(const ExpertMatFormat& w, int K, bool biased, const Launch& round) {
-  if (w.planes.blk_data) {
-    if (w.mat.blk.mxfp8) return false;
-    return w.mat.blk.bf16 ? w.mat.blk.dtype == FLYX_DT_GGML_MXFP4 : w.mat.blk.q8;
-  }
-  if (w.planes.w) return true;
-  if (!w.planes.q) return false;
-  return moe_nvfp4_rounds_kind(round, 1) == kNvfp4RoundsQ8 ? K % 32 == 0 : !biased && K % 64 == 0;
-}
-
-bool rounds_read_tables(const flyx_bmodel* m, const MoeBlock& moe) {
-  Launch round{};
-  round.opt = &m->opt.kernels;
-  round.round_rows = true;
-  const bool biased = moe.act.bias || moe.down_b;
-  const std::vector<ExpertMatFormat> mats = expert_formats(moe);  // gate|up (or the gate), down, the up stored apart
-  for (size_t i = 0; i < mats.size(); ++i)
-    if (!rounds_read_tables(mats[i], i == 1 ? moe.inter : moe.expert_in(), biased, round)) return false;
-  return !moe.lora && round.opt->moe_tables;
-}
-
+// Whether rounds may move the layer's experts, which every GEMM finds through its table: one with adapters keeps them
+// where the plan put them.
 bool layer_takes_cache(const flyx_bmodel* m, const ExpertLayer& el) {
   return std::all_of(el.moe_blocks.begin(), el.moe_blocks.end(), [&](int b) {
     const auto& moe = std::get<MoeBlock>(m->blocks[size_t(b)]);
-    return moe.paged_group_bases_dev && moe.paged_group_experts == 1 && rounds_read_tables(m, moe);
+    return moe.paged_group_bases_dev && moe.paged_group_experts == 1 && !moe.lora;
   });
 }
 
@@ -164,8 +143,8 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
         t.cpu_busy = busy++;
       }
       t.due = reinterpret_cast<uint32_t*>(device + l.image_at + due_at(el.n_experts));
-      mirror.layers[at] = {reinterpret_cast<int32_t*>(device + l.image_at), t.due, el.dev_bases, el.dev_hosts,
-                           el.dev_resident};
+      mirror.layers[at] = {reinterpret_cast<int32_t*>(device + l.image_at), t.due, el.dev_bases.get(),
+                           el.dev_hosts.get(), el.dev_resident.get()};
       t.head = im.head;
       t.slot_expert = im.slot_expert;
       t.slot_used = im.slot_used;
@@ -179,7 +158,7 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
       t.most_slots = cache.most_slots;
       t.room_experts = room_count;
       t.bytes = cache.bytes;
-      t.ahead = el.layout.dn_data_off;
+      t.ahead = el.layout.down.at.data_off;
       l.prompt_seen.assign(size_t(el.n_experts), 0);
     }
   }
@@ -222,9 +201,7 @@ bool seed_expert_cache_layer(WeightPublish& pub, size_t li) {
     st.hist_cached_for_gather = fetch_route_histograms(st);
     ++c.route_reads;
   }
-  const uint32_t* prompt = nullptr;
-  if (st.hist_cached_for_gather && st.host_hist_pinned.data && li < st.hist_offsets.size() && el.route_histogram)
-    prompt = st.host_hist_pinned.data + st.hist_offsets[li];
+  const uint32_t* const prompt = st.hist_cached_for_gather ? st.route_counts(li) : nullptr;
   std::unordered_map<int, uint32_t> used;  // by object
   for (const ExpertCache::Slot& s : cache.last_slots)
     if (!s.vacant && s.name.layer == l.tables.layer) used[s.tid] = s.used;
@@ -371,14 +348,14 @@ void sync_expert_cache(flyx_bmodel* m) {
   ExpertCacheState& c = st.expert_cache;
   std::lock_guard<std::mutex> lock(c.mu);
   PagedRuntime& rt = *m->paged;
-  rt.drain_evictions();  // (an eviction in flight names its object by id)
+  rt.evictions().drain();  // (an eviction in flight names its object by id)
   (void)rt.lanes().d2h([&](cudaStream_t s) {
     CK(cudaStreamWaitEvent(s, c.turn, 0));  // (the last turn's end)
     settle_moves(c, s);
     copy_on_stream(c.host, c.device, c.image_bytes, cudaMemcpyDeviceToHost, s);
     for (size_t li = 0; li < c.layers.size(); ++li)
       if (c.layers[li].live)
-        copy_on_stream(c.places + li * kExpertCacheExperts, st.expert_layers[li].dev_hosts,
+        copy_on_stream(c.places + li * kExpertCacheExperts, st.expert_layers[li].dev_hosts.get(),
                        size_t(st.expert_layers[li].n_experts) * sizeof(const uint8_t*), cudaMemcpyDeviceToHost, s);
   });
   rt.lanes().sync(FenceStream::kD2H);
@@ -457,7 +434,7 @@ void read_expert_cache_stats(const flyx_bmodel* m, flyx_expert_cache_stats* out)
   out->enabled = m->opt.expert_cache &&
                  std::any_of(m->blocks.begin(), m->blocks.end(), [&](const auto& b) {
                    const auto* moe = std::get_if<MoeBlock>(&b);
-                   return moe && moe->n_experts > 1 && rounds_read_tables(m, *moe);
+                   return moe && moe->n_experts > 1 && !moe->lora;
                  });
   if (!m->paged_weights) return;
   const ExpertCacheState& c = m->paged_weights->expert_cache;
@@ -528,8 +505,8 @@ void ExpertCacheTurn::recover(const SideStream& in, const SideStream& out) {
   c_->needs_sync = true;
   for (const SideStream* side : {&in, &out}) {
     if (!side->st) continue;
-    CK(cudaEventRecord(side->join, side->st));
-    CK(cudaStreamWaitEvent(st_, side->join, 0));
+    end_side(*side);
+    join_side(*side, st_);
   }
   settle_moves(*c_, st_);
   CK(cudaGetLastError());

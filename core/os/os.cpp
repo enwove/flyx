@@ -5,6 +5,9 @@
 #include <chrono>
 #include <cstring>
 
+#include "core/os/env.h"
+#include "core/os/os_shared.h"
+
 namespace flyx::os {
 namespace {
 
@@ -39,6 +42,49 @@ MemoryOverride& memory_override() {
 std::atomic<NowMsFn> g_now_ms_override{nullptr};
 
 }  // namespace
+
+std::string find_executable(const std::string& name) {
+  return find_executable_in(name, executable_dir(), getenv_str(env::kPath));
+}
+
+std::string first_in_dirs(std::string_view sibling_dir, std::string_view path_env, char separator,
+                          const std::function<std::string(std::string_view dir)>& in_dir) {
+  if (std::string hit = in_dir(sibling_dir); !hit.empty()) return hit;
+  for (;;) {
+    const size_t sep = path_env.find(separator);
+    if (std::string hit = in_dir(path_env.substr(0, sep)); !hit.empty()) return hit;
+    if (sep == std::string_view::npos) return {};
+    path_env.remove_prefix(sep + 1);
+  }
+}
+
+void CapturedLines::set_sink(Sink sink) {
+  std::lock_guard<std::mutex> lock(mu_);
+  sink_ = std::move(sink);
+}
+
+void CapturedLines::feed(const char* bytes, size_t n) {
+  for (const char c : std::string_view(bytes, n)) {
+    if (c == '\n')
+      deliver();
+    else if (c != '\r')
+      line_ += c;
+  }
+}
+
+void CapturedLines::finish() {
+  if (!line_.empty()) deliver();
+}
+
+void CapturedLines::deliver() {
+  Sink sink;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    sink = sink_;
+  }
+  if (sink) sink(line_);
+  line_.clear();
+}
 
 DirectFile::~DirectFile() { close(); }
 

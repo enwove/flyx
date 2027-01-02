@@ -468,6 +468,16 @@ struct TinyVlm {
     desc = {kH, kV, int32_t(weights.size()), int32_t(states.size()), int32_t(blocks.size()),
             weights.data(), states.data(), blocks.data()};
   }
+
+  // A pass of the text model: its layers, the MTP drafter's context, the last row's head.
+  std::vector<flyx_node> prefill_program() const {
+    std::vector<flyx_node> nodes = {{FLYX_NODE_RUN, 0, 0, 0}};
+    if (has_gdn) nodes.push_back({FLYX_NODE_RUN, 11, 0, 0});
+    nodes.insert(nodes.end(), {{FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0}});
+    if (attn2 >= 0) nodes.push_back({FLYX_NODE_RUN, attn2, 0, 0});
+    nodes.insert(nodes.end(), {{FLYX_NODE_CONTEXT, 6, 0, 0}, {FLYX_NODE_RUN, 3, 1, 0}});
+    return nodes;
+  }
 };
 
 }  // namespace flyx::test

@@ -132,7 +132,7 @@ ResourceManifest pass_manifest(const Fixture& f, int64_t pos, int rows, int keep
     s.uses.push_back(StepUse{rows_id, 0, rb, Access::read_write, rb});
     const int w = v == 0 ? x : extra[size_t(v - 1)];
     s.uses.push_back(StepUse{w, 0, m.objects[size_t(w)].bytes, Access::read});
-    s.workspace_carry_bytes = uint64_t(rows) * kWsPerRow;
+    s.workspace_bytes = uint64_t(rows) * kWsPerRow;
     m.steps.push_back(std::move(s));
   }
   ResourceStep h = step(StepKind::head, -1);
@@ -259,7 +259,6 @@ struct PricingFactory {
     pi.estimate_step_work = [fx](const ResourceManifest& pm, int s, int rows, int64_t) {
       return work_of(fx, pm, s, rows);
     };
-    pi.contract.phase = 0;  // every class, no VMM, 2 MiB granule, lent rows in the arena: the solve's options
     pi.budget_for_shape = budget_for_shape;
     pi.budgets = budgets;
     pi.move_in_source = [](const ResourceManifest& pm) { return from_nothing(pm); };

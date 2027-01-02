@@ -275,98 +275,6 @@ std::string declared_activations(const ModelFile& file) {
   return q.contains("activations") && q.at("activations").is_string() ? q.at("activations").get<std::string>() : "";
 }
 
-bool is_lora_companion(const ModelFile& file, int i) {
-  return file.companion_role(i) == ModelFile::CompanionRole::Lora;
-}
-
-CompanionLora find_lora(const ModelFile& file, const std::set<std::string>& linears, int layers) {
-  CompanionLora l;
-  for (int i = 0; i < file.companions(); ++i) {
-    if (!is_lora_companion(file, i)) continue;
-    if (l) throw std::runtime_error("more than one LoRA adapter (--lora): one is run");
-    const nlohmann::json& d = file.header().at("companions").at(size_t(i)).at("lora");
-    l.companion = i;
-    l.rank = d.at("rank").get<int>();
-    l.scale = d.at("scale").get<float>();
-    l.layers = d.at("layers").get<int>();
-    l.packed = d.value("packed", false);
-    if (d.value("layout", "") != "hf") throw std::runtime_error("lora: an adapter in a row order other than hf's");
-    if (d.contains("modules") && !d.at("modules").is_null()) {
-      const nlohmann::json& mods = d.at("modules");
-      if (!mods.is_object()) throw std::runtime_error("lora: modules must be a JSON object");
-      for (auto it = mods.begin(); it != mods.end(); ++it) {
-        if (!it.value().is_object()) throw std::runtime_error("lora: module entry must be a JSON object");
-        const int r = it.value().at("rank").get<int>();
-        const int r8 = it.value().value("rank8", 0);
-        const float sc = it.value().at("scale").get<float>();
-        if (!l.packed && r8 != 0)
-          throw std::runtime_error("lora: module " + it.key() + " has rank8 without packed format");
-        if (r < 1 || r8 < 0 || r + r8 > kMaxHeadDim || !std::isfinite(sc) || sc == 0.f)
-          throw std::runtime_error("lora: module " + it.key() + " has rank " + std::to_string(r) + ", rank8 " +
-                                   std::to_string(r8) + ", scale " + std::to_string(sc) + " (total rank 1 to " +
-                                   std::to_string(kMaxHeadDim) + ", a finite scale other than 0)");
-        l.modules.emplace(it.key(), CompanionLora::Entry{r, r8, sc});
-      }
-    }
-    const bool global_ok = l.rank >= 1 && l.rank <= kMaxHeadDim && std::isfinite(l.scale) && l.scale != 0.f;
-    const bool override_ok = !l.modules.empty() && l.rank >= 0 && l.rank <= kMaxHeadDim && std::isfinite(l.scale);
-    if (!global_ok && !override_ok)
-      throw std::runtime_error("lora: rank " + std::to_string(l.rank) + ", scale " + std::to_string(l.scale) +
-                               " (a rank of 1 to " + std::to_string(kMaxHeadDim) + ", a finite scale other than 0)");
-    if (l.layers > layers)
-      throw std::runtime_error("lora: adapters on " + std::to_string(l.layers) + " layers, the model has " +
-                               std::to_string(layers));
-    for (const auto& n : d.at("linears")) {
-      const std::string s = n.get<std::string>();
-      if (!linears.count(s)) throw std::runtime_error("lora: an adapter on " + s + ", a linear this model does not have");
-    }
-  }
-  return l;
-}
-
-flyx_lora Tables::lora(const CompanionLora& l, const std::string& name, std::vector<int64_t> a_shape,
-                       std::vector<int64_t> b_shape) {
-  if (!l) return flyx_lora{-1, -1, 0, l.scale, -1, -1, 0, 0};
-  const std::string c = ModelFile::companion_name(l.companion, name);
-  if (!has(c + ".lora_a")) return flyx_lora{-1, -1, 0, l.scale, -1, -1, 0, 0};
-  const auto [r, r8, sc] = l.for_linear(name);
-  if (r < 1 || r8 < 0 || r + r8 > kMaxHeadDim || !std::isfinite(sc) || sc == 0.f)
-    throw std::runtime_error(name + ": invalid adapter rank " + std::to_string(r) + " (rank8 " + std::to_string(r8) +
-                             ") or scale " + std::to_string(sc));
-  if (l.packed) {
-    if (a_shape.size() != 2 || b_shape.size() != 2)
-      throw std::runtime_error(name + ": packed LoRA adapters support 2D linears only");
-    const int64_t in_dim = a_shape[1], out_dim = b_shape[1];
-    const int wa = weight(c + ".lora_a", std::move(a_shape));
-    const int wb = weight(c + ".lora_b", std::move(b_shape));
-    const int dta = weights[size_t(wa)].t->dtype, dtb = weights[size_t(wb)].t->dtype;
-    if (!flyx_dtype_is_lora_packed(dta) || dta != dtb)
-      throw std::runtime_error(std::string(weights[size_t(wa)].t->name) +
-                               ": packed adapter must use matching FLYX_DT_LORA_Q4_64 or FLYX_DT_LORA_Q8_64");
-    int wa8 = -1, wb8 = -1;
-    if (r8 > 0) {
-      if (dta != FLYX_DT_LORA_Q4_64)
-        throw std::runtime_error(name + ": rank8 anchor requires 4-bit primary adapter");
-      wa8 = weight(c + ".lora_a8", {r8, in_dim});
-      wb8 = weight(c + ".lora_b8", {r8, out_dim});
-      if (weights[size_t(wa8)].t->dtype != FLYX_DT_LORA_Q8_64 ||
-          weights[size_t(wb8)].t->dtype != FLYX_DT_LORA_Q8_64)
-        throw std::runtime_error(name + ": anchor adapter must use FLYX_DT_LORA_Q8_64");
-    } else if (has(c + ".lora_a8") || has(c + ".lora_b8")) {
-      throw std::runtime_error(name + ": unexpected .lora_a8 / .lora_b8 with rank8 == 0");
-    }
-    return flyx_lora{wa, wb, r, sc, wa8, wb8, r8, 0};
-  }
-  const flyx_lora a{weight(c + ".lora_a", std::move(a_shape)), weight(c + ".lora_b", std::move(b_shape)), r, sc,
-                    -1, -1, 0, 0};
-  for (int w : {a.a, a.b}) {
-    const int dt = weights[size_t(w)].t->dtype;
-    if (dt != FLYX_DT_BF16 && dt != FLYX_DT_F16 && dt != FLYX_DT_F32)
-      throw std::runtime_error(std::string(weights[size_t(w)].t->name) + ": an adapter that is not bf16, f16 or f32");
-  }
-  return a;
-}
-
 void Tables::add_f32(const std::string& name, std::vector<float> values) {
   if (has(name)) throw std::runtime_error(name + ": the model names a tensor of its own that it already has");
   const std::vector<float>& kept = owned_.emplace_back(std::move(values));
@@ -597,7 +505,7 @@ int Tables::attn_block(const std::string& prefix, const AttnBlockSpec& s, const 
   a.k = shared ? -1 : weight(n(prefix + "attn.k"), {kv, H});
   a.v = shared || s.v_from_k ? -1 : weight(n(prefix + "attn.v"), {kv, H});
   a.o = weight(n(prefix + "attn.o"), {H, q});
-  a.q_norm = a.k_norm = flyx_norm{-1, 0, 0.0, 0.0};  // none: the heads go to the rotary as projected (backend_abi.h)
+  a.q_norm = a.k_norm = kNoNorm;  // the heads go to the rotary as projected (backend_abi.h)
   if (s.qk_norm) {
     a.q_norm = norm(n(prefix + "attn.q_norm"), s.head_dim, s.norm_offset, s.eps);
     if (!shared) a.k_norm = norm(n(prefix + "attn.k_norm"), s.head_dim, s.norm_offset, s.eps);
@@ -634,7 +542,26 @@ int Tables::mlp_block(const std::string& prefix, int hidden, int inter, double n
   return block(b);
 }
 
+flyx_block Tables::moe_block(int hidden, int inter, int n_experts, int top_k) {
+  flyx_block b{};
+  b.kind = FLYX_BLOCK_MOE;
+  auto& m = b.moe;
+  m.hidden = hidden;
+  m.inter = inter;
+  m.n_experts = n_experts;
+  m.top_k = top_k;
+  m.norm_weights = 1;
+  m.route_scale = 1.f;
+  m.norm = m.router_norm = m.post_norm = m.out_norm = m.latent_norm = kNoNorm;
+  m.router = m.router_bias = m.router_logit_b = m.router_in = m.expert_scale = m.out_scale = -1;
+  m.gate_up = m.gate = m.up = m.down = m.gate_b = m.up_b = m.down_b = m.latent_down = m.latent_up = -1;
+  m.shared_gate = m.shared_up = m.shared_down = m.shared_router = m.mlp = -1;
+  m.post_conv = m.res_query = m.loop_ctrl_down = m.loop_ctrl_gain = m.loop_ctrl_forget = m.sconv = -1;
+  return b;
+}
+
 void Model::finish(int hidden, int vocab) {
+  tables_.check_adapters_read();
   // Each description its own instance, never one another model of the process had: the file's bytes its weights
   // point at stay mapped, unchanged, while this model lives, so a backend may keep what it read from them under it.
   static std::atomic<uint64_t> instances{0};
@@ -680,7 +607,7 @@ struct ArchEntry {
   std::unique_ptr<Model> (*open)(const ModelFile&, const ModelOptions&, std::string*);
   bool gguf;    // its GGUF files read too (a Llama's are not: llama.cpp's converter permutes its q and k rows)
   bool vision;  // its build opens a vision projector (--mmproj)
-  bool lora;    // its build runs a PEFT adapter given beside the model (--lora: find_lora)
+  bool lora;    // its build runs a PEFT adapter given beside the model (--lora: Tables::adapt)
   const char* reads;  // a part a file may require (format 2's "requires") that the model reads, or null
   const char* ple_table = nullptr;
 };
@@ -732,7 +659,7 @@ const ArchEntry* find_architecture(std::string_view name) {
 bool lora_runs(const ArchEntry& entry, const ModelFile& file, std::string* err) {
   if (entry.lora) return true;
   for (int i = 0; i < file.companions(); ++i) {
-    if (!is_lora_companion(file, i)) continue;
+    if (!Adapter::is_companion(file, i)) continue;
     std::string run;
     for (const ArchEntry& e : kArchitectures)
       if (e.lora) run += (run.empty() ? "" : ", ") + std::string(e.name);
@@ -751,9 +678,9 @@ std::vector<std::string> names_of(const ArchEntry& entry) {
 
 }  // namespace
 
-std::string canonical_architecture(std::string_view name) {
+std::string_view canonical_architecture(std::string_view name) {
   const ArchEntry* entry = find_architecture(name);
-  return entry ? entry->name : std::string(name);
+  return entry ? std::string_view(entry->name) : name;
 }
 
 int32_t find_added_token(const ModelFile& file, std::string_view content) {
@@ -817,172 +744,6 @@ std::vector<std::string> vision_architectures() {
 
 namespace flyx::interfaces {
 
-bool Model::resolve_projection(int layer, std::string_view name, ResolvedHook* out, std::string* err,
-                               ProjectionResolveStatus* status) const {
-  auto fail = [&](ProjectionResolveStatus st, std::string msg) {
-    if (status) *status = st;
-    if (err) *err = std::move(msg);
-    return false;
-  };
-  const int n_layers = target_layers();
-  if (layer < 0 || layer >= n_layers) {
-    return fail(ProjectionResolveStatus::kInvalidLayer,
-                "layer " + std::to_string(layer) + " out of range [0, " + std::to_string(n_layers) + ")");
-  }
-
-  struct Spec {
-    std::string_view canonical;
-    std::string_view alias;
-    flyx_proj_kind proj;
-    int group;  // 0 = attn, 1 = gdn, 2 = mlp
-  };
-  static constexpr Spec kSpecs[] = {
-      {"gdn.out", "linear_attn.out_proj", FLYX_PROJ_GDN_OUT, 1},
-      {"gdn.qkv", "linear_attn.in_proj_qkv", FLYX_PROJ_GDN_QKV, 1},
-      {"gdn.z", "linear_attn.in_proj_z", FLYX_PROJ_GDN_Z, 1},
-      {"gdn.b", "linear_attn.in_proj_b", FLYX_PROJ_GDN_B, 1},
-      {"gdn.a", "linear_attn.in_proj_a", FLYX_PROJ_GDN_A, 1},
-      {"attn.o", "self_attn.o_proj", FLYX_PROJ_ATTN_O, 0},
-      {"attn.q", "self_attn.q_proj", FLYX_PROJ_ATTN_Q, 0},
-      {"attn.k", "self_attn.k_proj", FLYX_PROJ_ATTN_K, 0},
-      {"attn.v", "self_attn.v_proj", FLYX_PROJ_ATTN_V, 0},
-      {"attn.gate", "self_attn.gate_proj", FLYX_PROJ_ATTN_GATE, 0},
-      {"mlp.down", "mlp.down_proj", FLYX_PROJ_MLP_DOWN, 2},
-      {"mlp.gate", "mlp.gate_proj", FLYX_PROJ_MLP_GATE, 2},
-      {"mlp.up", "mlp.up_proj", FLYX_PROJ_MLP_UP, 2},
-  };
-  const Spec* spec = nullptr;
-  for (const Spec& s : kSpecs) {
-    if (name == s.canonical || name == s.alias) {
-      spec = &s;
-      break;
-    }
-  }
-  if (!spec) {
-    return fail(ProjectionResolveStatus::kUnknownProjection, "unknown projection '" + std::string(name) + "'");
-  }
-
-  const LayerBlocks lb = layer_blocks(layer);
-  const flyx_model_desc& d = desc();
-  const int32_t blk_idx = spec->group == 2 ? lb.ffn : lb.mixer;
-  if (blk_idx < 0 || blk_idx >= d.n_blocks || !d.blocks) {
-    return fail(ProjectionResolveStatus::kNotOnLayer,
-                "layer " + std::to_string(layer) + " has no block for projection '" + std::string(name) + "'");
-  }
-  const flyx_block& blk = d.blocks[blk_idx];
-
-  ResolvedHook r{};
-  r.block = blk_idx;
-  r.proj = spec->proj;
-  r.canonical = std::string(spec->canonical);
-
-  if (spec->group == 0) {
-    if (blk.kind != FLYX_BLOCK_ATTN) {
-      return fail(ProjectionResolveStatus::kNotOnLayer,
-                  "layer " + std::to_string(layer) + " is not an attention layer (cannot hook '" + std::string(name) +
-                      "')");
-    }
-    const flyx_attn_block& a = blk.attn;
-    switch (spec->proj) {
-      case FLYX_PROJ_ATTN_Q:
-        r.in_dim = a.hidden;
-        r.out_dim = a.n_heads * a.head_dim;
-        break;
-      case FLYX_PROJ_ATTN_K:
-        if (a.kv_shared)
-          return fail(ProjectionResolveStatus::kNotOnLayer,
-                      "layer " + std::to_string(layer) + " shares K/V (no '" + std::string(name) + "' projection)");
-        r.in_dim = a.hidden;
-        r.out_dim = a.n_kv * a.head_dim;
-        break;
-      case FLYX_PROJ_ATTN_V:
-        if (a.kv_shared || a.v_from_k)
-          return fail(ProjectionResolveStatus::kNotOnLayer,
-                      "layer " + std::to_string(layer) + " has no separate V projection ('" + std::string(name) + "')");
-        r.in_dim = a.hidden;
-        r.out_dim = a.n_kv * a.head_dim;
-        break;
-      case FLYX_PROJ_ATTN_O:
-        r.in_dim = a.n_heads * a.head_dim;
-        r.out_dim = a.hidden;
-        break;
-      case FLYX_PROJ_ATTN_GATE:
-        if (a.gate == FLYX_GATE_NONE)
-          return fail(ProjectionResolveStatus::kNotOnLayer,
-                      "layer " + std::to_string(layer) + " has no attention output gate ('" + std::string(name) + "')");
-        r.in_dim = a.hidden;
-        r.out_dim = a.n_heads * a.head_dim;
-        break;
-      default: break;
-    }
-  } else if (spec->group == 1) {
-    if (blk.kind != FLYX_BLOCK_GDN) {
-      return fail(ProjectionResolveStatus::kNotOnLayer,
-                  "layer " + std::to_string(layer) + " is not a GDN layer (cannot hook '" + std::string(name) + "')");
-    }
-    const flyx_gdn_block& g = blk.gdn;
-    const int32_t u = std::max(g.updates, 1);
-    const int32_t cdim = flyx_gdn_channels(&g);
-    const int32_t vdim = g.nv * g.dv;
-    switch (spec->proj) {
-      case FLYX_PROJ_GDN_QKV:
-        r.in_dim = g.hidden;
-        r.out_dim = cdim;
-        break;
-      case FLYX_PROJ_GDN_Z:
-        r.in_dim = g.hidden;
-        r.out_dim = vdim;
-        break;
-      case FLYX_PROJ_GDN_B:
-        r.in_dim = g.hidden;
-        r.out_dim = u * g.nv;
-        break;
-      case FLYX_PROJ_GDN_A:
-        if (g.rule == FLYX_GDN_RULE_SSM || g.a < 0)
-          return fail(ProjectionResolveStatus::kNotOnLayer,
-                      "layer " + std::to_string(layer) + " has no GDN 'a' projection ('" + std::string(name) + "')");
-        r.in_dim = g.hidden;
-        r.out_dim = g.nv;
-        break;
-      case FLYX_PROJ_GDN_OUT:
-        r.in_dim = vdim;
-        r.out_dim = g.hidden;
-        break;
-      default: break;
-    }
-  } else {
-    if (blk.kind != FLYX_BLOCK_MLP) {
-      return fail(ProjectionResolveStatus::kNotOnLayer,
-                  "layer " + std::to_string(layer) + " has no dense MLP block (cannot hook '" + std::string(name) +
-                      "')");
-    }
-    const flyx_mlp_block& f = blk.mlp;
-    switch (spec->proj) {
-      case FLYX_PROJ_MLP_GATE:
-        if (f.act == FLYX_MOE_RELU2 || f.gate < 0)
-          return fail(ProjectionResolveStatus::kNotOnLayer,
-                      "layer " + std::to_string(layer) + " is a gateless MLP (no '" + std::string(name) +
-                          "' projection)");
-        r.in_dim = f.hidden;
-        r.out_dim = f.inter;
-        break;
-      case FLYX_PROJ_MLP_UP:
-        r.in_dim = f.hidden;
-        r.out_dim = f.inter;
-        break;
-      case FLYX_PROJ_MLP_DOWN:
-        r.in_dim = f.inter;
-        r.out_dim = f.hidden;
-        break;
-      default: break;
-    }
-  }
-
-  if (out) *out = std::move(r);
-  if (status) *status = ProjectionResolveStatus::kOk;
-  return true;
-}
-
 const flyx_tensor_view* ple_table(const ModelFile& file) {
   const models::ArchEntry* entry = models::find_architecture(file.arch());
   return entry && entry->ple_table ? file.tensor(entry->ple_table) : nullptr;
@@ -999,6 +760,6 @@ std::unique_ptr<Model> open_model(const ModelFile& file, const ModelOptions& o, 
 
 std::vector<std::string> model_architectures() { return models::architectures(); }
 std::vector<std::string> vision_architectures() { return models::vision_architectures(); }
-std::string canonical_architecture(std::string_view arch) { return models::canonical_architecture(arch); }
+std::string_view canonical_architecture(std::string_view arch) { return models::canonical_architecture(arch); }
 
 }  // namespace flyx::interfaces

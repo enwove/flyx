@@ -32,24 +32,6 @@ using interfaces::ObjectKind;
 
 namespace {
 
-const char* kind_name(ObjectKind k) {
-  switch (k) {
-    case ObjectKind::dense_weights: return "dense_weights";
-    case ObjectKind::expert_group: return "expert_group";
-    case ObjectKind::embed_weights: return "embed_weights";
-    case ObjectKind::head_weights: return "head_weights";
-    case ObjectKind::drafter_weights: return "drafter_weights";
-    case ObjectKind::kv_exact: return "kv_exact";
-    case ObjectKind::kv_draft: return "kv_draft";
-    case ObjectKind::recurrent_state: return "recurrent_state";
-    case ObjectKind::row_result: return "row_result";
-    case ObjectKind::feature_tap: return "feature_tap";
-    case ObjectKind::staging: return "staging";
-    case ObjectKind::graph: return "graph";
-  }
-  return "?";
-}
-
 const char* step_kind_name(interfaces::StepKind k) {
   switch (k) {
     case interfaces::StepKind::layer: return "layer";
@@ -179,6 +161,7 @@ int main(int argc, char** argv) {
   }
   plan::WalkOptions wo;
   wo.detail = true;
+  wo.decode = req.phase == interfaces::ManifestPhase::decode;
   const auto r = plan::walk(manifest, wp, wo);
   if (!r.valid) {
     std::fprintf(stderr, "error: walk: %s\n", r.error ? r.error : "invalid");
@@ -198,9 +181,6 @@ int main(int argc, char** argv) {
   j["stream_arena_bytes"] = r.stream_arena_bytes;
   j["peak_transient_bytes"] = r.peak_transient_bytes;
   j["arena_packing_waste_bytes"] = r.arena_packing_waste_bytes;
-  j["arena_peak_step"] = r.arena_peak_step;
-  j["arena_peak_bytes"] = r.arena_peak_bytes;
-  j["held_peak_step"] = r.held_peak_step;
   j["held_peak_bytes"] = r.held_peak_bytes;
   j["host_peak_step"] = r.host_peak_step;
   j["host_peak_bytes"] = r.host_peak_bytes;
@@ -212,7 +192,7 @@ int main(int argc, char** argv) {
                                        ObjectKind::kv_draft,       ObjectKind::recurrent_state, ObjectKind::row_result,
                                        ObjectKind::feature_tap,    ObjectKind::staging,        ObjectKind::graph};
     for (size_t k = 0; k < 12; ++k)
-      if (r.host_peak_by_kind[k] > 0) by_kind[kind_name(kinds[k])] = r.host_peak_by_kind[k];
+      if (r.host_peak_by_kind[k] > 0) by_kind[object_kind_name(kinds[k])] = r.host_peak_by_kind[k];
     j["host_peak_by_kind"] = by_kind;
   }
   j["resident_bytes"] = r.resident_bytes;
@@ -222,7 +202,8 @@ int main(int argc, char** argv) {
   j["pull_before_first"] = pieces_json(manifest, r.pull_before_first);
   json objects = json::array();
   for (const auto& o : manifest.objects)
-    objects.push_back({{"id", o.id}, {"name", o.name}, {"kind", kind_name(o.kind)}, {"owner_kind", int(o.owner.kind)},
+    objects.push_back({{"id", o.id}, {"name", o.name}, {"kind", object_kind_name(o.kind)},
+                       {"owner_kind", int(o.owner.kind)},
                        {"owner", o.owner.index}, {"bytes", o.bytes}, {"slices", o.slices}, {"part", o.part},
                        {"keep", keep_name(wp.keep[size_t(o.id)])}});
   j["objects"] = objects;
@@ -232,23 +213,19 @@ int main(int argc, char** argv) {
     const auto& w = r.steps[s];
     json js = {{"index", s}, {"name", st.name}, {"kind", step_kind_name(st.kind)}, {"visit", st.visit},
                {"layer", st.physical_layer}, {"chunk", st.chunk}, {"slice", st.slice}, {"rows", st.rows},
-               {"live_bytes", w.live_bytes}, {"arena_live_bytes", w.arena_live_bytes}, {"held_bytes", w.held_bytes},
+               {"live_bytes", w.live_bytes},
                {"resident", w.resident_bytes},
                {"lent", w.lent_bytes}, {"streamed", w.streamed_bytes}, {"prefetch", w.prefetch_bytes},
                {"workspace", w.workspace_bytes},
-               {"workspace_carry", st.workspace_carry_bytes}, {"h2d_before", w.h2d_before}, {"d2h_after", w.d2h_after},
+               {"h2d_before", w.h2d_before}, {"d2h_after", w.d2h_after},
                {"host_read", w.host_read_bytes}};
-    json ops = json::array();
-    for (const auto& op : st.workspace_ops) {
-      json items = json::array();
-      for (const auto& it : op.items) items.push_back({{"name", it.name}, {"bytes", it.bytes}});
-      ops.push_back({{"name", op.name}, {"bytes", op.bytes}, {"items", items}});
-    }
-    js["workspace_ops"] = ops;
     // live bytes by kind of object (the workspace apart): what the audit compares an allocation class against
     json by_kind = json::object();
-    for (const auto& item : w.live)
-      if (item.object >= 0) by_kind[kind_name(item.kind)] = by_kind.value(kind_name(item.kind), uint64_t(0)) + item.bytes;
+    for (const auto& item : w.live) {
+      if (item.object < 0) continue;
+      const char* kind = object_kind_name(item.kind);
+      by_kind[kind] = by_kind.value(kind, uint64_t(0)) + item.bytes;
+    }
     js["live_by_kind"] = by_kind;
     json items = json::array();  // every live piece: [object, slice, how, prefetch, bytes]
     for (const auto& item : w.live)
@@ -266,7 +243,7 @@ int main(int argc, char** argv) {
   if (r.peak_step >= 0)
     for (const auto& item : r.steps[size_t(r.peak_step)].live)
       peak.push_back({{"object", item.object >= 0 ? manifest.objects[size_t(item.object)].name : std::string("workspace")},
-                      {"kind", item.object >= 0 ? kind_name(item.kind) : "workspace"}, {"slice", item.slice},
+                      {"kind", item.object >= 0 ? object_kind_name(item.kind) : "workspace"}, {"slice", item.slice},
                       {"how", keep_name(item.how)}, {"prefetch", item.prefetch}, {"bytes", item.bytes}});
   j["peak_live"] = peak;
   json gaps = json::array();

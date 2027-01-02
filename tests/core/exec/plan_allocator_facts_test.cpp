@@ -467,15 +467,12 @@ void test_fast_path_and_compile_key() {
 
   const uint64_t misses = f.alloc.compile_cache_misses();
   AllocateRequest r = f.req(&pf);
-  r.include_lent_in_arena = false;
-  CHECK(f.alloc.prepare(r).cache_hit == false);
-  r = f.req(&pf);
   r.held_granule_bytes = 4ull << 20;
   CHECK(f.alloc.prepare(r).cache_hit == false);
   r = f.req(&pf);
   r.active_classes_mask = ~bit(ObjectKind::graph);
   CHECK(f.alloc.prepare(r).cache_hit == false);
-  CHECK(f.alloc.compile_cache_misses() == misses + 3);
+  CHECK(f.alloc.compile_cache_misses() == misses + 2);
 
   // Decode: the round width shapes the manifest request.
   const UnifiedPlan d = make_plan(1, 1, {0}, true, 0xC1);
@@ -529,7 +526,6 @@ void test_shared_bind_promotions() {
     return r;
   };
   auto first = req(0, 1152);
-  first.build_manifest_ahead = first.build_manifest;
   (void)f.alloc.compile_ahead(first);  // join before preparing
   CHECK(f.alloc.prepare(first).ok && f.alloc.ahead_hits() == 1);
   CHECK(f.mock.clobbers == 2 && f.mock.promotions == 0 && f.mock.pull_groups == 1);
@@ -699,7 +695,7 @@ void test_prefill_facts_snapshot() {
 constexpr size_t kNpos = std::string::npos;
 
 uint64_t need_device(const WalkResult& w) {
-  return w.held_peak_bytes > 0 ? w.held_peak_bytes : (w.arena_peak_bytes > 0 ? w.arena_peak_bytes : w.peak_bytes);
+  return w.held_peak_bytes > 0 ? w.held_peak_bytes : w.peak_bytes;
 }
 
 // The WalkSource PlanAllocator builds for a plan.
@@ -1706,7 +1702,7 @@ void test_decode_pool_room_published_to_backend() {
   }
   {
     // Temporarily zeroing decode_pool_fragment_bytes during load-time retry compacts strictly to ceiling, and
-    // restoring it afterwards keeps CompileKey unchanged so matches_active / try_active_decode still hits.
+    // restoring it afterwards keeps CompileKey unchanged so active_bind / try_active_decode still hits.
     Fixture f;
     const UnifiedPlan wide = make_plan(1, 1, {0, 1, 2, 3}, true, 0xD008);
     const UnifiedPlan compact = make_plan(1, 1, {0, 1}, true, 0xD009);
@@ -2210,7 +2206,7 @@ void test_typed_oom_classification_and_tier_reconcile() {
 
 }  // namespace
 
-// A decode plan that streams its dense layer publishes the dense ring's two slots as its stream arena, above every slot
+// A decode plan that streams its dense layer publishes the dense ring as its stream arena, above every slot
 // it binds; the prompt after it lays its arena on the same span (no slot moves), and the decode after that binds the
 // ring there again.  A decode plan with nothing to stream publishes no arena.
 void test_decode_ring_span() {
@@ -2219,7 +2215,7 @@ void test_decode_ring_span() {
   const uint64_t dense_key = key_at(ids.dense);
   const UnifiedPlan dec = make_plan(1, 1, {0, 1}, true, 0xD0A1, true, -1, /*dense_streamed=*/true);
   const uint64_t dense_bytes = dec.manifest->objects[size_t(ids.dense)].bytes;
-  const uint64_t ring = 2 * ((dense_bytes + 255) / 256 * 256);
+  const uint64_t ring = (dense_bytes + 255) / 256 * 256;  // one streamed layer: its room
   CHECK(decode_ring_bytes(*dec.manifest, dec.walk_plan, {}) == ring);
   CHECK(f.alloc.prepare(f.req(&dec)).ok && f.mock.last_phase == 1u);
   CHECK(f.mock.arena_bytes == ring && f.mock.arena_offset % 256 == 0);

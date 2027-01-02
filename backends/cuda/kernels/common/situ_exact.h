@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// SiTU (and SwiGLU) as a fixed sequence of IEEE-754 binary32 operations, each rounded once to nearest even, so a GPU
-// and a CPU give the same bits (option moe_situ=exact): the GPU's rounds on 8-bit inputs and the hybrid's
-// CPU experts then agree whichever side computes an expert.  The default (moe_situ=fast)
+// SiTU, SwiGLU and GELU's tanh form as a fixed sequence of IEEE-754 binary32 operations, each rounded once to nearest
+// even, so a GPU and a CPU give the same bits (option moe_situ=exact): the GPU's rounds on 8-bit inputs and the
+// hybrid's CPU experts then agree whichever side computes an expert.  The default (moe_situ=fast)
 // keeps tanhf and __expf, whose results are the GPU's own.  A gateless expert's squared ReLU (relu2) is exact under either.
 //
 // exp: x = k ln2 + r with k the nearest integer of x log2(e) and r by two fused multiply-adds with a two-part ln2;
@@ -99,8 +99,11 @@ constexpr float kHalfLn2 = 0.346573591f;           // ln2 / 2, rounded
 constexpr float kInvFact9 = 2.75573188e-06f, kInvFact8 = 2.48015876e-05f, kInvFact7 = 0.000198412701f;
 constexpr float kInvFact6 = 0.00138888892f, kInvFact5 = 0.00833333377f, kInvFact4 = 0.0416666679f;
 constexpr float kInvFact3 = 0.166666672f;
+constexpr float kExpHighest = 88.7228394f;    // past it e^x is over FLT_MAX
+constexpr float kExpLowest = -103.972084f;    // below it e^x is under half the smallest subnormal
 constexpr float kTanhLinear = 2.44140625e-4f;  // 2^-12: tanh(z) = z within half an ulp below it
 constexpr float kTanhOne = 9.1f;               // tanh rounds to 1 from 9.01 on
+constexpr float kGeluCube = 0.044715f, kGeluScale = 1.5957691f;  // 2 z = kGeluScale (g + kGeluCube g^3): situ
 // e^r - 1 for |r| <= ln2 / 2: r (1 + r (1/2! + r (1/3! + ... + r / 9!))).
 FLYX_SITU_FN float expm1_small(float r) {
   float p = kInvFact9;
@@ -123,8 +126,8 @@ FLYX_SITU_FN float reduced_expm1(float x, float k) {
 // e^x, the sequence above; NaN stays NaN.
 FLYX_SITU_FN float exp(float x) {
   if (!(x == x)) return x;
-  if (x > 88.7228394f) return from_bits(0x7f800000u);  // past FLT_MAX's log
-  if (x < -103.972084f) return 0.f;                     // under half the smallest subnormal
+  if (x > kExpHighest) return from_bits(0x7f800000u);
+  if (x < kExpLowest) return 0.f;
   const float kf = nearest(mul(x, kLog2e));
   const float p = add(1.f, reduced_expm1(x, kf));
   int k = int(kf);
@@ -161,15 +164,18 @@ FLYX_SITU_FN float tanh(float z) {
 
 FLYX_SITU_FN float sigmoid(float v) { return div(1.f, add(1.f, exp(-v))); }
 
-// The experts' activation of gate g and up u, as moe_situ writes it: SiTU (beta > 0) beta tanh(g / beta) sigmoid(g)
-// times linear_beta tanh(u / linear_beta) (or u where linear_beta <= 0); SwiGLU (beta <= 0) g sigmoid(g) u.
+// The experts' activation of gate g and up u by its two betas, as situ_val (moe_act.cuh) writes it: SiTU (beta > 0)
+// beta tanh(g / beta) sigmoid(g) times linear_beta tanh(u / linear_beta) (or u where linear_beta <= 0); SwiGLU
+// (beta 0) g sigmoid(g) u; GELU's tanh form (beta < 0) g / 2 (1 + tanh(z)) u, z = sqrt(2 / pi) (g + 0.044715 g^3),
+// as g sigmoid(2 z) u: the same function, without 1 + tanh(z)'s cancellation where z is far below 0.
 FLYX_SITU_FN float situ(float g, float u, float beta, float linear_beta) {
   if (beta > 0.f) {
     const float act = mul(mul(beta, tanh(div(g, beta))), sigmoid(g));
     const float lin = linear_beta > 0.f ? mul(linear_beta, tanh(div(u, linear_beta))) : u;
     return mul(act, lin);
   }
-  return mul(div(g, add(1.f, exp(-g))), u);
+  const float z2 = beta < 0.f ? mul(kGeluScale, fma(mul(mul(kGeluCube, g), g), g, g)) : g;
+  return mul(div(g, add(1.f, exp(-z2))), u);
 }
 
 // relu(v)^2 (ops::relu2), limit > 0 its act_limit: (limit tanh(max(v, 0) / limit))^2.  A v <= 0 gives the +0 its

@@ -267,10 +267,10 @@ void qwen4exp_spec_prefill_order() {
   check(bound.unbound == 0 && bound.nested == 0, "qwen4exp spec: every layer node bound, no step nested");
 }
 
-// The tree route's program (read_qwen4_trunk: no drafter, no taps): embed, EXPAND; per layer PLE (the one PLE layer
+// Qwen4's program with no drafter and no taps: embed, EXPAND; per layer PLE (the one PLE layer
 // alone), HC MIX(attn), the mixer, SCATTER, HC MIX(ffn), the FFN, SCATTER; COLLAPSE; the head.  Every node in a step
-// the manifest prices: EXPAND the embedding's, PLE its layer's, COLLAPSE the head's (model_tree.cpp's ops).
-void qwen4exp_tree_route() {
+// the manifest prices: EXPAND the embedding's, PLE its layer's, COLLAPSE the head's (models/common/decoder_tree.cpp).
+void qwen4exp_plain() {
   Program p;
   const int layers = 4, ple_layer = 1;
   const int embed_b = p.free_block(), expand_b = p.free_block();
@@ -1061,7 +1061,7 @@ void nemochonk_shaped_layers() {
     for (size_t i = 0; i < q.p.nodes.size(); ++i) check(plan.span_of[i] >= 0, "nemochonk: every node in a step");
   }
 
-  // Layer-major (plan.cpp forward_layer_major; it refuses NemoChonk's MTP, so no context): each span over the
+  // Layer-major (pass.cpp LayerMajorRun; it refuses NemoChonk's MTP, so no context): each span over the
   // sub-passes in turn.  The head's span holds the head's READ and the last row's head alone, so both run on the last
   // sub-pass alone (span_skips_collapse_before_last, as tree_steps.cpp's head step of the last slice).
   {
@@ -1454,7 +1454,7 @@ void nemochonk_visit_work() {
 int main() {
   qwen4exp_hc_layers();
   qwen4exp_spec_prefill_order();
-  qwen4exp_tree_route();
+  qwen4exp_plain();
   fixed_weight_members();
   per_layer_inputs_lead();
   leads_fall_back();

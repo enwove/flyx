@@ -11,13 +11,6 @@ namespace flyx::models::drafters {
 
 using nlohmann::json;
 
-bool is_dspark_companion(const json& header) {
-  if (!GgufMeta::is_header(header) || header.value("arch", "") != "dflash") return false;
-  const GgufMeta cm(header);
-  return cm.has("has_markov_context") && cm.at("has_markov_context").is_boolean() &&
-         cm.at("has_markov_context").get<bool>();
-}
-
 DSparkSpec parse_dspark_gguf(const ModelFile& file, const json& header, const TargetSpec& target, int companion) {
   const GgufMeta cm(header);
   check_made_for(header, target);

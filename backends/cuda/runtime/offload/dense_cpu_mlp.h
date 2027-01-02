@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Pure-CPU dense Q4_K SwiGLU MLP execution, reading the raw block_q4_K rows in place (q4k_rows_cuda_exact) or 16-row
 // panels repacked from them (q4k_panel_gemm_cuda_exact_mt), with bit-exact binary32 SwiGLU (situ_exact.h), reproducing
-// GPU mlp_body with moe_situ=exact at 0 ULP across 1..FLYX_MAX_ROWS rows (Gate 4).
+// GPU mlp with moe_situ=exact at 0 ULP across 1..FLYX_MAX_ROWS rows (Gate 4).
 // Zero CUDA headers: compiles into flyx_cuda_cold_cpu (with -ffp-contract=off on GCC/Clang) for direct CPU testing.
 #pragma once
 

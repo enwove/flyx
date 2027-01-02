@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 156u
+#define FLYX_BACKEND_ABI_VERSION 162u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1216,15 +1216,14 @@ typedef struct {
   int32_t rounds;        /* NVFP4 rounds' kernels: 0 tensor cores (mma), 1 8-bit inputs (q8) */
   int32_t cpu_gpu_order; /* the CPU path's dots in the GPU's q8 order */
   int32_t exact_situ;
-  int32_t cpu_threads, hybrid_threads;
   int32_t n_ddr;         /* points of the shared DDR envelope in ddr (0: not probed) */
   double link;           /* pinned host-to-device copies */
-  double cpu_dot[2];     /* the CPU path's cold dots, one row: ggml's order, the GPU's q8 order */
-  double hybrid_dot[2];  /* the hybrid's gate and up on the CPU, one row, per rounds kernel (0 under mma) */
+  double cpu_cold_read;  /* the weights the CPU's kernels read with one row: the cold experts' the rounds may give it,
+                          * each format's by the share of the experts it holds; a dense model's MLPs' */
+  double cpu_cold_flops; /* the same kernels' ceiling with many rows (FLOP/s) */
   flyx_ddr_point ddr[FLYX_MAX_DDR_POINTS];
-  /* measured mapped-host read rate, multi-row CPU cold FLOP/s ceiling, and gather break-even telemetry. */
+  /* measured mapped-host read rates and gather break-even telemetry. */
   double link_mapped;             /* solo GPU kernel mapped-host read rate (bytes/s, 0 if unmeasured) */
-  double cpu_cold_flops[2];       /* CPU multi-row cold-expert compute ceiling (FLOP/s) per rounds kernel */
   double host_read_measured;      /* a round's GEMV reading a dense layer in place in host memory mapped as the
                                    * backend maps its weights (bytes/s, 0 if unmeasured): the dense layers' host_read */
   double gather_overhead_ms;      /* measured side-stream cold-expert gather fixed overhead (ms) */
@@ -1672,6 +1671,8 @@ typedef struct {
 #define FLYX_ERR_OOM (-2)
 #define FLYX_ERR_DEVICE (-3)
 #define FLYX_ERR_HOST_OOM (-4)
+/* Whether a call was refused for want of memory, the device's or the host's. */
+static inline int flyx_is_oom(int rc) { return rc == FLYX_ERR_OOM || rc == FLYX_ERR_HOST_OOM; }
 
 /* narrow startup measurement probe result (event overhead and PCIe/HBM bandwidth). */
 typedef struct {
@@ -1835,15 +1836,22 @@ typedef struct {
   int32_t slice;
   int32_t rows;
   uint64_t workspace_bytes;
-  uint64_t workspace_carry_bytes;
   uint32_t pull_offset, pull_count;
   uint32_t alloc_offset, alloc_count;
   uint32_t write_back_offset, write_back_count;
   uint32_t release_offset, release_count;
   uint32_t host_release_offset, host_release_count;  /* whole-object host-backing releases after this step */
   uint32_t stage_offset, stage_count;  /* pageable pieces to copy into the pinned staging ring at this step */
-  uint64_t workspace_arena_offset;     /* offset of this step's workspace inside the streaming arena (FLYX_RES_NO_ARENA_OFFSET if outside) */
+  uint64_t workspace_arena_offset;     /* where the step's workspace lies in the streaming arena
+                                        * (FLYX_RES_NO_ARENA_OFFSET: the step has none) */
 } flyx_res_step;
+
+/* A step of a prefill pass and the temporary device memory it runs in (prefill_step_workspaces). */
+typedef struct {
+  int32_t kind;  /* flyx_res_step_kind */
+  int32_t visit; /* a layer's, as flyx_res_step::visit; -1: another kind of step */
+  uint64_t bytes;
+} flyx_step_workspace;
 
 /* Per-granule VMM costs the backend measured while it published a resource plan. */
 typedef struct {
@@ -1881,6 +1889,9 @@ typedef struct {
   /* place_weights only, optional (length n_objects): of a dense object whose MLP the CPU can compute, the bytes of its
    * packing that MLP reads in place, which a decode round's dense ring leaves in host memory; 0 for any other. */
   uint64_t* out_object_cpu_mlp_bytes;
+  /* place_weights only, optional (length n_objects): of a layer's dense object, the bytes of its first blocks (its
+   * attention), which a decode round's dense ring copies apart from the rest; 0: the ring copies it in one piece. */
+  uint64_t* out_object_lead_bytes;
 } flyx_res_layout;
 
 /* The round graphs a decode plan's rounds may capture (flyx_res_pass_plan::round_graphs). */
@@ -2202,12 +2213,6 @@ typedef struct flyx_backend_api {
    * layer's experts (hot-expert ranking); returns non-zero when unknown or on error. NULL = unknown. */
   int (*router_hits)(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t* out_rows,
                      uint64_t* per_expert, int32_t n_per_expert);
-  /* quote the exact prefill row layout of a loaded model and explicit program, without allocating.
-   * device_bytes includes per-buffer alignment and device page rounding for one row buffer set. Separately shared
-   * staging, per-sequence caches and other live plans are billed independently. carried_bytes_per_row counts the
-   * fields that keep a slot per sub-pass. */
-  int (*prefill_workspace)(flyx_bmodel* m, const flyx_program* program, uint64_t* device_bytes,
-                           uint64_t* carried_bytes_per_row);
   /* Optional device timing & PCIe/HBM bandwidth probes (NULL when unimplemented). */
   int (*startup_measure_event_overhead)(int32_t repeats, flyx_startup_point_result* out);
   int (*startup_measure_pcie)(int32_t direction /*0=h2d, 1=d2h, 2=d2d HBM*/, int32_t pinned /*1=pinned, 0=pageable*/,
@@ -2220,7 +2225,10 @@ typedef struct flyx_backend_api {
   int (*place_weights)(flyx_bmodel* m, const flyx_res_layout* layout);
   int (*enter_prefill)(flyx_bmodel* m, const flyx_res_pass_plan* plan);
   int (*enter_decode)(flyx_bmodel* m, const flyx_res_pass_plan* plan);
-  /* optional. Quote carried-only prefill workspace assuming per-step workspace lives in the streaming arena. */
+  /* optional.  The row buffers a pass of an explicit program keeps from one step to the next, without allocating:
+   * device_bytes with per-buffer alignment and device page rounding, which a plan's arena holds first
+   * (flyx_res_pass_plan::carried_prefill_bytes); carried_bytes_per_row, the fields that keep a slot per sub-pass.  What
+   * a step alone needs is prefill_step_workspaces'. */
   int (*prefill_carried_workspace)(flyx_bmodel* m, const flyx_program* program, uint64_t* device_bytes,
                                    uint64_t* carried_bytes_per_row);
   /* optional. Return separated compute / H2D / D2H / stage telemetry from the last paged pass. */
@@ -2242,16 +2250,16 @@ typedef struct flyx_backend_api {
    * or out, n < 0, or homes NULL with n > 0; else seq_size's errors. */
   int (*seq_kv_geometry)(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, int32_t* homes,
                          int32_t n);
-  /* optional, pure host only (no device work, allocation,
-   * stream or synchronization; safe at load and while planning). The fewest total workspace bytes (the step's
-   * carry plus its largest op, as a manifest step declares it) the backend's prefill ops carve for one step of
-   * `rows` rows inside a pass of `enclosing_rows` rows (`rows` itself for pass-by-pass, where a caller passes 0)
-   * and `step_kind` (a flyx_res_step_kind, or -1 for any step; the backend answers for the kind it is given, and
-   * for -1 the largest floor any prefill step can need). *out_bytes = 0: no step of this shape needs more than
-   * its manifest declares, and the manifest stands as written. Returns 0 with *out_bytes set; negative on error
-   * (a NULL m or out_bytes, rows <= 0, enclosing_rows < 0, or a step_kind past the enum: *out_bytes unchanged). */
-  int (*prefill_workspace_minimum)(flyx_bmodel* m, int32_t rows, int32_t enclosing_rows, int32_t step_kind,
-                                   uint64_t* out_bytes);
+  /* optional (NULL: no step takes any), read-only, pure host (no device work, allocation, stream or synchronization;
+   * read from what the open settled alone, so callable from any thread while the model is open).  The steps a prefill
+   * pass over `nodes` opens, in order, each with the temporary memory its blocks carve at their widest when it runs
+   * `rows` rows of a pass of pass_rows.  This is the one statement of a step's workspace: a plan's steps reserve it
+   * (flyx_res_step::workspace_bytes), and the pass carves no more.  A decode round's steps have none: a round runs in
+   * its sequence's own row buffers (seq_size).  `out` has room for a step a node (n_nodes); *n_out: the steps.
+   * Returns 0; negative on error (a NULL argument, n_nodes <= 0, rows <= 0, pass_rows < rows, or a program the backend
+   * does not run as steps). */
+  int (*prefill_step_workspaces)(flyx_bmodel* m, const flyx_node* nodes, int32_t n_nodes, int32_t rows,
+                                 int32_t pass_rows, flyx_step_workspace* out, int32_t* n_out);
   /* optional, read-only, pure host (no device work, allocation,
    * stream or synchronization; the backend read its file at open).  For target layer `layer` (router_hits'
    * addressing), out[0..n) = a probability over its n logical experts: the routes this machine's earlier user
@@ -2319,6 +2327,9 @@ typedef struct flyx_backend_api {
    * no valid saved pre-head vector matches the current position (leaving sequence state untouched), or negative on
    * error. Never advances sequence position or mutates reply penalty counts. */
   int (*score_head)(flyx_plan* p, flyx_seq* s, int32_t target_id, int32_t top_logprobs, flyx_token_logprob* out);
+  /* ABI 160. Attempts to capture a graph for this sequence, including shared graphs and captures that find
+   * no room. Read around a launch without waiting for the device or pricing graph room. NULL without graphs. */
+  uint64_t (*graph_capture_attempts)(const flyx_seq* s);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI
@@ -2337,8 +2348,8 @@ static inline int flyx_backend_has_resource_plan(const flyx_backend_api* api) {
   return flyx_backend_abi_compatible(api) && api->reserve_resources != 0 && api->place_weights != 0 &&
          api->enter_prefill != 0 && api->enter_decode != 0;
 }
-static inline int flyx_backend_has_prefill_workspace_minimum(const flyx_backend_api* api) {
-  return flyx_backend_abi_compatible(api) && api->prefill_workspace_minimum != 0;
+static inline int flyx_backend_has_prefill_step_workspaces(const flyx_backend_api* api) {
+  return flyx_backend_abi_compatible(api) && api->prefill_step_workspaces != 0;
 }
 static inline int flyx_backend_has_expert_prior_scores(const flyx_backend_api* api) {
   return flyx_backend_abi_compatible(api) && api->expert_prior_scores != 0;

@@ -1,18 +1,20 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// What each program node runs on its block (regions/layers.cpp).  fused = the
+// What each program node runs on its block (a file a kind of layer, layers.cpp names them).  fused = the
 // override plan.cpp may pick: the producers write the next GEMM's input already
 // rounded (split for 1..16 rows, bf16 for more), so the GEMM reads it as is; the
 // result is the generic one bit for bit.
 #pragma once
 
 #include <algorithm>
+#include <span>
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/side_stream.h"
 #include "ops/sampling/sampling.h"
 
 namespace flyx::cuda {
 
-// Shared layer building blocks used by both single-sequence (layers.cpp) and multi-sequence batch (batch.cpp) paths.
+// Shared layer building blocks used by both the single-sequence layers and the multi-sequence batch (batch.cpp).
 inline void embed_tokens(const EmbedBlock& e, const int* tokens, float* x, int rows, cudaStream_t st) {
   if (e.blk.data) embed_blocks(tokens, e.blk, e.hidden, x, rows, st);
   else embed(tokens, e.table, e.hidden, x, rows, st);
@@ -48,14 +50,44 @@ inline Scratch slice_scratch(const Scratch& sc, int row_offset, int K, bool q8) 
   }
   return out;
 }
+// A Launch whose scratch, enable set, is base's from a row on (slice_scratch).  Not copyable: L.scratch never dangles.
+struct SlicedLaunch {
+  Scratch sc;
+  Launch L;
+  SlicedLaunch(const Launch& base, bool enable, int row_offset, int K, bool q8) : L(base) {
+    if (enable) {
+      sc = slice_scratch(*base.scratch, row_offset, K, q8);
+      L.scratch = &sc;
+    }
+  }
+  SlicedLaunch(const SlicedLaunch&) = delete;
+  SlicedLaunch& operator=(const SlicedLaunch&) = delete;
+};
 bool can_stage_lin(const Lin& w, int K, int R, const Launch& L);
+// The int8 rows gemm takes w's float32 ones to, if it does (layer_parts.h).
+I8Rows lin_i8_rows(const Lin& w, int K, int R, const Launch& L);
+inline const Adapters kNoAdapters{};
 // Whether a 1..16-row GEMM on w reads plane 0 (bf16 high part) alone (NVFP4 weights, gemm_fp4_presplit /
 // gemm_fp4_glu): producers can omit writing dead mid/lo planes with zero bit change on plane 0.
 inline bool lin_hi_only(const Lin& w) { return w.q != nullptr && !w.packed() && !w.round.f32 && !w.round.b16; }
+// A block's last linear (o, down), y = w act (+ bias) + its adapter's product, on its float32 rows act [R][K], ld_act
+// apart: an adapter reads those whether the GEMM does or takes the same rows as the block's producer staged them
+// (last_linear's staged).  lora_at: its place among the block's adapted linears.
+struct LastLin {
+  const Lin& w;
+  int N, K;
+  const float* act;
+  int ld_act;
+  const Adapters& lora;
+  int lora_at;
+  const float* bias = nullptr;
+};
+// Into y [R][N], or added to it.
+void last_linear(const RowView& rv, const LastLin& o, int R, bool staged, float* y, bool accumulate, const Launch& L);
 void norm_project(const float* x, float* h, float* out, int ld_out, int R, const Norm& n, const Lin& w, int N, int H,
                   const Launch& L, bool fused);
 void norm_and_project(const RowView& v, int R, const Norm& n, const Lin& w, int N, int H, bool fused);
-void attn_in_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool fused);
+void attn_in_project(const RowView& rv, const AttnBlock& a, int R, bool fused);
 void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* q, float* out,
                     float* part, const Launch& L, bool split_q8 = false, float* also = nullptr);
 // A QSA or DSA layer's round over K/V on the device, for one sequence's rows of index_proj: rotary and the K/V append
@@ -65,24 +97,141 @@ void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int l
 // stream (its selection in s->index_selected), joined here before the attention.
 bool qsa_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* index_proj, float* q,
                    float* out, float* part, const Launch& L, bool may_stage_q8, bool index_beside = false);
-void attn_out_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool split);
+// How a round's attention leaves its rows for the out projection: as that GEMM reads them (staged; q8: in 8 bits), or
+// in float32.
+struct OutRows {
+  bool staged = false, q8 = false;
+};
+OutRows attn_round_out_rows(const AttnBlock& a, int R, const Launch& L, bool fused, bool reads_copy);
+// The out projection of a pass's rows, or of a shared round's as one pass over every row, into the residual; fused: it
+// may write the next block's norm too (next_mlp_norm).
+void attn_out_project(const Pass& ps, const AttnBlock& a, int R, bool staged, bool fused);
 void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int pos_offset, const float* proj,
                          int ld_proj, float* q, float* out, float* part, const Launch& L, bool split_q8 = false);
-// add16 (the generic ops of a pass with a bf16 residual, residual16_pass): the down or out projection into h (H
-// wide), then added to x with the sum rounded once to bf16 (add_rows_bf16), as the fused producers add it.
-// branch (Gemma 4's MLP beside its experts): post_norm(down's output) written there, x read alone.  pli (Gemma 4's
-// E2B / E4B): the pass's per-layer inputs, ld_pli a row, which a block's per-layer stage reads.
-void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
-              const Launch& L, bool fused, bool add16 = false, float* branch = nullptr, const float* pli = nullptr,
-              int ld_pli = 0);
-void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, bool add16 = false);
+// The norm of the next block's input, which the last add before that block may write too, staged for its first GEMM
+// (q8: in 8 bits; hi_only: one plane, that GEMM's weights reading no other).
+struct NormAhead {
+  const Norm* norm = nullptr;
+  bool q8 = false, hi_only = false;
+  explicit operator bool() const { return norm != nullptr; }
+};
+// n's rows as w's GEMM reads them, where the add before may write them in its launch: round_rows as sandwich_q8_takes.
+NormAhead staged_norm(const Norm& n, const Lin& w, int H, int R, int round_rows, const Launch& L);
+// x = (x + n(y)) scale (null: 1), and next's rows of it (norm_add, norm_add_rmsnorm_split).
+void add_normed(float* x, const float* y, int H, const Norm& n, const float* scale, int R, const NormAhead& next,
+                const Launch& L);
+
+// How an MLP's first GEMM finds its rows: in float32 alone; as that GEMM reads them staged (its norm's or a body's, by
+// the node before); in 8 bits a row, in L.scratch's q8 and row_scale.
+enum class MlpRows : uint8_t { f32, staged, i8_row };
+// An MLP's weights, whoever holds them: gate | up (up alone without a gate: RELU2, limit its limit) and down.
+struct MlpWeights {
+  const Lin &gu, &down;
+  int H = 0, I = 0;
+  int act = FLYX_MOE_SWIGLU;
+  float limit = 0.f;
+  bool exact = false;  // SwiGLU by situ_exact.h's sequence
+  const Adapters& lora = kNoAdapters;
+};
+// y (+)= down(act(gate(in)) up(in)), without a gate down(act(up(in))), in = the rows rv.b.x, by norm where there is
+// one: an MLP block, a MoE's shared expert and the drafters' MLPs, each in its rv's buffers (h: the normed rows; proj:
+// gate|up's; act: the activated ones).  Fused: the kernels that do two of the steps, and rows left as the next GEMM
+// reads them.  A GEMM that gemm takes from float32 rows to per-row INT8 (lin_i8_rows) gets those rows, or
+// float32 ones, fused too: rows staged in 8 bits would reach it quantized twice.  The bits are the unfused calls'.
+struct MlpRun {
+  const RowView& rv;
+  const MlpWeights w;
+  const int R;
+  const bool fused;
+  float* y;
+  bool add;
+  const Norm* norm = nullptr;
+  MlpRows input = MlpRows::f32;
+  // The activated rows staged however many they are (the launch's scratch is sized for them); else where can_stage_lin
+  // takes them.
+  bool any_rows = false;
+  bool block_mlp = false;  // a prompt pass's activated rows are bf16 ones, as the GLU epilogue leaves them (glu_bf16)
+  bool x16 = false;        // rv.b.x holds a bf16 residual (residual16), which down's rows are added to
+  const Launch& L = rv.L;
+  Launch first = L;  // of the first GEMM
+
+  const int H = w.H, I = w.I;
+  const bool gateless = w.act == FLYX_MOE_RELU2;
+  const bool gu_row = fused && lin_i8_rows(w.gu, H, R, L);
+  const I8Rows down_row = fused ? lin_i8_rows(w.down, I, R, L) : I8Rows{};
+
+  void run();
+  // Its steps
+  bool in_one_gemm();    // all of it, where a kernel activates in the gate|up GEMM's epilogue
+  void project();        // gate | up's rows into proj, their adapters' first product begun
+  void adapters_in();    // ... their adapters' second
+  void activate_down();  // the rest, from proj
+  void activate();       // proj's rows activated into act, in float32
+  LastLin last(int ld_act) const;
+
+ private:
+  bool pass_in_one_gemm();
+  bool round_in_one_gemm();
+  void stage_norm();
+  void down(bool staged, const Launch& on);
+  // swiglu_split's 8-bit rows hold a warp's 64 values
+  bool down_splits() const {
+    if (!fused || down_row) return false;
+    return any_rows ? !w.down.q8_inputs() || I % 64 == 0 : can_stage_lin(w.down, I, R, L) && I % 64 == 0;
+  }
+  bool glu_bf16() const {
+    return R > FLYX_MAX_ROWS && I % 8 == 0 && !gateless && !w.lora && !w.gu.packed() && !w.down.packed();
+  }
+  float* act_beside() const { return w.lora.out_rank > 0 ? rv.b.act : nullptr; }  // the float32 rows an adapter reads
+};
+// What an MLP block runs with beside its rows.
+struct MlpWith {
+  MlpRows input = MlpRows::f32;
+  // The generic ops of a pass with a bf16 residual (residual16_pass): the sum with x is rounded once to bf16
+  // (add_rows_bf16), as the fused producers add it.
+  bool add16 = false;
+  float* branch = nullptr;     // beside experts: its rows (normed by post_norm) go here, x is read alone
+  NormAhead next;               // written with the block's last add
+  const float* pli = nullptr;  // Gemma 4's E2B / E4B: the pass's per-layer inputs, ld_pli a row
+  int ld_pli = 0;
+};
+void mlp(const RowView& rv, const MlpBlock& f, int R, bool fused, const MlpWith& with = {});
+// Its norm and in-projection, with its adapters: they read the producer's float32 rows, beside a fused one's staged
+// ones.
+void gdn_in_project(const RowView& v, const GdnBlock& g, int R, bool fused);
+void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused);
+LastLin gdn_last(const RowView& v, const GdnBlock& g);  // its out projection, on the gated norm's rows in act
 void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16 = false);
-// screen (HeadBlock::screen, no adapter): the logits the request can choose alone (head_screen_logits).
-void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in = nullptr,
-               const HeadScreen* screen = nullptr);
+// The logits of rows [r0, r0 + n) of x, capped and scaled as the head has them, into v.logits.  screen
+// (HeadBlock::screen, no adapter): the logits the request can choose alone (head_screen_logits).
 void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool x16 = false, bool fused = false,
                  const HeadScreen* screen = nullptr);
 void head_score(const Pass& ps, const HeadBlock& h);
+// The logits of the vector the last prompt pass left its head (flyx_seq::head_h), in the session's own first row.
+RowView kept_head_logits(flyx_seq* s, const HeadBlock& h);
+// The sequences whose blocks a block drafter's layers run over together, one or several: sequence i's block is the B
+// rows from i * B of df's buffers.
+struct DraftGroup {
+  std::span<flyx_seq* const> seq;
+  int B;
+  const DFlashLayerScratch& df;
+  float* part;  // the attention's partials
+};
+// The norm after the last layer, one sequence's: its block's rows from .. from + rows into y and, stage given, into
+// that launch's scratch, where the selector's GEMM (DFlashBlock::sel_hid) reads them.
+struct DraftNorm {
+  int from, rows;
+  float* y;
+  const Launch* stage;
+};
+// Layer j of a block drafter (DFlash2's, DFlash's, DSpark's, DSpine's) over the group's blocks: attention to each
+// sequence's context and its block (both ways; causal: each row its own and those before it) and the MLP, the
+// token-conditioned convolutions around both where the block has them.  A GEMM takes every row at once; what reads a
+// sequence's state, or its block's other rows, launches a sequence each: the same bits for one sequence and several.
+// last: what the last layer writes, a DraftNorm a sequence (none: the caller norms the rows).  context_join: the first
+// layer's attention waits for it (kept_context_rows).
+void block_layer(const DraftGroup& g, const DFlashBlock& b, int j, const Launch& L, bool fused,
+                 std::span<const DraftNorm> last = {}, cudaEvent_t context_join = nullptr);
 // Where a draft head's pick keeps its scores and its choice's scratch: a sequence's own, or (logits given) a batch's
 // scores with one of its sequences' choice scratch, the batch's rows sharing a launch.
 struct DraftPickScratch {
@@ -143,6 +292,12 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
 // target's embedding, and every row of a round (regions/batch.cpp: run_batch, raw false).
 void embed_block_rows(const EmbedBlock& E, const int* tok, float* tmp, float* out, int H, int B, cudaStream_t st,
                       bool raw = false);
+// The input of a chain drafter's step, `rows` rows of [norm_e(embed[tok]) | norm_h(h)] (of each of `streams` streams of
+// h) to out.  h null: the ring's at P->position - 1.  tmp: a packed table's embeddings.
+void draft_pairs(flyx_seq* s, const EmbedBlock& E, const int* tok, const float* h, const Norm& norm_e,
+                 const Norm& norm_h, int H, int rows, int streams, float* tmp, float* out, cudaStream_t st);
+// Draft step `step`'s token, of its head's k best, to the step's mtok (mtp_choose), or the test oracle's.
+void choose_draft(flyx_seq* s, const int* cand, const float* val, int k, int vocab, int step, cudaStream_t st);
 void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused = false, int start = 0);  // steps [start, width)
 void mtp_context(const Pass& ps, const MtpBlock& b, bool fused = false);  // MTP K/V for the rows of a pass
 // EAGLE-4: draft steps [start, width), MTP's timing; its context: the pass's rows' h kept, (h, next token) K/V written
@@ -164,6 +319,7 @@ inline int eagle4_tree_cands(int beam, int vocab) { return std::max(beam, std::m
 void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused = false);
 void attn_layer(const Pass& ps, const AttnBlock& a, bool fused = false);
 void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused = false);
+PleWindow ple_window(const flyx_seq* s, const PleBlock& b);  // the block's token window in the sequence's state
 void ple_layer(const Pass& ps, const PleBlock& b, bool fused = false);
 void hc_layer(const Pass& ps, const HcBlock& hc, bool fused = false);
 void flush_pending_hc_scatter(const Pass& ps);
@@ -172,7 +328,7 @@ void flush_pending_hc_write(const Pass& ps);
 // A pending MoE sum left for the HC SCATTER / MIX after it (ResState::pending_moe for prefill down16, or
 // ResState::pending_moe_sum for decode down_buf), written to x (moe_sum_slots_shared); nothing where none is pending.
 void flush_pending_moe_sum(const Pass& ps);
-// Whether a pass of plan p may keep its hyper-connection streams in bf16 (regions/layers.cpp hc_wide16_pass): the
+// Whether a pass of plan p may keep its hyper-connection streams in bf16 (regions/hc.cpp hc_wide16_pass): the
 // model has HC blocks, and every HC and PLE block of the plan is within the one-CTA-a-row kernels' shapes
 // (hc_row_kernel_takes).
 bool plan_takes_hc_wide16(const flyx_bmodel* m, const flyx_plan* p);
@@ -183,7 +339,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused = false);
 // which moe_layer then takes as they are (Pass::routed_ahead): the launches it makes itself, on the same rows.
 bool moe_route_ahead(const Pass& ps, const MoeBlock& f, bool fused);
 void flush_pending_post_conv(const Pass& ps, bool require_in_x = true);
-// The steps of every pass ahead of node i of its plan (regions/plan.cpp: forward_nodes, forward_layer_major, a shared
+// The steps of every pass ahead of node i of its plan (regions/pass.cpp: forward_nodes, forward_layer_major, a shared
 // round's SharedRows::before) on the pass cur, whose residual's state is cur.res: what an earlier node left for a
 // later one lands (a sublayer's pending ShortConv, a deferred scatter of the hyper-connections, a MoE layer's deferred
 // sum of its routed experts' outputs and its shared expert's, a mixer's deferred WRITE) or is dropped (the rows a mix
@@ -238,15 +394,14 @@ inline bool post_conv_pends(const RowBufs& b, int H) { return b.post_out && subl
 // its rows: gdn_round into its rows of the out projection's staged input where every sequence's rows take it, else
 // its convolution, gates and recurrence into its rows of the round's gdn_o; then the out projection of every row (of
 // the staged rows, else as gdn_out_project runs the gated norm and it);
-// attn_seqs: an attention after attn_layer's in-projection of the round's rows.  A QSA body's index projection of
-// them where the layer has not staged it (index_projected false); rotary and the K/V append of each sequence's rows
-// at its positions, then its attention over its own cache into its float32 rows of the round's act: through its own
-// index keys, group scores and selection where the block has a QSA indexer (the round's index_proj), else over
-// every position; then the out projection of every row;
+// attn_seqs: an attention after attn_layer's in-projections of the round's rows (an indexer's in index_proj).  Rotary
+// and the K/V append of each sequence's rows at its positions, then its attention over its own cache into its float32
+// rows of the round's act: through its own index keys, group scores and selection where the block has an indexer, else
+// over every position; then the out projection of every row;
 // ple_hash_seqs, ple_convolve_seqs: a PLE block's table rows of each sequence's tokens and their convolution into
 // its rows of the wide residual, through its own token window (plain decoding writes the next window).
 void gdn_seqs(const Pass& ps, const GdnBlock& g, bool fused);
-void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused, bool index_projected);
+void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused);
 void ple_hash_seqs(const Pass& ps, const PleBlock& b, const Launch* L = nullptr);
 void ple_convolve_seqs(const Pass& ps, const PleBlock& b);
 // The round's tables for regions/batch_rel.cpp's launches, an entry a row for each ShortConv state (the state of a
@@ -260,8 +415,8 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 // DSpark), kHcStack (regions/batch_hc.cpp: hyper-connections, and their MTP layer).  shared_stack gives a model the
 // first whose model hook takes it, once, at open (alloc_batch keeps it: BatchRounds::stack, with what the stack's
 // rounds need of the model); run_batch reaches the hooks through SharedRows, launch_batch through shares_round and
-// one_launch.  Beside its hooks a stack has where its layers hand a round's rows over (Pass::batch,
-// regions/layers.cpp: to the stack's *_seqs functions above), in launch_batch a sequence's rows of its buffers
+// one_launch.  Beside its hooks a stack has where its layers hand a round's rows over (Pass::batch: to
+// the stack's *_seqs functions above), in launch_batch a sequence's rows of its buffers
 // (slice) and its tables of a round (seq_tables).
 //   model: whether a model's rounds of several sequences share on this stack: what its layers and drafter take of
 //     the model's blocks.  A model with what only a stack runs (needs_stack) and no stack runs its rounds one after
@@ -408,27 +563,21 @@ void dspark_context(const Pass& ps, const DSparkBlock& b, bool fused = false);
 void dspark_context_layers(const flyx_bmodel* m, const DSparkBlock& b, const RowView& rv, int R, const float* feats,
                            const float* const* taps, const std::function<void()>& ring,
                            const std::function<void(const DSparkLayer&)>& cache);
-// A block's own adapters (ABI 43) on its last linear (x its float32 input rows, ldx apart), added to rv.b.x; ldu:
-// RowNeeds::lora.  lora_begin then lora_in_end does the same for the linears that read one input,
-// added to rv.b.proj's columns in turn (out[i] each).
-void lora_out(const RowView& rv, const Adapters& l, int linear, const float* x, int ldx, int K, int H, int R, int ldu,
-              const Launch& L);
 // A block's norm and in-projection with its adapters' first product beside it (lora_begin), the norm's float32 rows
 // (rv.b.h, beside a fused producer's staged ones) theirs.
 void norm_project_adapted(const RowView& rv, int R, const Norm& n, const Lin& w, int N, int H, bool fused,
-                          const Adapters& l, int ldu);
+                          const Adapters& l);
 // Returns a shallow copy of L with side cleared whenever lora_begin owns L.side (avoiding double-recording
 // L.side->fork / overwriting L.side->join when the concurrent base GEMM runs gemm_blocks_staged_runs).
 Launch lora_base_launch(const Launch& L, int rank, int R);
-// The same in two steps around the linear's own GEMM: lora_begin before it (u = a x, its float32 rows on the
-// launch's side stream beside the GEMM), then lora_in_end / lora_out_end after it (a prefill pass's u past
-// kLoraEarlyRows; the join, then y += b u); x, ldx and K the same to both.
-void lora_begin(const RowView& rv, LoraDownMat a, int n, const float* x, int ldx, int K, int R, int ldu,
-                const Launch& L);
+// The same in two steps around the linears' own GEMM: lora_begin before it (u = a x, its float32 rows on the launch's
+// side stream beside the GEMM), then lora_in_end after it (a prefill pass's u past kLoraEarlyRows; the join, then
+// y += b u, to rv.b.proj's columns in turn, out[i] each); x, ldx and K the same to both.
+void lora_begin(const RowView& rv, LoraDownMat a, int n, const float* x, int ldx, int K, int R, const Launch& L);
 void lora_in_end(const RowView& rv, const Adapters& l, int linears, const int* out, const float* x, int ldx, int K,
-                 int R, int ldu, const Launch& L);
-void lora_out_end(const RowView& rv, const Adapters& l, int linear, const float* x, int ldx, int K, int H, int R,
-                  int ldu, const Launch& L, float* dst = nullptr);
+                 int R, const Launch& L);
+// gate's and up's second products in the activation's launch (swiglu_split's lora), where it takes them.
+std::optional<LoraGlu> lora_in_glu(const RowView& rv, const Adapters& l, int H, int R, const Launch& L);
 void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused = false);
 // Gemma 4's E2B / E4B: every layer's input of its own into RowBufs::pli.
 void per_layer_input_layer(const Pass& ps, const PerLayerInputBlock& q);
@@ -470,11 +619,11 @@ bool gdn_rounds_fit(const BatchPass& bp, const GdnBlock& g);
 void gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, bool round, const Launch& L, bool fused_recur = false);
 // qsa_decode_tc: what a QSA layer's rows on its decode / narrow kernel (a round's, a narrow pass's and, under
 // attention=split, those of a wide prompt pass that attn_layer gives the indexed path) ask of the kernel's
-// tensor-core form under L's kernel options (indexed_attention's and qsa_selected_attention's decode_tc_parts).
+// tensor-core form under L's kernel options (QsaAttend::tc_parts).
 // attn_layer and the hyper-connection stack's attn_seq (regions/batch_hc.cpp) both ask it: a sequence's rows take
 // one kernel in a round of its own and in a round of several sequences.
 int qsa_decode_tc(const Launch& L);
-// regions/plan.cpp: copy a drafter tap node's rows (residual, final-normed residual, or hyper-connection stream mean)
+// regions/nodes.cpp: copy a drafter tap node's rows (residual, final-normed residual, or hyper-connection stream mean)
 // from `rv` into `paged_dst` (if non-null, with leading dimension `m->hidden` and slot 0) or `rv.b.feats +
 // feats_offset` (with leading dimension `rv.ld_feats` and slot `n.arg0`), starting at row `skip` for `count` rows.
 void run_tap(const flyx_bmodel* m, const RowView& rv, const flyx_node& n, const Block* b, int skip, int count,

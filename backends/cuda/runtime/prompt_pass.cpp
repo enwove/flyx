@@ -47,10 +47,8 @@ struct PleRows {
 
 // The vocabulary of the head the plan scores with.
 int scored_vocab(const flyx_plan* p, const flyx_bmodel* m) {
-  for (size_t i = 0; i < p->nodes.size(); ++i)
-    if (p->nodes[i].kind == FLYX_NODE_RUN && p->nodes[i].arg0 && p->block[i])
-      if (const auto* head = std::get_if<HeadBlock>(p->block[i])) return head->vocab;
-  return m->vocab;
+  const HeadBlock* const head = last_row_head(p);
+  return head ? head->vocab : m->vocab;
 }
 
 int refuse_score(const flyx_plan* p, const flyx_bmodel* m, const flyx_prefill_input& in) {
@@ -82,8 +80,7 @@ int refuse_prompt(const flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in)
   if (in->n_embeds < 0 || in->n_embeds > n) return fail("prefill_ex: n_embeds out of range");
   if (in->n_embeds > 0 && (!in->embeds || !in->embed_rows)) return fail("prefill_ex: missing embeds or embed_rows");
   if (in->return_to_decode != 0 && in->return_to_decode != 1) return fail("prefill_ex: return_to_decode is not 0 or 1");
-  std::string why;
-  if (in->capture && !validate_capture(s->m, in->capture, &why)) return fail("prefill_ex: " + why);
+  if (const std::string why = s->m->capture.refusal(in->capture); !why.empty()) return fail("prefill_ex: " + why);
   if (in->score)
     if (const int rc = refuse_score(p, s->m, *in)) return rc;
   return refuse_unknown_state(s, "prefill");
@@ -223,7 +220,8 @@ int PromptPass::settle() {
   leave_lead(s_);
   late_before(s_, n_, false);  // a checkpoint's rings this pass's rows would reach, ahead of it
   // The pass's context step writes its rows after every row before them.  A prefill plan's publish settled the rows
-  // kept before it (enter_pass_plan: its weights may have no pages here); these were kept with none published since.
+  // kept before it (layouts.cpp enter_plan: its weights may have no pages here); these were kept with none published
+  // since.
   settle_kept(s_);
   settle_fold(s_);  // the pass's gated delta nets start from the last round's state
   if (!flyx_room(s_->position + n_, s_->max_ctx)) return fail("context is full");
@@ -296,10 +294,10 @@ int PromptPass::clear_buffers() {
     if (!m_->paged || !m_->paged->owns_carried_prefill_in_arena(p_->max_rows, p_->owned_layer_major.sub_rows))
       return fail("prefill_ex: pool-backed carried prefill plan does not match active phase-0 streaming arena");
     const size_t at = m_->paged->carried_prefill_offset();
-    if (p_->owned_prefill_alloc != m_->paged->objects().stream_arena_ptr() + at)
+    if (p_->owned_prefill_alloc != m_->paged->objects().arena().ptr() + at)
       carve_pool_prefill(m_, p_, p_->max_rows);
     if (p_->owned_prefill_pool_bytes > 0) {
-      m_->paged->wait_evict_fences_for_range(s_->st, at, at + p_->owned_prefill_pool_bytes);
+      m_->paged->evictions().before_write(s_->st, at, at + p_->owned_prefill_pool_bytes);
       CK(cudaMemsetAsync(p_->owned_prefill_alloc, 0, p_->owned_prefill_pool_bytes, s_->st));
     }
   } else if (!own_buffers_ && m_->prefill_dirty && m_->prefill_zero_ptr && m_->prefill_zero_bytes > 0) {

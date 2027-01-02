@@ -2,7 +2,8 @@
 #include "core/os/disk_bytes.h"
 
 #include <algorithm>
-#include <charconv>
+
+#include "core/interfaces/read_number.h"
 
 namespace flyx::os {
 
@@ -25,11 +26,7 @@ DiskBytes parse_diskstats(std::string_view text, const std::function<bool(std::s
     }
     if (n < 10 || !whole_disk(field[2])) continue;
     uint64_t read = 0, written = 0;
-    const auto number = [](std::string_view s, uint64_t* v) {
-      const auto r = std::from_chars(s.data(), s.data() + s.size(), *v);
-      return r.ec == std::errc() && r.ptr == s.data() + s.size();
-    };
-    if (!number(field[5], &read) || !number(field[9], &written)) continue;
+    if (!interfaces::read_number(field[5], &read) || !interfaces::read_number(field[9], &written)) continue;
     out.read += read * kSector;
     out.written += written * kSector;
     out.known = true;

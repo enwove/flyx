@@ -115,6 +115,18 @@ void test_row_bytes_and_sizing() {
   const auto sw4 = plan::ExactStepWorkModel::from_desc(d, {}, KvFormat::nvfp4);
   check(sw4->visits().size() == 1 && sw4->visits()[0].kv_bytes_per_token == 304.0,
         "ExactStepWorkModel NVFP4 Muse 128x2 = 304 B/tok");
+  // What a position's read is priced at is what the cache's object holds of it, in every format, scales and all, and
+  // in a window's cache, which stays binary16.
+  for (const KvFormat fmt : {KvFormat::binary16, KvFormat::fp8, KvFormat::nvfp4}) {
+    req.kv_format = fmt;
+    for (const interfaces::KvCache* kv : {&global_kv, &swa_kv}) {
+      blk.attn.window = kv->window;
+      const auto work = plan::ExactStepWorkModel::from_desc(d, {}, fmt);
+      check(work->visits()[0].kv_bytes_per_token == double(kv->row_bytes(req)),
+            "ExactStepWorkModel reads the bytes the cache keeps, format " + std::to_string(int(fmt)) + ", window " +
+                std::to_string(kv->window));
+    }
+  }
 }
 
 void test_pack_unpack_matches_round_nvfp4() {

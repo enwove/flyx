@@ -3,6 +3,7 @@
 // gives up residents until it fits and its arena leaves the decode pool alone (StayVariant::trim), and is quoted.
 // Where it reads cold experts in place, the plan that streams them instead is made too, and the two compared.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <map>
 #include <unordered_map>
@@ -15,6 +16,7 @@
 #include "core/plan/plan_contents.h"
 #include "core/plan/prefill_layout.h"
 #include "core/plan/request_walk.h"
+#include "core/plan/residency_candidate.h"
 #include "core/plan/sort_value.h"
 #include "core/plan/stream_arena.h"
 #include "core/plan/walk_index.h"
@@ -105,14 +107,14 @@ struct StayPass {
         index(m),
         options(state_walk_options(t.req.state, 0, shape_budgets.carried_prefill_bytes)),
         budgets(shape_budgets),
-        granule(options.held_granule_bytes ? options.held_granule_bytes : kLegacyVmmGranuleBytes),
+        granule(options.held_granule_bytes),
         home(t.home),
         shares(m, t.req.expert_heat) {
     budgets.device_bytes = min_device_budget(budgets.device_bytes, t.req.state.decode_budgets);
   }
 
   bool fits_device(const WalkResult& r) const {
-    return r.valid && (budgets.device_bytes == 0 || walk_held_vram(r) <= budgets.device_bytes);
+    return r.valid && (budgets.device_bytes == 0 || r.held_peak_bytes <= budgets.device_bytes);
   }
   bool fits(const WalkResult& r) const { return fits_device(r) && budgets.pinned_cap().holds(r.host_peak_bytes); }
 
@@ -179,6 +181,15 @@ class TrimQueue {
   }
 
   bool empty() const { return ids_.empty(); }
+  // What giving up `ids` costs, in the queue's terms: the bytes of each class of residents, the last to leave first.
+  std::array<uint64_t, 6> cost(const std::vector<size_t>& ids) const {
+    std::array<uint64_t, 6> bytes{};
+    for (const size_t id : ids) {
+      const ResourceObject& o = m_.objects[id];
+      bytes[size_t((o.kind == ObjectKind::expert_group ? 5 : 2) - leaving_[id])] += o.bytes;
+    }
+    return bytes;
+  }
   const ResourceObject& front() const { return m_.objects[size_t(ids_.front())]; }
   size_t pop() {
     std::pop_heap(ids_.begin(), ids_.end(), later());
@@ -249,16 +260,41 @@ class StayVariant {
   StayVariant(StayPass& pass, bool stream_cold_experts) : p_(pass), stream_cold_experts_(stream_cold_experts) {}
 
   // Whether it has a plan with a feasible quote, then in `answer`.
-  bool solve(bool may_trim) {
+  bool solve(bool may_trim, int read_embedding = -1) {
     place();
+    if (read_embedding >= 0) {
+      evict(size_t(read_embedding), /*must_stream=*/false);
+      resident_bytes_ -= p_.m.objects[size_t(read_embedding)].bytes;
+    }
     wr_ = walk(p_.index, wp_, p_.options);
-    if (may_trim && resident_bytes_ > 0 && (!p_.fits(wr_) || arena_moves_home(ceiling())) && !trim()) return false;
+    trimmed_ = may_trim && resident_bytes_ > 0 && (!p_.fits(wr_) || arena_moves_home(ceiling()));
+    if (trimmed_ && !trim()) return false;
     if (!p_.fits(wr_)) return false;
     keep_home_mirrors();
     return price();
   }
 
   bool reads_experts_in_place() const { return reads_experts_in_place_; }
+
+  // Only a table the bound layout actually mirrors in pinned RAM can leave without a copy. A tied head reads the
+  // whole table (as does a use with no in-place count), so giving it up cannot save a full sweep.
+  int mirrored_embedding() const {
+    if (!trimmed_ || !p_.t.req.state.host_tiers_fixed || !p_.home.states_ownership()) return -1;
+    const WalkPlan& plan = answer.plan.walk_plan;
+    const HardwareSpeeds& speeds = *p_.t.req.speeds;
+    for (const ResourceObject& o : p_.m.objects) {
+      const size_t id = size_t(o.id);
+      if (o.kind != ObjectKind::embed_weights || plan.keep[id] != Keep::resident || !p_.home.mirrors(o) ||
+          !p_.index.whole_weight(id) || p_.index.in_place_bytes(id) >= o.bytes ||
+          !reads_embedding_in_place(p_.index, id, host_copy_pageable(plan, id), speeds.pcie_h2d_bytes_per_ms,
+                                    speeds.host_read_bytes_per_ms))
+        continue;
+      const auto uses = p_.index.whole_in_place(id);
+      if (std::find(uses.begin(), uses.end(), 0) == uses.end() && p_.t.moves.codes(p_.m)[id] == kMoveInDeviceCopy)
+        return o.id;
+    }
+    return -1;
+  }
 
   PrefillAnswer answer;
 
@@ -326,6 +362,7 @@ class StayVariant {
   // Takes a resident off the device: read in place where the pass may, else streamed.
   void evict(size_t id, bool must_stream) {
     const ResourceObject& o = p_.m.objects[id];
+    gone_.push_back(id);
     const bool pageable = host_copy_pageable(wp_, id);
     const Keep keep = must_stream ? Keep::streamed
                                   : stay_home_weight_keep(Keep::host_read, o.kind, pageable, p_.rows,
@@ -340,9 +377,14 @@ class StayVariant {
   // The decode layout packs residents right up to its budget: gives up the fewest, the least worth keeping, that make
   // room for the pass's workspace and rows, then those the arena needs gone to leave the decode's other slots in place.
   bool trim() {
+    const WalkPlan placed = wp_;
     TrimQueue queue(p_, wp_);
     if (!p_.fits(wr_) && !trim_to_device(&queue)) return false;
-    trim_dense_layers(&queue);
+    if (p_.fits(wr_) && arena_moves_home(ceiling())) {
+      const uint64_t arena = wr_.stream_arena_bytes, top = ceiling();
+      trim_dense_layers(&queue);
+      take_one_stretch(placed, queue, arena, top);
+    }
     clear_low_slots();
     return true;
   }
@@ -383,10 +425,61 @@ class StayVariant {
       WalkResult trimmed = walk(p_.index, wp_, p_.options);
       if (!p_.fits(trimmed)) {
         wp_ = std::move(before);
+        gone_.pop_back();
         return;
       }
       wr_ = std::move(trimmed);
     }
+  }
+
+  // The other way to a place for the arena: of the layout as it was placed, the one stretch of the decode's pool whose
+  // dense layers leave cheapest, those next to the room above the pool, say.  Taken where it costs less than what the
+  // queue gave up, or where that made no place.
+  void take_one_stretch(const WalkPlan& placed, const TrimQueue& queue, uint64_t arena, uint64_t top) {
+    const bool has_place = !arena_moves_home(ceiling());
+    WalkPlan queue_plan = std::exchange(wp_, placed);
+    WalkResult queue_walk = wr_;
+    std::vector<size_t> queue_gone = std::exchange(gone_, {});
+    for (;;) {
+      const std::vector<size_t> layers = cheapest_stretch(queue, arena, top);
+      if (layers.empty() || (has_place && queue.cost(layers) >= queue.cost(queue_gone))) break;
+      for (const size_t id : layers) evict(id, /*must_stream=*/false);
+      wr_ = walk(p_.index, wp_, p_.options);
+      if (!p_.fits(wr_)) break;
+      if (!arena_moves_home(ceiling())) return;
+      if (wr_.stream_arena_bytes <= arena) break;
+      arena = wr_.stream_arena_bytes;  // what streams now needs more: another stretch, of all the layers again
+      wp_ = placed;
+      gone_.clear();
+    }
+    wp_ = std::move(queue_plan);
+    wr_ = std::move(queue_walk);
+    gone_ = std::move(queue_gone);
+  }
+
+  // The dense layers in the stretch of the decode's pool, up to `top`, that holds `arena` bytes once they are gone and
+  // whose layers leave cheapest; none where each such stretch holds something else the plan keeps.
+  std::vector<size_t> cheapest_stretch(const TrimQueue& queue, uint64_t arena, uint64_t top) {
+    const std::vector<PoolSlotLayout>& slots = p_.home_slots().slots;
+    std::vector<size_t> best;
+    uint64_t from = 0;
+    for (size_t first = 0; first <= slots.size(); ++first) {
+      std::vector<size_t> layers;
+      for (size_t next = first;; ++next) {
+        const uint64_t to = next < slots.size() ? slots[next].offset : top;
+        if (to >= from && to - from >= arena) {
+          if (best.empty() || queue.cost(layers) < queue.cost(best)) best = std::move(layers);
+          break;
+        }
+        if (next == slots.size() || slots[next].object_id < 0) break;
+        const size_t id = size_t(slots[next].object_id);
+        if (wp_.keep[id] != Keep::resident) continue;
+        if (p_.m.objects[id].kind != ObjectKind::dense_weights) break;
+        layers.push_back(id);
+      }
+      if (first < slots.size()) from = align_pool_slot(slots[first].offset + slots[first].bytes);
+    }
+    return best;
   }
 
   // Where the arena still reaches kept slots (the head at offset 0, the lowest layers), gives those up from the bottom
@@ -468,7 +561,9 @@ class StayVariant {
   const bool stream_cold_experts_;
   WalkPlan wp_;
   WalkResult wr_;
+  std::vector<size_t> gone_;  // the residents given up
   uint64_t resident_bytes_ = 0;
+  bool trimmed_ = false;
   bool reads_experts_in_place_ = false;  // some plan on the way did
 };
 
@@ -527,15 +622,13 @@ double tiled_read_bytes(const ExpertHeatTable* heat, const ResourceObject& o, co
   constexpr double kTileRows = double(FLYX_MAX_ROWS) / 4.0;
   const int layer = o.owner.index;
   const int count = o.expert_count > 0 ? int(o.expert_count) : 1;
-  const double draws = double(rows) * double(l.top_k);
   const double uniform = double(count) / double(l.experts);
   const double share = heat && heat->has_signal(layer)
                            ? 0.5 * heat->heat_share(layer, int(o.expert_first), count, l.experts) + 0.5 * uniform
                            : uniform;
-  const double one = std::clamp(share / double(count), 0.0, 1.0);
-  const double expected = draws * one;
-  const double touched = 1.0 - std::pow(1.0 - one, draws);
-  const double rows_if_touched = std::min(double(rows), touched > 1e-12 ? (expected / touched) : 1.0);
+  const double one = interfaces::op_sizing::expert_touch(share, count, l.top_k, 1);
+  const double touched = interfaces::op_sizing::expert_touch(share, count, l.top_k, rows);
+  const double rows_if_touched = touched > 1e-12 ? double(rows) * one / touched : 1.0;
   const double sweeps = 1.0 + std::max(0.0, rows_if_touched - 2.0) / kTileRows;
   return use_bytes * touched * sweeps;
 }
@@ -563,17 +656,16 @@ double unbilled_read_bytes(const StayPass& p, const PrefillAnswer& in_place) {
   return bytes;
 }
 
-// The two quotes compared with what neither bills: the reads above, and each streamed group's launches.
-bool streaming_experts_wins(const StayPass& p, const PrefillAnswer& in_place, const PrefillAnswer& streamed) {
+// A quote with what it does not bill: the reads above, and each streamed group's launches.
+PrefillQuoteKeys stay_keys(const StayPass& p, const PrefillAnswer& a, bool stream_cold_experts) {
   constexpr double kPullOps = 4.0;  // a slot's wait, the copy, its record, the compute's wait
   const HardwareSpeeds& speeds = *p.t.req.speeds;
   const double pull_ms = kPullOps * std::max(0.0, speeds.gpu_launch_overhead_ms);
   const double read_rate = std::max(speeds.mapped_read_bytes_per_ms(), 1.0);
-  PrefillQuoteKeys a = in_place.quote.keys, b = streamed.quote.keys;
-  a.total_ms = std::max(0.0, a.total_ms + unbilled_read_bytes(p, in_place) / read_rate) +
-               double(streamed_expert_pulls(p, in_place)) * pull_ms;
-  b.total_ms += double(streamed_expert_pulls(p, streamed)) * pull_ms;
-  return better_keys(b, a);
+  PrefillQuoteKeys keys = a.quote.keys;
+  if (!stream_cold_experts) keys.total_ms = std::max(0.0, keys.total_ms + unbilled_read_bytes(p, a) / read_rate);
+  keys.total_ms += double(streamed_expert_pulls(p, a)) * pull_ms;
+  return keys;
 }
 
 }  // namespace
@@ -594,8 +686,25 @@ bool StayHome::try_width(int pass_rows, bool may_trim) {
   StayVariant streamed(pass, /*stream_cold_experts=*/true);
   const bool streams = pass_rows > FLYX_MAX_ROWS && in_place.reads_experts_in_place() && streamed.solve(may_trim);
   if (!reads && !streams) return false;
-  const bool take_streamed = streams && (!reads || streaming_experts_wins(pass, in_place.answer, streamed.answer));
-  answer = std::move(take_streamed ? streamed.answer : in_place.answer);
+  const bool take_streamed = streams && (!reads || better_keys(stay_keys(pass, streamed.answer, true),
+                                                              stay_keys(pass, in_place.answer, false)));
+  StayVariant& best = take_streamed ? streamed : in_place;
+  // The short prompt already has its width. Try freeing the embedding instead of displacing layers, without
+  // admitting a new width or changing the split. Its return to decode and both pool moves count too.
+  if (pass_rows == t_.rows && pass_rows < t_.req.state.min_shape_rows) {
+    const int embed = best.mirrored_embedding();
+    StayVariant alternate(pass, take_streamed);
+    if (embed >= 0 && alternate.solve(/*may_trim=*/true, embed)) {
+      HomePool pool = pool_;
+      const auto keys = [&](const PrefillAnswer& a) {
+        PrefillQuoteKeys k = stay_keys(pass, a, take_streamed);
+        k.total_ms += pool.repack_ms(pass.m, a.plan.walk_plan, a.plan.walk_result, pass.budgets);
+        return k;
+      };
+      if (better_keys(keys(alternate.answer), keys(best.answer))) best.answer = std::move(alternate.answer);
+    }
+  }
+  answer = std::move(best.answer);
   return true;
 }
 

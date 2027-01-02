@@ -36,6 +36,9 @@ struct PageGatherCtx {
   int max_misses = 0;
   int cap = 0;
   int device_positions = 0;          // k_page/v_page/ks_page/vs_page start at position device_positions
+#ifdef __cpp_impl_three_way_comparison  // the host's sources; the kernels' are C++17
+  bool operator==(const PageGatherCtx&) const = default;
+#endif
 };
 
 // Descriptor for draining a pageable layer's newly committed rows from its GPU tail ring into a per-round-slot mapped
@@ -105,6 +108,9 @@ struct KvRef {
   bool host_writes = false;
   // Data-plane format when ks != nullptr: fp8 (default for legacy {k, v, ks, vs} initializers) or nvfp4.
   kv_storage::KvFormat fmt = kv_storage::KvFormat::binary16;
+#ifdef __cpp_impl_three_way_comparison
+  bool operator==(const KvRef&) const = default;
+#endif
   __host__ __device__ bool scaled() const { return ks != nullptr; }
   __host__ __device__ bool nvfp4() const { return fmt == kv_storage::KvFormat::nvfp4; }
   __host__ __device__ bool fp8() const { return ks != nullptr && fmt != kv_storage::KvFormat::nvfp4; }

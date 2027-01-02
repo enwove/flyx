@@ -56,49 +56,40 @@ inline constexpr int route_pass_rows_a_block(int sku, int experts, int k, bool b
   return 0;
 }
 
+// A table's rule for a projection [n, k] in a pass of `rows` rows; null: none.
+template <class Rule>
+inline constexpr const Rule* projection_rule(const Rule* rules, int count, int sku, int n, int k, int rows) {
+  for (int i = 0; i < count; ++i) {
+    const Rule& r = rules[i];
+    if (r.sku == sku && r.n == n && r.k == k && r.lo <= rows && rows <= r.hi) return &r;
+  }
+  return nullptr;
+}
+
 // A bf16 prompt GEMM's tensor-core configuration (kTcConfigs); -1: tc_auto_config.
 inline constexpr int prefill_tc_cfg(int sku, int n, int k, int rows) {
-  for (int i = 0; i < tables::kPrefillTcCount; ++i) {
-    const auto& r = tables::kPrefillTc[i];
-    if (r.sku == sku && r.n == n && r.k == k && r.lo <= rows && rows <= r.hi) return r.cfg;
-  }
-  return -1;
+  const auto* r = projection_rule(tables::kPrefillTc, tables::kPrefillTcCount, sku, n, k, rows);
+  return r ? r->cfg : -1;
 }
 
 // A Q8_0 projection's prompt pass on gemm_q8_0_pass's tiles where the TMA kernel (option q8_tma) would run it.
 inline constexpr bool q8_0_tiles(int sku, int n, int k, int rows) {
-  for (int i = 0; i < tables::kQ8_0TilesCount; ++i) {
-    const auto& r = tables::kQ8_0Tiles[i];
-    if (r.sku == sku && r.n == n && r.k == k && r.lo <= rows && rows <= r.hi) return true;
-  }
-  return false;
+  return projection_rule(tables::kQ8_0Tiles, tables::kQ8_0TilesCount, sku, n, k, rows) != nullptr;
 }
 
 // A Q5_0 projection's prompt pass on gemm_q8_0_pass's tiles instead of the blocks_q8 rules'.
 inline constexpr bool q5_0_pass(int sku, int n, int k, int rows) {
-  for (int i = 0; i < tables::kQ5_0PassCount; ++i) {
-    const auto& r = tables::kQ5_0Pass[i];
-    if (r.sku == sku && r.n == n && r.k == k && r.lo <= rows && rows <= r.hi) return true;
-  }
-  return false;
+  return projection_rule(tables::kQ5_0Pass, tables::kQ5_0PassCount, sku, n, k, rows) != nullptr;
 }
 
 // A Q4_0 projection's prompt pass on gemm_q8_0_pass's tiles instead of the blocks_q8 rules'.
 inline constexpr bool q4_0_pass(int sku, int n, int k, int rows) {
-  for (int i = 0; i < tables::kQ4_0PassCount; ++i) {
-    const auto& r = tables::kQ4_0Pass[i];
-    if (r.sku == sku && r.n == n && r.k == k && r.lo <= rows && rows <= r.hi) return true;
-  }
-  return false;
+  return projection_rule(tables::kQ4_0Pass, tables::kQ4_0PassCount, sku, n, k, rows) != nullptr;
 }
 
 // An IQ4_NL projection's prompt pass on gemm_q8_0_pass's tiles instead of the blocks_q8 rules'.
 inline constexpr bool iq4_nl_pass(int sku, int n, int k, int rows) {
-  for (int i = 0; i < tables::kIq4NlPassCount; ++i) {
-    const auto& r = tables::kIq4NlPass[i];
-    if (r.sku == sku && r.n == n && r.k == k && r.lo <= rows && rows <= r.hi) return true;
-  }
-  return false;
+  return projection_rule(tables::kIq4NlPass, tables::kIq4NlPassCount, sku, n, k, rows) != nullptr;
 }
 
 }  // namespace flyx::cuda

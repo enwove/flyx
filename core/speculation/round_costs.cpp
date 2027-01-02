@@ -6,13 +6,13 @@
 
 namespace flyx {
 
-void RoundCosts::reset(const std::vector<double>& base_ms, int at, const std::vector<int>* narrower) {
+void RoundCosts::reset(const std::vector<double>& base_ms, int at, const std::vector<int>* narrower, bool learns) {
   std::lock_guard<std::mutex> lock(mu_);
   lines_.assign(base_ms.size(), Line{});
   for (size_t i = 0; i < base_ms.size(); ++i) {
     Line& l = lines_[i];
     const double a = base_ms[i];
-    l.a0 = std::isfinite(a) && a > 0 ? a : 0.0;  // 0: untimed, its first reading takes the load's place
+    l.load = l.a0 = std::isfinite(a) && a > 0 ? a : 0.0;  // 0: untimed, its first reading takes the load's place
     const int n = narrower && i < narrower->size() ? (*narrower)[i] : -1;
     l.narrower = n >= 0 && size_t(n) < base_ms.size() && n != int(i) ? n : -1;
   }
@@ -37,11 +37,18 @@ void RoundCosts::reset(const std::vector<double>& base_ms, int at, const std::ve
     if (l.a0 > 0 && (untimed_ == 0 || l.a0 < untimed_)) untimed_ = l.a0;
   if (!(untimed_ > 0)) untimed_ = 1.0;
   at_ = at;
+  verifier_ms_ = verifier_weight_ = 0;
+  learns_ = learns;
 }
 
 size_t RoundCosts::size() const {
   std::lock_guard<std::mutex> lock(mu_);
   return lines_.size();
+}
+
+double RoundCosts::load_ms(size_t round) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return round < lines_.size() ? lines_[round].load : 0.0;
 }
 
 double RoundCosts::x_of(int context) const { return std::max(0, context - at_) / 1000.0; }
@@ -117,19 +124,26 @@ double RoundCosts::priced(size_t round, double x) const {
 
 bool RoundCosts::learned(size_t round) const {
   std::lock_guard<std::mutex> lock(mu_);
-  return round < lines_.size() && lines_[round].s1 >= 1.0;
+  return !learns_ || (round < lines_.size() && lines_[round].s1 >= 1.0);
+}
+
+bool RoundCosts::learns() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return learns_;
 }
 
 double RoundCosts::cost(size_t round, int context) const {
   std::lock_guard<std::mutex> lock(mu_);
-  return round < lines_.size() ? priced(round, x_of(context)) : 1.0;
+  if (round >= lines_.size()) return 1.0;
+  if (!learns_) return lines_[round].a0 > 0 ? prior(lines_[round], x_of(context)) : untimed_;
+  return priced(round, x_of(context));
 }
 
-void RoundCosts::observe(size_t round, int context, double ms) {
+bool RoundCosts::observe(size_t round, int context, double ms) {
   std::lock_guard<std::mutex> lock(mu_);
-  if (round >= lines_.size() || !(ms > 0) || !std::isfinite(ms)) return;
+  if (!learns_ || round >= lines_.size() || !(ms > 0) || !std::isfinite(ms)) return false;
   Line& l = lines_[round];
-  if (!(l.a0 > 0)) l.a0 = ms;
+  if (!(l.a0 > 0)) l.load = l.a0 = ms;
   const double x = x_of(context), said = priced(round, x), y = std::clamp(ms, said / kClip, said * kClip);
   l.reach = std::max(x, kKeep * l.reach);
   l.s1 = kKeep * l.s1 + 1;
@@ -137,10 +151,26 @@ void RoundCosts::observe(size_t round, int context, double ms) {
   l.sxx = kKeep * l.sxx + x * x;
   l.sy = kKeep * l.sy + y;
   l.sxy = kKeep * l.sxy + x * y;
+  return true;
+}
+
+void RoundCosts::observe_verifier(double chain_load_ms, double ms) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!learns_ || lines_.empty() || !(ms > 0) || !std::isfinite(ms)) return;
+  const double base = lines_.front().load;
+  if (!(base > 0 && base <= chain_load_ms)) return;
+  // priced() compares the priors across widths. Keep them on one scale once a lookup
+  // teaches the fit, or a later chain can erase the price gap to an unread width.
+  if (std::ranges::any_of(lines_, [](const Line& l) { return l.s1 > 0; })) return;
+  verifier_ms_ = kKeep * verifier_ms_ + std::min(base, ms);
+  verifier_weight_ = kKeep * verifier_weight_ + 1;
+  const double scale = verifier_ms_ / (verifier_weight_ * base);
+  for (Line& l : lines_) l.a0 = l.load * scale;
 }
 
 void RoundCosts::layout_changed() {
   std::lock_guard<std::mutex> lock(mu_);
+  verifier_ms_ = verifier_weight_ = 0;
   for (Line& l : lines_) {
     // After eliminating the intercept in fit_line, this is the readings' weight against kSlopeRounds.
     // Keep an older, longer prior through a few short readings, but let a well measured slope replace
@@ -150,6 +180,7 @@ void RoundCosts::layout_changed() {
       l.b0 = fit_line(l).b;
       l.prior_reach = l.reach;
     }
+    l.a0 = l.load;
     l.reach = l.s1 = l.sx = l.sxx = l.sy = l.sxy = 0.0;
   }
 }

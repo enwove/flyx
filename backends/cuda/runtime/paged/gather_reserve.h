@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // How many gather rows a sequence reserves for a separately stored gate/up layer (bind_weights.cpp
-// max_paged_gather_rows; the round that spends them is layers.cpp's sep_gather).  Plain C++: tested without a GPU
+// max_paged_gather_rows; the round that spends them is moe.cpp's sep_gather).  Plain C++: tested without a GPU
 // (tests/backends/cuda/prefill_resources_test.cpp).
 //
 // A first session builds its sequence after the phase=0 publish that probes the separate class (its rates in

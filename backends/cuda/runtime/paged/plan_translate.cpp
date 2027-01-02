@@ -19,7 +19,6 @@ namespace flyx::cuda::paged {
 
 namespace {
 
-using PoolSlot = PagedRuntime::PoolSlot;
 
 void check_arrays(const PlanInput& plan) {
   if (plan.pull_ahead < 0) refuse_plan<std::invalid_argument>("pull_ahead must be at least 1");
@@ -166,11 +165,11 @@ class PlanTranslator {
     tp_.weights_stay = stay_ != nullptr;
 
     PlanObjectIds ids = register_objects();
-    const PlanObjects objects(rt_.table_, rt_.session_of_, rt_.active_classes_mask_, plan_.session_id, ids);
+    const PlanObjects objects(rt_.table_, rt_.sessions_.owners(), rt_.active_classes_mask_, plan_.session_id, ids);
     const PlanSteps steps = read_steps(objects);
     read_residents(objects);
     lay_out_pool();
-    tp_.prev_arena_mapped = rt_.table_.stream_arena_mapped_bytes();
+    tp_.prev_arena_mapped = rt_.table_.arena().mapped_bytes();
     tp_.arena_mapped_target = tp_.prev_arena_mapped;
     if (tp_.simulate_pools) {
       fit_device(objects, steps);
@@ -189,7 +188,7 @@ class PlanTranslator {
  private:
   // Everything a refusal can find in the objects is checked before the first of them enters the table.
   PlanObjectIds register_objects() {
-    check_plan_objects(plan_, rt_.table_, rt_.session_of_, rt_.active_classes_mask_);
+    check_plan_objects(plan_, rt_.table_, rt_.sessions_.owners(), rt_.active_classes_mask_);
     check_step_workspaces(plan_);
     if (rt_.workspace_id_ >= 0 && plan_.max_workspace_bytes > 0 && !plan_.loads()) {
       const size_t need = vmm::round_up(size_t(plan_.max_workspace_bytes), granule_);
@@ -210,8 +209,6 @@ class PlanTranslator {
     tp_.carried_bytes = arena.carried_end - arena.begin;
     tp_.ws_active = (rt_.active_classes_mask_ & object_class_bit(ObjectClass::workspace)) != 0;
     PlanSteps steps = read_plan_steps(plan_, objects, arena, granule_, tp_.ws_active);
-    tp_.saw_ws_in_arena = steps.workspace_in_arena;
-    tp_.saw_ws_outside_arena = steps.workspace_outside_arena;
     // A decode plan's arena is its dense ring's two slots (decode_dense_ring.cpp): mapped with the pool, no piece in it.
     const bool dense_ring = plan_.decodes() && plan_.stream_arena_bytes > 0;
     tp_.arena_end = steps.uses_arena || tp_.carried_bytes > 0 || dense_ring ? arena.end : 0;
@@ -255,13 +252,12 @@ class PlanTranslator {
     rt_.first_pack_candidates_ = std::move(load.first_pack);
     rt_.first_pack_planned_slots_ = std::move(load.first_pack_slots);
     rt_.dual_copy_host_tids_ = std::move(load.dual_copy);
-    rt_.load_arena_bytes_ = size_t(plan_.stream_arena_bytes);
   }
 
   // The decode layout after this plan, and how far each phase's part of the pool reaches.
   void lay_out_pool() {
     tp_.next_shared_pool_enabled = rt_.shared_phase_pool_enabled_ || !tp_.pool_slots.empty() || tp_.arena_end > 0 ||
-                                   rt_.table_.stream_arena_mapped_bytes() > 0;
+                                   rt_.table_.arena().mapped_bytes() > 0;
     tp_.next_decode_pool_end = rt_.decode_pool_end_bytes_;
     tp_.next_prefill_pool_end = rt_.prefill_pool_end_bytes_;
     tp_.next_prefill_pool_reach = rt_.prefill_pool_reach_bytes_;
@@ -316,8 +312,7 @@ class PlanTranslator {
 
   void fit_device(const PlanObjects& objects, const PlanSteps& steps) {
     const PoolNeed pool = pool_need();
-    size_t outside_pool = size_add(fixed_resident_bytes(tp_.fixed_resident, plan_, objects, granule_),
-                                   steps.outside_workspace_bytes);
+    size_t outside_pool = fixed_resident_bytes(tp_.fixed_resident, plan_, objects, granule_);
     // Ranges mapped step by step are in no list above, only in the peak the plan states.
     if (steps.maps_own_addresses && plan_.peak_bytes > pool.least) {
       outside_pool = std::max(outside_pool, size_t(plan_.peak_bytes) - pool.least);
@@ -328,9 +323,8 @@ class PlanTranslator {
       // A live ceiling can shrink between planning and publication. No old slot has been overwritten yet.
       const size_t peak = size_add(pool.least, outside_pool);
       throw OutOfDeviceMemory("out of memory: paged PagedRuntime::load_plan: simulated device peak (" +
-                              std::to_string(peak) + " B at step " + std::to_string(steps.outside_workspace_step) +
-                              ") exceeds device pool cap (" + std::to_string(limit) + " B) by " +
-                              std::to_string(peak - limit) + " B");
+                              std::to_string(peak) + " B) exceeds device pool cap (" + std::to_string(limit) +
+                              " B) by " + std::to_string(peak - limit) + " B");
     }
     tp_.arena_mapped_target = tp_.device.arena_target(pool.wanted, granule_);
     tp_.peak_dev_bytes = outside_pool + tp_.arena_mapped_target;
@@ -379,14 +373,11 @@ class PlanTranslator {
     }
   }
 
-  bool pool_bytes_valid() const {
-    const uintptr_t base = uintptr_t(rt_.table_.stream_arena_ptr());
-    return base != 0 && base == rt_.pool_valid_va_base_;
-  }
+  bool pool_bytes_valid() const { return rt_.contents_.is_at(rt_.table_.arena().ptr()); }
 
   // A weight whose bytes are nowhere but in the pool.
   static bool only_in_pool(const ObjectRecord& rec) {
-    return is_weight_object_class(rec.kind) && !rec.has_host_copy() && !rec.has_host_backing();
+    return is_weight_object_kind(rec.kind) && !rec.has_host_copy() && !rec.has_host_backing();
   }
 
   // What the pool holds before the publish: the objects bound to a slot, and the weights left in it by an earlier plan
@@ -400,7 +391,7 @@ class PlanTranslator {
       tp_.prev_pool_by_tid[int(i)] = slot;
     }
     if (!pool_bytes_valid()) return;
-    for (const auto& [tid, slot] : rt_.pool_valid_contents_) {
+    for (const auto& [tid, slot] : rt_.contents_.slots()) {
       if (tp_.prev_pool_by_tid.count(tid) != 0 || !objects.active(tid) || !only_in_pool(objects[tid])) continue;
       if (slot.bytes == 0 || slot.offset + slot.bytes > tp_.prev_arena_mapped) continue;
       tp_.prev_high_zone_single_copy[tid] = slot;
@@ -431,11 +422,8 @@ class PlanTranslator {
       const size_t end = slot.offset + slot.bytes;
       if (need == 0 || slot.bytes < need || end > mapped_end) continue;
       if (slot.offset < tp_.arena_end && tp_.arena_begin < end) continue;
-      const auto valid = rt_.pool_valid_contents_.find(tid);
-      if (valid == rt_.pool_valid_contents_.end() || valid->second.offset != slot.offset ||
-          valid->second.bytes < need) {
-        continue;
-      }
+      const PoolSlot* const held = rt_.contents_.find(tid);
+      if (!held || held->offset != slot.offset || held->bytes < need) continue;
       if (overlaps_another(tp_.pool_slots, slot) || overlaps_another(decode_slots, slot)) continue;
       tp_.high_zone_surviving[tid] = slot;
       ++tp_.high_zone_surviving_count;

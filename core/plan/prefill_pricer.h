@@ -12,13 +12,13 @@
 #include "core/plan/move_in_source.h"
 #include "core/plan/prefill_passes.h"
 #include "core/plan/prefill_pricing.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/plan_request.h"
 #include "core/plan/walk_projection.h"
 
 namespace flyx::plan {
 
 // The one pricing of every prefill entry of a plan() call (prefill_pricing.h): a manual plan, a stay-at-home plan and
-// each shape the solver searches are quoted over the passes the work really runs, with the bind's walk contract and
+// each shape the solver searches are quoted over the passes the work really runs, with the bind's walk options and
 // host-tier facts (the snapshot's copies of the allocator's), the move from the bound layout (MoveInSource) and the
 // decode layout resumed after the last pass.  Holds references into the call: never outlives it.  Actual pass
 // manifests this pricer builds itself are built once per distinct request in this call (cached_pass_manifest): the
@@ -31,7 +31,7 @@ class PrefillPricer {
   // `budget_for_shape`: the request's budget callback as this plan() reads it (UnifiedPlanner::budget_callback), empty
   // when the request has none.
   PrefillPricer(const PlanRequest& req, int rows, const UnifiedPlan& decode_plan, const MoveInSource& move_src,
-                BudgetForShapeQueryFn budget_for_shape);
+                BudgetForShapeQueryFn budget_for_shape, QuoteWorkers& workers);
 
   // The work's passes under `shape` (its rows are not read: the work's own are split): the work's split inputs when it
   // carries them (UnifiedExecutionLoop::prepare_step splits by the same), else its rows from pos_begin with no cut,
@@ -105,13 +105,14 @@ class PrefillPricer {
   mutable std::map<PassKey, std::vector<PassEntry>> pass_cache_;
   mutable PrefillPassMemo pass_memo_;
 
+  const QuoteTasks tasks_;
   const PlanRequest& req_;
   const UnifiedPlan& decode_plan_;
   const MoveInSource& move_src_;
   const BudgetForShapeQueryFn budget_for_shape_;
   int64_t begin_ = 0;
   int64_t end_ = 0;
-  PassWalkContract contract_;
+  WalkOptions walk_;
   HostTierFacts facts_;
 };
 

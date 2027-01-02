@@ -48,9 +48,9 @@ bool SettledWeights::match(const PlanInput& plan, const ObjectTable& table, Stay
     const flyx_res_object& fo = plan.objects[i];
     if (fo.id != int32_t(i) || fo.kind < 0 || fo.kind > kMaxObjectClass) return false;
     const uint64_t key = fo.key ? fo.key : fallback_object_key(fo);
-    if (!is_weight_object_class(ObjectClass(fo.kind))) {
+    if (!is_weight_object_kind(ObjectClass(fo.kind))) {
       const int tid = table.find_by_key(key);
-      if (tid >= 0 && is_weight_object_class(table.get(tid).kind)) return false;
+      if (tid >= 0 && is_weight_object_kind(table.get(tid).kind)) return false;
       stay.objects.push_back(fo);
       continue;
     }

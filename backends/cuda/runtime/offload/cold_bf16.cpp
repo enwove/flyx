@@ -1,16 +1,13 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The hybrid workers' kernel for expert rows held as bfloat16 (kColdBf16Rows) against float32 inputs, in the arithmetic
-// of the GPU's round kernels (moe.cu bf16_rows_step, warp_tree_sum): 32 sums, value k in sum (k / 8) % 32 by one fused
-// multiply-add after another in ascending k, then the warp's tree over them, then the gain.  Every instruction set and
-// every tile of input rows gives the scalar form's bits, which are the GPU's.
+// of the GPU's round kernels (moe_bf16.cu bf16_rows_step, warp_tree_sum): 32 sums, value k in sum (k / 8) % 32 by one
+// fused multiply-add after another in ascending k, then the warp's tree over them, then the gain.  Every instruction
+// set and every tile of input rows gives the scalar form's bits, which are the GPU's.
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <functional>
-#include <new>
 #include <vector>
 
-#include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/cold_rates.h"
 #include "backends/cuda/runtime/offload/cold_simd.h"
 
@@ -128,17 +125,9 @@ void cold_bf16_project(const uint8_t* rows, size_t stride, int c0, int c1, int c
 }
 
 Q4KPanelRates measure_cold_bf16_rates(int threads, CpuIsa limit, size_t stream_bytes) {
-  constexpr int kHidden = 2048, kBatch = kMaxTile, kPiece = 32;  // kPiece: the rows a thread takes at a time
+  constexpr int kHidden = 2048, kBatch = kMaxTile;
   constexpr size_t kRowBytes = size_t(kHidden) * 2;
-  const int pieces = std::max(16, int((stream_bytes + kPiece * kRowBytes - 1) / (kPiece * kRowBytes)));
-  const int rows = pieces * kPiece;
-  std::vector<uint16_t> w;
   std::vector<float> x(size_t(kBatch) * cold_bf16_packed_values(kHidden));
-  try {
-    w.resize(size_t(rows) * kHidden);
-  } catch (const std::bad_alloc&) {
-    return {};
-  }
   const float* in[kBatch];
   int out_rows[kBatch];
   for (int r = 0; r < kBatch; ++r) {
@@ -149,24 +138,15 @@ Q4KPanelRates measure_cold_bf16_rates(int threads, CpuIsa limit, size_t stream_b
     in[r] = packed;
     out_rows[r] = r;
   }
-  ColdPool pool(std::max(1, threads), 200);
-  const auto run = [&](const std::function<void(int)>& fn) {
-    if (threads > 1) pool.run(pieces, fn);
-    else
-      for (int p = 0; p < pieces; ++p) fn(p);
-  };
-  // Written in parallel, in values that are not zero: every page is the matrix's own.
-  run([&](int p) {
-    uint16_t* at = w.data() + size_t(p) * kPiece * kHidden;
-    for (int k = 0; k < kPiece * kHidden; ++k) at[k] = uint16_t(0x3c00 + ((k + p) & 0x7f));
-  });
-  return cold_dram_rates(rows, w.size() * 2, kHidden, kBatch, [&](int M, float* y) {
-    const auto* bytes = reinterpret_cast<const uint8_t*>(w.data());
-    run([&](int p) {
-      cold_bf16_project(bytes, kRowBytes, p * kPiece, (p + 1) * kPiece, kHidden, in, out_rows, M, 1.f, y, size_t(rows),
-                        limit);
-    });
-  });
+  return cold_rows_rates(
+      threads, kRowBytes, kHidden, kBatch, stream_bytes,
+      [&](uint8_t* bytes, int, int c0, int c1) {
+        auto* w = reinterpret_cast<uint16_t*>(bytes);
+        for (size_t k = size_t(c0) * kHidden; k < size_t(c1) * kHidden; ++k) w[k] = uint16_t(0x3c00 + (k & 0x7f));
+      },
+      [&](const uint8_t* bytes, int rows, int c0, int c1, int M, float* y) {
+        cold_bf16_project(bytes, kRowBytes, c0, c1, kHidden, in, out_rows, M, 1.f, y, size_t(rows), limit);
+      });
 }
 
 }  // namespace flyx::cuda

@@ -65,8 +65,6 @@ struct TranslatedPlan {
   // The plan names no weight (StayingWeights): their bindings, holds and contents stay as they are.
   bool weights_stay = false;
   bool ws_active = false;
-  bool saw_ws_in_arena = false;
-  bool saw_ws_outside_arena = false;
   size_t carried_bytes = 0;
   size_t arena_begin = 0;  // the prefill arena in the pool: [arena_begin, arena_end), the carried bytes first
   size_t arena_end = 0;    // 0 where the plan writes no arena
@@ -85,7 +83,7 @@ struct TranslatedPlan {
 
   std::vector<StepPiece> resident;
   std::vector<StepPiece> fixed_resident;
-  std::vector<PagedRuntime::PoolSlot> pool_slots;
+  std::vector<PoolSlot> pool_slots;
   std::unordered_set<int> host_read_tids;
   std::unordered_set<int> decode_streamed_tids;  // phase 1: dense_weights kept streamed (decode dense ring)
   std::vector<int> host_read_kv_tids;
@@ -95,15 +93,15 @@ struct TranslatedPlan {
   // True when this plan changes the decode pool layout; only then is next_decode_layout filled and committed (the
   // runtime keeps its own layout otherwise).
   bool decode_layout_changed = false;
-  std::unordered_map<int, PagedRuntime::PoolSlot> next_decode_layout;
+  std::unordered_map<int, PoolSlot> next_decode_layout;
   size_t next_decode_pool_end = 0;
   size_t next_prefill_pool_end = 0;
   size_t next_prefill_pool_reach = 0;  // PagedRuntime::prefill_pool_reach_bytes_ after this plan
 
-  std::vector<PagedRuntime::PoolSlot> prev_pool_bindings;
-  std::unordered_map<int, PagedRuntime::PoolSlot> prev_pool_by_tid;
-  std::unordered_map<int, PagedRuntime::PoolSlot> prev_high_zone_single_copy;
-  std::unordered_map<int, PagedRuntime::PoolSlot> high_zone_surviving;
+  std::vector<PoolSlot> prev_pool_bindings;
+  std::unordered_map<int, PoolSlot> prev_pool_by_tid;
+  std::unordered_map<int, PoolSlot> prev_high_zone_single_copy;
+  std::unordered_map<int, PoolSlot> high_zone_surviving;
   std::unordered_map<int, size_t> non_pers_max_wb;
   std::unordered_map<int, std::vector<std::pair<size_t, size_t>>> pers_wb_ranges;
 
@@ -117,10 +115,6 @@ inline uint64_t fallback_object_key(const flyx_res_object& fo) {
   const uint64_t oi = uint64_t(uint32_t(fo.owner_index)) & 0xFFFFFFu;
   const uint64_t pt = uint64_t(uint32_t(fo.part)) & 0xFFFFFFu;
   return (k << 56) | (ok << 48) | (oi << 24) | pt;
-}
-
-inline bool is_kv_or_state_kind(ObjectClass k) {
-  return k == ObjectClass::kv_exact || k == ObjectClass::kv_draft || k == ObjectClass::recurrent_state;
 }
 
 inline HostTier resolve_retire_host_tier(const ObjectRecord& rec, bool demoting_to_host_read) {

@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Where migrate_weights packs a deferred MoE layer (the unified load: bind registered its experts without loading
 // them) straight from the file: each projection's destination (WeightLoader::expert_into) in the expert_group
-// objects the plan made, built from the groups as migrate_weights laid them (each group's own offsets, a short or
-// uneven group among them), checked against the layer's description before a byte is written.  Plain C++: no CUDA.
+// objects the plan made (each group's own offsets, a short or uneven group among them), checked against the layer's
+// description before a byte is written.  Plain C++: no CUDA.
 #pragma once
 
 #include <algorithm>
@@ -19,14 +19,12 @@
 namespace flyx::cuda::paged {
 
 // One expert_group object of a deferred layer: logical experts [first_expert, first_expert + count) at base (a host
-// slab the CPU writes, or a resident object's device memory), and the offsets its layout carries (the layout
-// describe_paged_group gave migrate_weights for its count).
+// slab the CPU writes, or a resident object's device memory).
 struct DeferredGroupTarget {
   uint8_t* base = nullptr;
   bool device = false;
   int first_expert = 0, count = 0;
   size_t slab_bytes = 0;  // the object's bytes: its packed planes and the zeroed rest
-  PagedGroupOffsets offsets;
 };
 
 // The projections expert_into lays a deferred layer's experts by: gate|up (or a separately stored gate), a separately
@@ -35,20 +33,6 @@ struct DeferredLayerDestinations {
   bool separate = false;
   ExpertDestination gate_up, up, down;
 };
-
-// Refuses offsets of a group that are not the description's for its count (layer.group(count)): a group laid by
-// another geometry than the one the packer writes would read wrong, so nothing is written.
-inline void check_deferred_group_offsets(const PagedExpertLayer& layer, int count, const PagedGroupOffsets& have,
-                                         const std::string& name) {
-  const PagedGroupOffsets want = layer.group(count).offsets;
-  const bool same = have.gu_data == want.gu_data && have.gu_scales == want.gu_scales && have.gu_rs == want.gu_rs &&
-                    have.up_data == want.up_data && have.up_scales == want.up_scales && have.up_rs == want.up_rs &&
-                    have.dn_data == want.dn_data && have.dn_scales == want.dn_scales && have.dn_rs == want.dn_rs &&
-                    have.bytes == want.bytes && have.has_rs == want.has_rs;
-  if (!same)
-    throw std::logic_error("paged bind_weights: deferred experts of '" + name + "' (" + std::to_string(count) +
-                           " experts): the group's layout differs from the layer description's");
-}
 
 // Refuses a layer the packer cannot write into groups: a projection with E8M0 exponent planes (which a group does not
 // carry).
@@ -69,25 +53,22 @@ struct ObjectRange {
   size_t offset = 0, bytes = 0;
 };
 
-// The bytes of a group object of `count` experts at `o` (the description's offsets for its count) that expert_into
-// writes: every projection's payload, block scales and per-expert scales, in ascending order.
-inline std::vector<ObjectRange> deferred_group_planes(const PagedExpertLayer& layer, int count,
-                                                      const PagedGroupOffsets& o) {
+// The bytes of a group object of `count` experts that expert_into writes: every projection's payload, block scales and
+// per-expert scales, in ascending order.
+inline std::vector<ObjectRange> deferred_group_planes(const PagedExpertLayer& layer, int count) {
   const PagedGroupGeometry g = layer.group(count);
   std::vector<ObjectRange> planes;
   auto add = [&](size_t offset, size_t stride) {
     if (stride) planes.push_back({offset, size_mul(size_t(count), stride)});
   };
-  auto projection = [&](const PagedProjectionBytes& b, size_t data, size_t scales) {
-    add(data, b.data);
-    add(scales, b.scales);
+  auto projection = [&](const PagedProjectionBytes& b, const PagedPlaneOffsets& at) {
+    add(at.data, b.data);
+    add(at.scales, b.scales);
+    if (b.rs) add(at.rs, sizeof(float));
   };
-  projection(g.gu, o.gu_data, o.gu_scales);
-  if (g.separate) projection(g.up, o.up_data, o.up_scales);
-  projection(g.dn, o.dn_data, o.dn_scales);
-  if (g.gu.rs) add(o.gu_rs, sizeof(float));
-  if (g.separate && g.up.rs) add(o.up_rs, sizeof(float));
-  if (g.dn.rs) add(o.dn_rs, sizeof(float));
+  projection(g.gu, g.offsets.gu);
+  if (g.separate) projection(g.up, g.offsets.up);
+  projection(g.dn, g.offsets.dn);
   std::sort(planes.begin(), planes.end(), [](const ObjectRange& a, const ObjectRange& b) { return a.offset < b.offset; });
   return planes;
 }
@@ -110,7 +91,7 @@ inline std::vector<ObjectRange> object_gaps(const std::vector<ObjectRange>& plan
 
 // Each projection's destination in `groups`: every expert of the layer exactly once, groups back to back from expert 0
 // in ascending order (the last, or any, may hold fewer: each at its own offsets), each with an object of at least its
-// packed bytes, its offsets the description's for its count.  The strides and per-expert scales are the
+// packed bytes.  The strides and per-expert scales are the
 // description's (paged_group_geometry: the same for every count).
 inline DeferredLayerDestinations deferred_layer_destinations(const PagedExpertLayer& layer,
                                                              const std::vector<DeferredGroupTarget>& groups,
@@ -138,25 +119,17 @@ inline DeferredLayerDestinations deferred_layer_destinations(const PagedExpertLa
       throw std::logic_error("paged bind_weights: deferred experts of '" + name + "': group [" +
                              std::to_string(g.first_expert) + ", +" + std::to_string(g.count) +
                              ") does not follow expert " + std::to_string(next) + " of " + std::to_string(E));
-    check_deferred_group_offsets(layer, g.count, g.offsets, name);
-    if (g.slab_bytes < g.offsets.bytes)
+    const PagedGroupOffsets o = layer.group(g.count).offsets;
+    if (g.slab_bytes < o.bytes)
       throw std::logic_error("paged bind_weights: deferred experts of '" + name + "': an object of " +
                              std::to_string(g.slab_bytes) + " bytes for a group of " +
-                             std::to_string(g.offsets.bytes));
-    auto target = [&g](size_t data, size_t scales, size_t rs) {
-      ExpertGroupTarget t;
-      t.base = g.base;
-      t.device = g.device;
-      t.first_expert = g.first_expert;
-      t.count = g.count;
-      t.data_off = data;
-      t.scales_off = scales;
-      t.rs_off = rs;
-      return t;
+                             std::to_string(o.bytes));
+    auto target = [&g](const PagedPlaneOffsets& at) {
+      return ExpertGroupTarget{g.base, g.device, g.first_expert, g.count, at};
     };
-    d.gate_up.groups.push_back(target(g.offsets.gu_data, g.offsets.gu_scales, g.offsets.gu_rs));
-    if (d.separate) d.up.groups.push_back(target(g.offsets.up_data, g.offsets.up_scales, g.offsets.up_rs));
-    d.down.groups.push_back(target(g.offsets.dn_data, g.offsets.dn_scales, g.offsets.dn_rs));
+    d.gate_up.groups.push_back(target(o.gu));
+    if (d.separate) d.up.groups.push_back(target(o.up));
+    d.down.groups.push_back(target(o.dn));
     next += g.count;
   }
   if (next != E)

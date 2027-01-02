@@ -1,13 +1,14 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// A round's experts held as bf16 rows with the CPU's workers beside the GPU (hybrid.cu, moe.cu k_hybrid_finish_bf16,
-// hybrid_pool.h, cold_bf16.cpp), as moe_layer runs it (regions/layers.cpp hybrid_experts): hybrid_publish hands the
-// workers part of the experts whose groups stand in host memory, the round's kernels take the other pairs through the
-// groups' tables, and hybrid_wait and hybrid_finish land the workers'.  The activations, the down pairs and the round's
-// sum are bit for bit those of the round run on the GPU alone, whether the workers answer in time, refuse, or never
-// come (the GPU then computes the pairs itself): where an expert is computed changes no token.  That round itself is
-// held to float64 by op_test_inkling2.cu and op_test_nemochonk_moe.cu, whose fused activation this file holds to it
-// with moe_situ=exact as well.
+// A round's experts held as bf16 rows with the CPU's workers beside the GPU (hybrid.cu, moe_bf16.cu
+// k_hybrid_finish_bf16, hybrid_pool.h, cold_bf16.cpp), as moe_layer runs it (regions/moe.cpp hybrid_experts):
+// hybrid_publish hands the workers part of the experts whose groups stand in host memory, the round's kernels take the
+// other pairs through the groups' tables, and hybrid_wait and hybrid_finish land the workers'.  The activations, the
+// down pairs and the round's sum are bit for bit those of the round run on the GPU alone, whether the workers answer in
+// time, refuse, or never come (the GPU then computes the pairs itself): where an expert is computed changes no token.
+// That round itself is held to float64 by op_test_inkling2.cu and op_test_nemochonk_moe.cu, whose fused activation this
+// file holds to it with moe_situ=exact as well.
 #include "tests/backends/cuda/op_test.cuh"
+#include "tests/backends/cuda/moe_calls.h"
 
 #include <chrono>
 #include <numeric>
@@ -117,13 +118,19 @@ struct Groups {
     t.has_rs = !p.rs.empty();
     return t;
   }
-  // The matrix a table's calls are given: its shape, on no expert's rows.
+  // A matrix's shape, on no expert's rows, and where its groups are: in the memory each is in, or the CPU's alone.
   ExpertMat mat(const Plane& p) const {
     ExpertMat m{};
+    m.table = table(p);
     m.n_experts = E;
     m.N = p.N;
     m.w = reinterpret_cast<const bf16*>(uintptr_t(64));
     if (!p.rs.empty()) m.rs = reinterpret_cast<const float*>(uintptr_t(64));
+    return m;
+  }
+  ExpertMat host_mat(const Plane& p) const {
+    ExpertMat m = mat(p);
+    m.table.group_base = hosts;
     return m;
   }
   void free() {
@@ -180,7 +187,6 @@ void hybrid_bf16_case(const Shape& s, const Kind& kind, int R, bool fused, Part 
   if (end != End::late) pool.add(box);
 
   const Plane &gate = groups.planes[0], &up_plane_ = groups.planes[kind.apart ? 1 : 0], &down = groups.down();
-  const ExpertGroupTable gt_gate = groups.table(gate), gt_up = groups.table(up_plane_), gt_down = groups.table(down);
   const ExpertMat m_gate = groups.mat(gate), m_up = groups.mat(up_plane_), m_down = groups.mat(down);
   const bool fuse = fused && !kind.apart;
 
@@ -197,83 +203,68 @@ void hybrid_bf16_case(const Shape& s, const Kind& kind, int R, bool fused, Part 
       pool.wake();
       HybridPublish a;
       a.slots = eidx;
-      a.rows = R, a.top_k = top_k, a.experts = E;
+      a.rows = R, a.top_k = top_k;
       a.cpu_ok = groups.cpu_ok;
-      a.xf = x;
-      a.K = K, a.N = 2 * I, a.dtype = kColdBf16Rows;
-      a.paged_group_hosts = groups.hosts, a.paged_group_experts = G;
-      a.paged_gu_has_rs = !gate.rs.empty();
-      a.paged_gu_data_off = gate.data_off, a.paged_gu_rs_off = gate.rs_off, a.expert_payload = gate.stride();
-      if (kind.apart) {
-        a.up_dtype = kColdBf16Rows;
-        a.paged_up_has_rs = !up_plane_.rs.empty();
-        a.paged_up_data_off = up_plane_.data_off, a.paged_up_rs_off = up_plane_.rs_off;
-        a.up_expert_payload = up_plane_.stride();
-      }
-      if (whole) {
-        a.down_dtype = kColdBf16Rows, a.down_N = K, a.I = I;
-        a.situ_beta = kind.beta, a.situ_linear_beta = kind.linear_beta;
-        a.paged_dn_has_rs = !down.rs.empty();
-        a.paged_dn_data_off = down.data_off, a.paged_dn_rs_off = down.rs_off, a.down_expert_payload = down.stride();
-      }
-      a.box = box, a.box_K = box->K_max, a.box_N = box->N_max;
-      a.visit = visit;
-      a.ids_out = gpu_ids;
+      a.in.x = x, a.K = K;
+      a.gate_up = groups.host_mat(gate), a.act = mact;
+      if (kind.apart) a.up = groups.host_mat(up_plane_);
+      if (whole) a.down = groups.host_mat(down);
+      a.box = box, a.visit = visit, a.ids_out = gpu_ids;
       hybrid_publish(a, L.st);
       take = gpu_ids;
     }
     const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
     int grouped = 0;
     if (kind.apart) {
-      const int first = moe_bank_gate_up(x, K, m_gate, take, R, top_k, I, K, mact, false, gu, 2 * I, &sc, L, false,
-                                         nullptr, every, nullptr, nullptr, &gt_gate);
-      grouped = moe_bank_gate_up(x, K, m_up, take, R, top_k, I, K, mact, false, gu + I, 2 * I, &sc, L, false, nullptr,
-                                 every, nullptr, nullptr, &gt_up, nullptr, first);
+      const int first = moe_gate_up(x, K, m_gate, take, R, top_k, I, K, mact, false, gu, 2 * I,
+                                    &sc, L, [&](MoeGateUp& p) { p.bank = every; });
+      grouped = moe_gate_up(x, K, m_up, take, R, top_k, I, K, mact, false, gu + I, 2 * I, &sc, L,
+                            [&](MoeGateUp& p) { p.grouped = first; p.bank = every; });
     } else {
-      grouped = moe_bank_gate_up(x, K, m_gate, take, R, top_k, I, K, mact, fuse, fuse ? act : gu, fuse ? I : 2 * I,
-                                 &sc, L, false, nullptr, every, nullptr, nullptr, &gt_gate);
+      grouped = moe_gate_up(x, K, m_gate, take, R, top_k, I, K, mact, fuse, fuse ? act : gu,
+                            fuse ? I : 2 * I, &sc, L, [&](MoeGateUp& p) { p.bank = every; });
     }
     const auto activate = [&] {
       if (!fuse) moe_act_rows(gu, 2 * I, I, mact, eidx, act, I, M, L.st, true);
     };
-    const auto finish = [&](const Plane& p, const ExpertGroupTable& gt) {
+    const auto finish = [&](const ExpertMat& w, int width) {
       HybridFinish f;
       f.box = box, f.visit = visit;
-      f.xf = x;
-      f.N = p.N, f.I = I, f.K = p.K, f.top_k = top_k;
-      f.situ_beta = kind.beta, f.situ_linear_beta = kind.linear_beta;
-      f.exact_situ = true;
-      f.gt = gt;
+      f.in.x = x;
+      f.w = w, f.K = width, f.top_k = top_k;
+      f.act = mact, f.exact_situ = true;
       return f;
     };
     const int wait_us = end == End::late ? 300 : 2000 * 1000;
     if (hybrid && !whole) {
       hybrid_wait(box, visit, wait_us, L.st);
-      HybridFinish f = finish(gate, gt_gate);
+      HybridFinish f = finish(m_gate, K);
       f.out = fuse ? act : gu, f.ld_out = fuse ? I : 2 * I;
-      hybrid_finish(f, kColdBf16Rows, fuse, M, L.st);
+      hybrid_finish(f, fuse, M, L.st);
       if (kind.apart) {
-        HybridFinish u = finish(up_plane_, gt_up);
+        HybridFinish u = finish(m_up, K);
         u.out = gu + I, u.ld_out = 2 * I, u.col_off = I;
-        hybrid_finish(u, kColdBf16Rows, false, M, L.st);
+        hybrid_finish(u, false, M, L.st);
       }
     }
     activate();
     // (every pair's row left, as the workers' whole pairs need: the sum after them)
-    const BankDispatch deferred{BankRange{0, E}, true};
-    moe_bank_down(act, I, m_down, whole ? take : eidx, ew, R, top_k, K, I, y, K, true, &sc, L, nullptr,
-                  whole && R > 1 ? grouped : 0, deferred, nullptr, false, &gt_down);
+    moe_down(act, I, m_down, whole ? take : eidx, ew, R, top_k, K, I, y, K, true, &sc, L,
+             [&](MoeDown& p) {
+               p.grouped = whole && R > 1 ? grouped : 0;
+               p.bank = {0, E}; p.defer_reduce = true;
+             });
     if (hybrid && whole) {
       hybrid_wait(box, visit, wait_us, L.st);
-      HybridFinish f = finish(gate, gt_gate);
-      if (kind.apart) f.gt_up = gt_up;
+      HybridFinish f = finish(m_gate, K);
+      if (kind.apart) f.up = m_up;
       f.only_if_late = true;
       f.out = act, f.ld_out = I;
-      hybrid_finish(f, kColdBf16Rows, true, M, L.st);
-      HybridFinish d = finish(down, gt_down);
-      d.xf = act, d.pair_rows = true;
+      hybrid_finish(f, true, M, L.st);
+      HybridFinish d = finish(m_down, I);
+      d.in.x = act, d.pair_rows = true;
       d.out = sc.down_buf, d.ld_out = K;
-      hybrid_finish_down(d, kColdBf16Rows, M, L.st);
+      hybrid_finish_down(d, M, L.st);
     }
     moe_sum_slots(sc.down_buf, ew, R, top_k, K, y, true, L.st);
     CK(cudaDeviceSynchronize());
@@ -336,8 +327,7 @@ void exact_activation_case(const Kind& kind, int R) {
   const ExpertGroupTable gt = groups.table(groups.planes[0]);
   const ExpertMat m = groups.mat(groups.planes[0]);
   for (const bool fuse : {false, true})
-    moe_bank_gate_up(x, K, m, eidx, R, top_k, I, K, mact, fuse, fuse ? act : gu, fuse ? I : 2 * I, &sc, L, false,
-                     nullptr, BankRange{}, nullptr, nullptr, &gt);
+    moe_gate_up(x, K, with_table(m, gt), eidx, R, top_k, I, K, mact, fuse, fuse ? act : gu, fuse ? I : 2 * I, &sc, L);
   CK(cudaDeviceSynchronize());
   const auto raw = fetch<float>(gu, size_t(M) * 2 * I), got = fetch<float>(act, size_t(M) * I);
   bool same = true;

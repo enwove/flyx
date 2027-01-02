@@ -148,13 +148,43 @@ class HybridPool {
     size_t count = 0;
     size_t capacity = 0;
   };
-  struct Visit {
+  // Input rows in the forms the kernels read: float32 (packed for the pool's instruction set where bf16 rows read
+  // them), ColdQ8 (Q8_0, GGML_NVFP4, MXFP4, IQ*) and Q8CudaSB (Q4_K).
+  struct InputSizes {
+    size_t f32 = 0, q8 = 0, q8_cuda = 0;
+  };
+  // `rows` rows of `cols` values: in floats, `f32` of them a row, and quantized the ways asked for.
+  static InputSizes input_sizes(size_t rows, int cols, size_t f32, bool q8, bool q8_cuda) {
+    return {rows * f32, q8 ? rows * size_t(cols / 32) : 0, q8_cuda ? rows * size_t(cols / 256) : 0};
+  }
+  struct Inputs {
+    std::vector<float> f32;
+    std::vector<ColdQ8> q8;
+    std::vector<Q8CudaSB> q8_cuda;
+    bool holds(const InputSizes& n) const {
+      return f32.size() >= n.f32 && q8.size() >= n.q8 && q8_cuda.size() >= n.q8_cuda;
+    }
+    void grow(const InputSizes& n) {
+      f32.resize(std::max(f32.size(), n.f32));
+      q8.resize(std::max(q8.size(), n.q8));
+      q8_cuda.resize(std::max(q8_cuda.size(), n.q8_cuda));
+    }
+  };
+  // One matrix of a job's expert (N rows of K values) and the inputs its rows take: rows[r] of x for the job's row r.
+  struct Product {
+    int dtype = 0, K = 0, N = 0;
+    HybridPlanes at;
+    const Q4KPanelMatrix* panel = nullptr;
+    const Inputs* x = nullptr;
+    const int32_t* rows = nullptr;
+    float* out = nullptr;
+    size_t ld_out = 0;
+  };
+  struct Visit : HybridWork {
     HybridMailbox* box = nullptr;
     uint32_t gen = 0;
-    int dtype = 0, up_dtype = 0, K = 0, N = 0, jobs = 0, columns = 0, half_per_job = 0, per_job = 0;
-    int down_dtype = 0, down_N = 0, I = 0, down_columns = 0, down_per_job = 0, gu_chunks = 0, down_chunks = 0;
-    float situ_beta = 0.f, situ_linear_beta = 0.f, act_limit = 0.f;
-    bool gateless = false;
+    int jobs = 0, columns = 0, half_per_job = 0, per_job = 0;
+    int down_columns = 0, down_per_job = 0, gu_chunks = 0, down_chunks = 0;
     bool stage_in_chunk() const { return gateless && down_dtype == FLYX_DT_GGML_MXFP4; }
     HybridJob job[kHybridMaxJobs];
     std::atomic<int> chunks{0}, done{0};
@@ -164,21 +194,22 @@ class HybridPool {
     // Set after its ticket is written: only then does the leader start another visit, so no slot is reused while a
     // worker still reads it.
     std::atomic<bool> answered{false};
-    // Whole-expert scratch + staged inputs (resized in start() under lead_mu_, reused across visits): gate|up float
-    // outputs, SiTU/SwiGLU/relu2 float outputs, quantized q8 inputs/activations (ColdQ8 for Q8_0 / NVFP4 / MXFP4 / IQ*;
-    // Q8CudaSB for Q4_K 16-row panel SIMD), and float inputs (bf16 rows').  A bf16
-    // down's float outputs and a bf16 gate|up's float inputs are packed for the pool's instruction set.
+    // Resized in start() under lead_mu_, reused across visits: the gate|up outputs, the gate|up's staged inputs and
+    // the activations a down reads.
     std::vector<float> gu_scratch;
-    std::vector<float> act_float;
-    std::vector<ColdQ8> act_q8;
-    std::vector<Q8CudaSB> act_q8_cuda;
-    std::vector<float> in_float;
-    std::vector<ColdQ8> in_q8;
-    std::vector<Q8CudaSB> in_q8_cuda;
+    Inputs in, act;
     // Pre-repacked Q4_K panel pointers resolved in start() under lead_mu_ (null -> on-the-fly split fallback).
     const Q4KPanelMatrix* q4k_gu_panel[kHybridMaxJobs]{};
     const Q4KPanelMatrix* q4k_up_panel[kHybridMaxJobs]{};
     const Q4KPanelMatrix* q4k_down_panel[kHybridMaxJobs]{};
+    // Room for the inputs, the activations and `gu` gate|up outputs; std::bad_alloc where there is none.
+    void grow(const InputSizes& in_need, const InputSizes& act_need, size_t gu) {
+      if (gu_scratch.size() >= gu && in.holds(in_need) && act.holds(act_need)) return;
+      if (fail_scratch_for_test.load(std::memory_order_relaxed)) throw std::bad_alloc();
+      if (gu_scratch.size() < gu) gu_scratch.resize(gu);
+      in.grow(in_need);
+      act.grow(act_need);
+    }
   };
   struct Q4KPanelEntry {
     uint64_t tag = 0;
@@ -192,9 +223,15 @@ class HybridPool {
   Q4KPanelIsa active_q4k_isa() const noexcept;
   bool take_chunk(int worker_index);
   bool lead();
-  bool start(Box& box, uint32_t bell);  // under lead_mu_
+  // The leader's, under lead_mu_: starts the visit `box` asks for.  Nothing the GPU wrote there is trusted: false where
+  // the kernels here do not compute it, a job names memory the pool may not read, or there is no memory for it.
+  bool start(Box& box, uint32_t bell);
+  bool take_jobs(const HybridMailbox& m, Visit& v);
+  bool take_inputs(const HybridMailbox& m, Visit& v);
+  void split_visit(Visit& v) const;
   void run_chunk(Visit& v, int chunk, int worker_index);
   void run_down_chunk(Visit& v, int chunk, int worker_index);
+  bool project(const Product& p, const HybridJob& job, int c0, int c1, int worker_index) noexcept;
   bool current_done() const;
   void wait_current();                  // under lead_mu_
 

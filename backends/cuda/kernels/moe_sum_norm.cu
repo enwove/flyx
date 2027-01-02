@@ -14,7 +14,7 @@
 namespace flyx::cuda {
 namespace {
 
-// A pass's weighted sum of its experts' down rows (k_moe_weighted_sum's, moe.cu: each column's sum over its top_k
+// A pass's weighted sum of its experts' down rows (k_moe_weighted_sum's, moe_rows.cu: each column's sum over its top_k
 // experts in order, the same bits) and the next block's norm of the rows it leaves, in 8 bits as rmsnorm_split writes
 // them, without reading the rows again: a block of 256 threads a row, the sums 4 columns a thread (their row kept in
 // shared memory), then k_rmsnorm's (rows.cu) sums and put_q8's groups as its 512 threads make them, thread t those of

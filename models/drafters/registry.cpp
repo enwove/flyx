@@ -52,7 +52,7 @@ void DrafterRegistry::scan(const ModelFile& file, const TargetSpec& target, cons
   }
 
   for (int i = 0; i < file.companions(); ++i) {
-    if (is_lora_companion(file, i)) continue;
+    if (Adapter::is_companion(file, i)) continue;
     const json& h = hdr.at("companions").at(size_t(i));
     const std::string what = companion_label(i);
     // an architecture's own drafter, claimed by its hooks
@@ -65,13 +65,14 @@ void DrafterRegistry::scan(const ModelFile& file, const TargetSpec& target, cons
     }
     // A drafter of no kind of the target's taps that the model's hooks did not claim: another architecture's own
     // (Gemma 4's assistant beside a Qwen3), or none this build runs.
-    if (h.is_object() && h.value("kind", "") == "drafter" && h.contains("draft") && h["draft"].is_object() &&
-        block_drafter_kind(h["draft"]) == Drafter::kNone)
+    const Drafter kind = companion_drafter(h);
+    if (kind == Drafter::kNone && h.is_object() && h.value("kind", "") == "drafter" && h.contains("draft") &&
+        h["draft"].is_object())
       throw std::runtime_error(what + "a drafter of kind '" + h["draft"].value("kind", "") + "', which a " +
                                target.arch + " model does not run");
     // llama.cpp's DSpark GGUF (its own block, beside a drafter of DFlash2's block), or a drafter of DFlash2's block
     // (a drafter file's "draft", or an arch "dflash" GGUF).  One DSpark a model, of either.
-    if (is_dspark_companion(h)) {
+    if (kind == Drafter::kDSpark && GgufMeta::is_header(h)) {
       if (!target.dspark_taps)
         throw std::runtime_error(what + "a DSpark drafter, which a " + target.arch + " model does not run");
       if (sources_.dspark_gguf || sources_.block == Drafter::kDSpark)
@@ -79,11 +80,10 @@ void DrafterRegistry::scan(const ModelFile& file, const TargetSpec& target, cons
       in_companion(i, [&] { check_made_for(h, target); });
       sources_.dspark_gguf = true;
       dspark_companion_ = i;
-    } else if (is_block_companion(h)) {
+    } else if (kind != Drafter::kNone) {
       if (sources_.block != Drafter::kNone)
         throw std::runtime_error(what + "the model has a block drafter already (DFlash2's, DFlash's, DSpine's or "
                                         "EAGLE-4's: one drafter of its taps)");
-      const Drafter kind = GgufMeta::is_header(h) ? Drafter::kDFlash2 : block_drafter_kind(h.at("draft"));
       if (!target.block_taps)
         throw std::runtime_error(what + "a " + drafter_title(kind) + " drafter, which a " + target.arch +
                                  " model does not run");
@@ -107,8 +107,10 @@ void DrafterRegistry::scan(const ModelFile& file, const TargetSpec& target, cons
       sources_.mtp = true;
       sources_.mtp_beside = true;
       mtp_companion_ = i;
+    } else if (unclaimed) {
+      unclaimed->push_back(i);
     } else {
-      if (unclaimed) unclaimed->push_back(i);
+      throw std::runtime_error(what + "no drafter a " + target.arch + " model takes");
     }
   }
 }
@@ -174,7 +176,6 @@ void DrafterRegistry::validate_selected(const ModelFile& file, const std::vector
 int DrafterRegistry::attach(Drafter kind, const ModelFile& file, Tables& T, const TargetSpec& target,
                             const MtpHooks* mtp, DrafterReach* reach) {
   target_layers_ = target.layers;
-  explicit_post_norm_ = target.has_post_norm_tap;
   hc_taps_ = target.hc_taps;
   if (kind == Drafter::kMtp && mtp && mtp->build) {  // a step a draft, as MTP's
     const int blk = mtp->build(mtp_companion_);
@@ -255,19 +256,16 @@ void DrafterRegistry::emit_pre_visit_taps(std::vector<flyx_node>* p, int visit_0
 }
 
 void DrafterRegistry::emit_taps(std::vector<flyx_node>* p, int layer_1based) const {
-  const bool is_post_norm = layer_1based == target_layers_;
-  if (is_post_norm && explicit_post_norm_) return;
-  if (!is_post_norm && hc_taps_) return;  // the next layer's block input: emit_block_input_taps
-  block_.emit(p, layer_1based, is_post_norm ? FLYX_TAP_NORMED : 0);
+  if (layer_1based < target_layers_ && !hc_taps_) block_.emit(p, layer_1based, 0);
 }
 
 void DrafterRegistry::emit_block_input_taps(std::vector<flyx_node>* p, int layer_0based) const {
   if (hc_taps_ && layer_0based < target_layers_) block_.emit(p, layer_0based, 0);
 }
 
-void DrafterRegistry::emit_post_norm_taps(std::vector<flyx_node>* p, int n_layers) const {
-  dspark_.emit(p, n_layers, FLYX_TAP_NORMED);
-  block_.emit(p, n_layers, FLYX_TAP_NORMED);
+void DrafterRegistry::emit_post_norm_taps(std::vector<flyx_node>* p) const {
+  dspark_.emit(p, target_layers_, FLYX_TAP_NORMED);
+  block_.emit(p, target_layers_, FLYX_TAP_NORMED);
 }
 
 void DrafterRegistry::emit_contexts(std::vector<flyx_node>* p) const {

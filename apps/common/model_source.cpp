@@ -144,34 +144,29 @@ flyx::GgufPeek gguf_peek_cached(const std::string& requested, uint64_t size, fs:
 
 GgufClassification gguf_identity(const flyx::GgufPeek& peek, const std::string& name,
                                  const std::string& repo_arch = {}) {
-  const int mtp = peek.valid ? peek.mtp_layers : -1;
-  const std::string arch = peek.valid ? peek.arch : "";
-  if (peek.valid && peek.arch == "clip") return {"mmproj", "", arch, mtp};
-  if (peek.valid && (peek.arch == "dflash" || peek.has_markov_context))
-    return {"drafter", peek.has_markov_context ? "dspark" : "dflash2", arch, mtp};
+  const auto as = [&](const char* kind, std::string drafter = "") -> GgufClassification {
+    if (!peek.valid) return {kind, std::move(drafter)};
+    return {kind, std::move(drafter), peek.arch, peek.mtp_layers, peek.drafter};
+  };
+  if (peek.valid && peek.arch == "clip") return as("mmproj");
+  if (peek.valid && peek.arch == "dflash") return as("drafter", peek.drafter);
   // An MTP sidecar shares the target architecture. Its directory or prefix distinguishes it
   // from a main GGUF that embeds exactly the same nextn_predict_layers metadata.
-  if (hub::mtp_gguf_name(name)) return {"drafter", "mtp", arch, mtp};
+  if (hub::mtp_gguf_name(name)) return as("drafter", "mtp");
   if (!peek.valid || peek.arch.empty()) {
-    if (hub::mmproj_gguf_name(name)) return {"mmproj", "", arch, mtp};
-    if (hub::dspark_gguf_name(name)) return {"drafter", "dspark", arch, mtp};
+    if (hub::mmproj_gguf_name(name)) return as("mmproj");
+    if (hub::dspark_gguf_name(name)) return as("drafter", "dspark");
     if (repo_arch == "dflash" && hub::model_gguf_name(name)) {
       const auto base = ascii_lower(name.substr(name.rfind('/') + 1));
-      return {"drafter", base.starts_with("dflash2-") ? "dflash2" : "", arch, mtp};
+      return as("drafter", base.starts_with("dflash2-") ? "dflash2" : "");
     }
   }
   // A model's header under a name that holds none (a file under old_support/): not listed.
   if (!hub::model_gguf_name(name) && !hub::mmproj_gguf_name(name) && !hub::dspark_gguf_name(name)) return {};
-  return {"gguf", "", arch, mtp};
+  return as("gguf");
 }
 
 }  // namespace
-
-std::string drafter_mode_of(const GgufClassification& c) {
-  if (c.arch.empty()) return "";
-  if (c.arch == "dflash") return c.drafter_kind;  // dspark or dflash2, by the header's Markov flag
-  return c.mtp_layers > 0 ? "mtp" : "";
-}
 
 GgufClassification classify_gguf(const std::string& path, const std::string& rel_name, uint64_t size,
                                  fs::file_time_type modified, const PathAllowFn& allow_path) {
@@ -349,41 +344,8 @@ std::string canonical_model_dir(std::string_view raw) {
   return s;
 }
 
-namespace {
-
-ScanFs resolve_scan_fs(const ScanFs* fs_ops) {
-  ScanFs ops;
-  ops.is_directory = [](const fs::path& p, std::error_code& ec) { return fs::is_directory(p, ec); };
-  ops.is_regular_file = [](const fs::path& p, std::error_code& ec) { return fs::is_regular_file(p, ec); };
-  ops.file_size = [](const fs::path& p, std::error_code& ec) { return uint64_t(fs::file_size(p, ec)); };
-  ops.last_write_time = [](const fs::path& p, std::error_code& ec) { return fs::last_write_time(p, ec); };
-  ops.weakly_canonical = [](const fs::path& p, std::error_code& ec) { return fs::weakly_canonical(p, ec); };
-  ops.for_each_dir_entry = [](const fs::path& p, const std::function<bool(const fs::path&)>& visit,
-                              std::error_code& ec) {
-    for (fs::directory_iterator it(p, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end;
-         it.increment(ec)) {
-      if (!visit(it->path())) break;
-    }
-  };
-  ops.classify_gguf = [](const std::string& p, const std::string& rel, uint64_t sz, fs::file_time_type mt) {
-    return classify_gguf(p, rel, sz, mt);
-  };
-  if (!fs_ops) return ops;
-  if (fs_ops->is_directory) ops.is_directory = fs_ops->is_directory;
-  if (fs_ops->is_regular_file) ops.is_regular_file = fs_ops->is_regular_file;
-  if (fs_ops->file_size) ops.file_size = fs_ops->file_size;
-  if (fs_ops->last_write_time) ops.last_write_time = fs_ops->last_write_time;
-  if (fs_ops->weakly_canonical) ops.weakly_canonical = fs_ops->weakly_canonical;
-  if (fs_ops->for_each_dir_entry) ops.for_each_dir_entry = fs_ops->for_each_dir_entry;
-  if (fs_ops->classify_gguf) ops.classify_gguf = fs_ops->classify_gguf;
-  return ops;
-}
-
-}  // namespace
-
 std::vector<LocalModel> scan_model_dirs(const std::vector<std::string>& dirs, int deepest,
-                                        const PathAllowFn& allow_path, const ScanFs* fs_ops, int max_entries) {
-  const ScanFs ops = resolve_scan_fs(fs_ops);
+                                        const PathAllowFn& allow_path, const ScanFs& ops, int max_entries) {
   const int entry_cap = std::max(0, max_entries);
 
   std::vector<LocalModel> out;
@@ -399,7 +361,7 @@ std::vector<LocalModel> scan_model_dirs(const std::vector<std::string>& dirs, in
   };
   std::map<std::pair<std::string, int>, SplitAcc> splits;
   for (const std::string& dir : dirs) {
-    const std::string root_str = fs_ops ? dir : canonical_model_dir(dir);
+    const std::string root_str = ops.root(dir);
     if (root_str.empty()) continue;
     if (allow_path && !allow_path(root_str)) continue;
     std::error_code ec;
@@ -491,7 +453,7 @@ std::vector<LocalModel> scan_model_dirs(const std::vector<std::string>& dirs, in
               if (cls.kind.empty()) return more;
               m.kind = cls.kind;
               m.drafter_kind = cls.drafter_kind;
-              m.drafter_mode = drafter_mode_of(cls);
+              m.drafter_mode = cls.drafter_mode;
               m.mtp_layers = cls.mtp_layers;
             } else if (holds_drafter_alone(m.path, allow_path)) {
               // A drafter's .flyx (python/convert --draft alone): listed as the drafter it is, to draft beside the
@@ -534,7 +496,7 @@ std::vector<LocalModel> scan_model_dirs(const std::vector<std::string>& dirs, in
     m.file = first.file;
     m.kind = cls.kind;
     m.drafter_kind = cls.drafter_kind;
-    m.drafter_mode = drafter_mode_of(cls);
+    m.drafter_mode = cls.drafter_mode;
     m.mtp_layers = cls.mtp_layers;
     m.quant = hub::quant_in_name(first.file);
     m.size = total;
@@ -742,12 +704,6 @@ bool pick_tier(const std::string& manifest, const std::vector<std::string>& file
 
 namespace {
 
-std::string gigabytes(uint64_t n) {
-  char s[32];
-  std::snprintf(s, sizeof s, "%.1f GB", double(n) / 1e9);
-  return s;
-}
-
 // A repository's manifest of its .flyx tiers, the cards they were measured on (docs/models.md), at its top.
 constexpr const char* kTiersFile = "flyx-tiers.json";
 constexpr uint64_t kTiersMaxBytes = 1u << 20;
@@ -766,17 +722,12 @@ bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic
   const std::vector<hub::FlyxTier> tiers = hub::flyx_tiers(r);
   const auto manifest = std::find_if(r.files.begin(), r.files.end(),
                                      [](const hub::RepoFile& f) { return f.path == kTiersFile; });
-  // select() reads a GGUF model, or config.json with safetensors, before any .flyx file: no manifest of tiers there.
-  const auto has = [&](auto is) { return std::any_of(r.files.begin(), r.files.end(), is); };
-  const bool checkpoint = has([](const hub::RepoFile& f) { return f.path == "config.json"; }) &&
-                          has([](const hub::RepoFile& f) {
-                            return f.path.find('/') == std::string::npos && f.path.ends_with(".safetensors");
-                          });
   // A manifest the Hub lists beside a path that a case-insensitive file system names as it (the cache, holding one,
   // may show either spelling or neither as flyx-tiers.json): no manifest to read, and none absent either.
   const bool manifest_aliased = hub::is_aliased(r, kTiersFile);
+  // select() reads a GGUF model or a checkpoint before any .flyx file: no manifest of tiers there.
   if ((manifest == r.files.end() && !manifest_aliased) || !choice.machine || !hub::gguf_choices(r).empty() ||
-      checkpoint)
+      hub::holds_checkpoint(r))
     return true;
   // What the repository says without its manifest (a name asked for, its tiers listed) ends a refusal; where
   // select() would serve a file (one tier cached, or one in a directory), the tiers there by the names that load them.
@@ -862,18 +813,11 @@ bool one(const std::string& spec, const hub::ProgressFn& progress, const std::at
   return true;
 }
 
-// The drafter a GGUF's header says it is: architecture dflash's (dspark by its Markov flag, else dflash2), "mtp" for
-// MTP layers, else "" (a header not read included).
-std::string gguf_drafter_kind(const flyx::GgufPeek& p) {
-  if (!p.valid) return "";
-  return p.arch == "dflash" ? (p.has_markov_context ? "dspark" : "dflash2") : p.mtp_layers > 0 ? "mtp" : "";
-}
-
 }  // namespace
 
 std::string drafter_kind(const std::string& path, const PathAllowFn& allow_path) {
   if (allow_path && !allow_path(path)) return "";
-  if (const flyx::GgufPeek p = gguf_header(path, allow_path); p.valid) return gguf_drafter_kind(p);
+  if (const flyx::GgufPeek p = gguf_header(path, allow_path); p.valid) return p.drafter;
   return flyx::drafter_source_kind(path, allow_path);
 }
 
@@ -886,7 +830,7 @@ std::string drafter_kind(const hub::Repo& r, const hub::Name& name, const PathAl
   for (const HubGguf& g : hub_ggufs(r, allow_path))
     if (g.choice.file.path == files.front().path)
       return g.cached ? drafter_kind(g.disk, allow_path)
-                      : gguf_drafter_kind(gguf_peek_prefix(hub::gguf_metadata(r, g.choice.file, allow_path)));
+                      : gguf_peek_prefix(hub::gguf_metadata(r, g.choice.file, allow_path)).drafter;
   return "";
 }
 
@@ -1079,7 +1023,7 @@ bool attach_dspark(const hub::Repo& repo, const std::vector<HubGguf>& ggufs, con
     if (!local) {
       if (!ds->cached && ranked.size() > 1) {
         const auto peek = gguf_peek_prefix(hub::gguf_prefix(repo, choice.file, allow_path));
-        if (peek.valid && !peek.has_markov_context) {
+        if (peek.valid && peek.drafter != "dspark") {
           out->notes.push_back(source + " is not a DSpark drafter: skipping the download");
           continue;
         }
@@ -1089,7 +1033,7 @@ bool attach_dspark(const hub::Repo& repo, const std::vector<HubGguf>& ggufs, con
       path = paths.front();
     }
     const auto header = gguf_header(path, allow_path);
-    if (!header.valid || !header.has_markov_context) {
+    if (header.drafter != "dspark") {
       out->notes.push_back(source + " is not a DSpark drafter: skipping it");
       continue;
     }
@@ -1333,8 +1277,9 @@ hub::ProgressFn make_progress_logger(const char* prefix, double interval_ms, hub
     const double now = os::now_ms();
     if (now - *last < interval_ms && p.done < p.total) return;
     *last = now;
-    std::fprintf(stderr, "%s: fetching %s: %s of %s, %.0f MB/s%s\n", prefix, p.file.c_str(), gigabytes(p.done).c_str(),
-                 gigabytes(p.total).c_str(), p.bytes_per_s / 1e6, p.checking ? ", checking" : "");
+    std::fprintf(stderr, "%s: fetching %s: %s of %s, %.0f MB/s%s\n", prefix, p.file.c_str(),
+                 hub::format_gb(p.done).c_str(), hub::format_gb(p.total).c_str(), p.bytes_per_s / 1e6,
+                 p.checking ? ", checking" : "");
   };
 }
 

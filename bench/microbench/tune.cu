@@ -53,6 +53,7 @@
 #include "backends/cuda/runtime/module_loading.h"
 #include "bench/microbench/bench.cuh"
 #include "bench/microbench/tune_files.h"
+#include "tests/backends/cuda/moe_calls.h"
 
 namespace flyx::bench {
 namespace {
@@ -1048,7 +1049,8 @@ Costs time_moe(const std::vector<MoeMat>& mats) {
         return graph_us(st, [&] {
           for (int i = 0; i < kMoeRouteSets; ++i)
             moe_gate_up(x, a.K, W, indices + size_t(i) * rows * a.top_k, rows, a.top_k, I, a.K,
-                        MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, gu_out, I, &sc, L, true, act);
+                        MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, gu_out, I, &sc, L,
+                        [&](MoeGateUp& p) { p.out16 = act; p.q8_ready = true; });
         }, reps) / kMoeRouteSets;
       };
       // The clocks settle; then every candidate in order and in reverse, twice, the fastest of the four (as rounds).

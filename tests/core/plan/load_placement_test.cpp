@@ -488,20 +488,20 @@ void test_host_tiers_and_caps() {
 
   // Without a decode plan, spill the coldest host-only experts to fit pin_cap, preserving the protected pin.
   auto r = f.solve(nullptr);
-  check(r.error.empty() && r.spilled >= 4 && r.walk.host_peak_bytes <= 32 * MiB && r.pageable.count(last) &&
+  check(r.error.empty() && r.spilled >= 4 && r.walk.host_peak_bytes <= 32 * MiB && !r.pageable.count(last) &&
             !r.pageable.count(first) && r.pinned.count(first),
-        "fallback spill fits exact pin_cap while preserving protected host-read keys: " + r.error);
+        "the spill fits pin_cap, the expert read in place and the hottest of the others still pinned: " + r.error);
 
   // Phase-2 unmapped max-width VA workspace does not reject valid physical GPU placement.
   plan::UnifiedPlan dec;
   dec.ok = true;
   dec.phase = 1;
   dec.resident_keys = {last};
-  f.manifest.steps[0].workspace_carry_bytes = f.input.budgets.device_bytes;
+  f.manifest.steps[0].workspace_bytes = f.input.budgets.device_bytes;
   r = f.solve(&dec);
   check(r.error.empty() && r.direct_weights == 1 && r.plan.keep.back() == plan::Keep::resident,
         "phase-2 unmapped VA workspace does not reject valid physical load placement: " + r.error);
-  f.manifest.steps[0].workspace_carry_bytes = 0;
+  f.manifest.steps[0].workspace_bytes = 0;
 
   // Explicit pinned_host_mb tightens even protected decode keys.
   for (const auto& o : f.manifest.objects) f.pinned.insert(o.key);

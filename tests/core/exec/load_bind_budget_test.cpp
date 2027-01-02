@@ -102,8 +102,7 @@ struct Fixture {
   flyx_backend_api api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode, mock_last_error);
   PlanAllocator alloc;
   // An AllocateRequest as make_base_areq builds it: the budget query reaches only a real prefill bind.
-  AllocateRequest req(const UnifiedPlan* p, bool include_lent,
-                      const BudgetForShapeQueryFn& budget_for_shape = {}) {
+  AllocateRequest req(const UnifiedPlan* p, const BudgetForShapeQueryFn& budget_for_shape = {}) {
     AllocateRequest r;
     r.api = &api;
     r.bmodel = reinterpret_cast<flyx_bmodel*>(&mock);
@@ -112,7 +111,6 @@ struct Fixture {
     r.work.pos_begin = 0;
     r.work.max_ctx = kCtx;
     r.work.is_decode_round = p->phase == 1;
-    r.include_lent_in_arena = include_lent;
     if (p->phase == 0) r.budget_for_shape = budget_for_shape;
     r.build_manifest = [](const ManifestRequest& mr) { return flyx::test::build_tiny_moe_manifest(mr); };
     return r;
@@ -135,7 +133,7 @@ LoadOutcome load_into_prefill(Fixture& f, const UnifiedPlan& home, const Unified
                               const BudgetForShapeQueryFn& budget_for_shape) {
   LoadOutcome out;
   f.alloc.seed_last_decode_keys(home.resident_keys);
-  const PreparedExecution pf_prep = f.alloc.prepare(f.req(&pf, /*include_lent=*/true, budget_for_shape));
+  const PreparedExecution pf_prep = f.alloc.prepare(f.req(&pf, budget_for_shape));
   out.prefill_budget_checked = pf_prep.budget_checked;
   if (pf_prep.ok) {
     out.ok = true;
@@ -148,7 +146,7 @@ LoadOutcome load_into_prefill(Fixture& f, const UnifiedPlan& home, const Unified
     return out;
   }
   // rejected: fall through (nothing was published for the prefill pass)
-  const PreparedExecution dec = f.alloc.prepare(f.req(&home, /*include_lent=*/false));
+  const PreparedExecution dec = f.alloc.prepare(f.req(&home));
   if (!dec.ok) {
     out.failure = dec.failure;
     out.error = std::string("initial unified decode layout failed: ") + dec.error;

@@ -73,6 +73,12 @@ inline bool host_copy_pageable(const WalkPlan& wp, size_t id) {
   return id < wp.host_pageable.size() && wp.host_pageable[id] != 0;
 }
 
+// Whether the CPU computes this object's part where its host copy lies.
+inline bool cpu_computes(const WalkPlan& wp, size_t id) {
+  return id < wp.keep.size() && wp.keep[id] == Keep::host_read && id < wp.compute_target.size() &&
+         wp.compute_target[id] == FLYX_RES_COMPUTE_CPU;
+}
+
 // Floor placement: every host-backed object streamed (pull before use, release after; write-back only changed);
 // device-only kinds (`graph` -> resident, `staging` -> lent) stay on device without host pulls.
 WalkPlan floor_plan(const interfaces::ResourceManifest& m);
@@ -97,8 +103,6 @@ struct LiveItem {
 
 struct StepWalk {
   uint64_t live_bytes = 0;        // logical bytes live during the step (resident + lent + streamed + prefetch + ws)
-  uint64_t arena_live_bytes = 0;  // physical VRAM need with the transient arena mapped once (resident + lent + arena [+ ws if outside])
-  uint64_t held_bytes = 0;        // exact granule-rounded VRAM held by PagePool at this step (matches PagedRuntime::load_plan sim)
   uint64_t resident_bytes = 0, lent_bytes = 0, streamed_bytes = 0, prefetch_bytes = 0, workspace_bytes = 0;
   uint64_t streamed_padding_bytes = 0;  // part of streamed_bytes kept for linear addressing, never transferred
   uint64_t h2d_before = 0;       // pulled before the step (copied during the step before)
@@ -111,16 +115,7 @@ struct StepWalk {
   std::vector<Piece> write_back;     // pieces of host-resident objects this step changed (D2H before release)
   std::vector<Piece> release_host;   // whole objects whose host backing is freed after this step (non-persistent, last use)
   std::vector<Piece> stage;          // pageable pieces to copy into the pinned staging ring at this step (CPU thread)
-  double stage_ms = 0.0;             // priced stage time at this step (WalkOptions::stage_bw_bytes_per_ms)
   std::vector<LiveItem> live;        // when WalkOptions::detail
-  // VMM mapping counts and priced time under uniform 1-granule pool handles (populated when WalkOptions::vmm is set).
-  uint32_t vmm_map_calls = 0;
-  uint32_t vmm_unmap_calls = 0;
-  uint32_t vmm_access_calls = 0;
-  uint32_t vmm_mapped_granules = 0;
-  uint32_t vmm_unmapped_granules = 0;
-  uint32_t vmm_access_granules = 0;
-  double vmm_overhead_ms = 0.0;
 };
 
 // A streamed piece used at steps `from` and `to` with none between: hold it (live_steps steps of its bytes held)
@@ -146,39 +141,33 @@ struct VmmCostModel {
   }
 };
 
+// The pool's granule where the backend has measured none (CUDA's).
+inline constexpr uint64_t kPoolGranuleBytes = 2ull << 20;
+inline uint64_t granule_of(const std::optional<VmmCostModel>& vmm, uint64_t unmeasured = kPoolGranuleBytes) {
+  return vmm && vmm->granule_bytes > 0 ? vmm->granule_bytes : unmeasured;
+}
+
 struct WalkOptions {
   bool detail = false;  // fill StepWalk::live
-  std::optional<VmmCostModel> vmm;  // nullopt: VMM overhead unpriced; when set, must be valid()
-  // Bitmask of interfaces::ObjectKind included in the streaming arena (bit k = 1u << uint32_t(kind)).
-  // Bit 12 (kWorkspaceClassBit) gates per-step workspace. Defaults to ~0u (all kinds); pass the backend's
-  // active_classes_mask so walk() sizes the exact arena the backend maps.
+  // A decode round's plan.  What its steps lend (rows, taps) lies in the sequence's own allocation, at the addresses
+  // its graphs hold and paid by seq_size: no part of the pool.  In any other plan all that the steps use in passing
+  // (streamed pieces, lent ones, workspaces) shares one arena, mapped once.
+  bool decode = false;
+  // The interfaces::ObjectKind the backend pages (bit k = 1u << uint32_t(kind)): only these take room in the pool.
   uint32_t stream_arena_kind_mask = ~0u;
-  // Pack per-step workspace [s, s] into the same pre-mapped transient arena (false for decode plans).
-  bool include_workspace_in_arena = true;
-  // Pack prefill Keep::lent lifetimes (e.g. run c's non-evicting row_result slices) into the same pre-mapped
-  // transient arena so allocate/release issue zero per-step cuMemMap/cuMemUnmap calls (false for decode plans).
-  bool include_lent_in_arena = false;
-  // Granule size for computing granule-rounded held_peak_bytes when `vmm` is nullopt (default 2 MiB CUDA VMM granule).
-  uint64_t held_granule_bytes = 2ull << 20;
-  // A decode plan: the rows and taps lives_in_decode_seq_allocation() names sit in the sequence's unpaged allocation
-  // (already deducted via seq_size.unpaged_device; fixed addresses for CUDA graphs, never mapped through ObjectTable),
-  // so held_peak_bytes leaves them out whatever their Keep (resident spans and lent pieces alike), as
-  // PagedRuntime::load_plan does.  The state the session holds (held_by_session) is no piece of any plan, in any phase.
-  bool exclude_decode_lent_rows = false;
-  // Pack Keep::resident weight objects 256B-aligned inside the shared phase pool alongside stream_arena_bytes (rounded
-  // once to held_granule_bytes, matching PagedRuntime::build_decode_pool_layout) instead of charging one 2 MiB VMM
-  // granule per small per-expert object.
-  bool pack_resident_weights_in_pool = false;
-  // Measured pageable->pinned staging bandwidth in bytes/ms (one CPU copy thread saturates DRAM bandwidth:
-  // 27,700,000 B/ms = 27.7 GB/s measured on the home DDR5-6000 box). 0 = stage time unpriced; < 0 refused.
-  // Callers pass a load-time measurement or per-machine table entry, never a hard-coded constant in core.
-  double stage_bw_bytes_per_ms = 0.0;
-  // Carried prefill row buffers packed at [0, align_up(carried_prefill_bytes, 256)) inside the pre-mapped streaming
-  // arena (0 for decode plans or backends that keep carried prefill outside DevicePool).
+  uint64_t held_granule_bytes = kPoolGranuleBytes;  // the pool's, in which held_peak_bytes is counted
+  // Row buffers a prompt's passes carry from step to step, at the arena's base (0: none).
   uint64_t carried_prefill_bytes = 0;
   // The pinned stage ring the passes before this one used (0: none).  The walk sizes its ring with
   // kept_stage_ring_bytes, so a pass whose need that ring holds keeps it instead of page-locking a new one.
   uint64_t stage_ring_floor_bytes = 0;
+
+  // Both walk every plan alike (`detail` only adds the live lists).
+  bool same_walk(const WalkOptions& o) const {
+    return decode == o.decode && stream_arena_kind_mask == o.stream_arena_kind_mask &&
+           held_granule_bytes == o.held_granule_bytes && carried_prefill_bytes == o.carried_prefill_bytes &&
+           stage_ring_floor_bytes == o.stage_ring_floor_bytes;
+  }
 };
 
 // The pinned stage ring a pass takes, given its own need and the ring the passes before it used (`held`, 0: none).
@@ -195,7 +184,6 @@ struct WalkResult {
   // Sparse active byte spans for Keep::resident and Keep::host_read persistent state objects (kv_exact, kv_draft,
   // recurrent_state) whose step uses cover a strict subset of [0, o.bytes). Empty for whole-object pins.
   std::vector<Piece> resident_spans;
-  double stage_ms_total = 0.0;
   uint64_t stage_ring_bytes = 0;  // pinned staging ring capacity covering peak live staged pieces and wrap; in pinned peak
   uint64_t stage_ring_floor_bytes = 0;  // WalkOptions::stage_ring_floor_bytes the ring was sized with
   uint64_t pageable_bytes = 0;          // whole-object bytes whose host copies live in pageable RAM (total logical bytes)
@@ -204,15 +192,14 @@ struct WalkResult {
   std::vector<ReuseGap> gaps;
   int peak_step = -1;
   uint64_t peak_bytes = 0;
-  uint64_t stream_arena_bytes = 0;         // pre-mapped transient arena size (carried + streamed + workspace when packed)
+  uint64_t stream_arena_bytes = 0;         // the arena: carried buffers, then what the steps use in passing
   uint64_t carried_prefill_bytes = 0;      // reserved [0, carried_prefill_bytes) prefix in stream_arena_bytes
   uint64_t peak_streamed_bytes = 0;        // streamed-only lower bound: max_s (streamed_bytes + prefetch_bytes)
-  uint64_t peak_transient_bytes = 0;       // combined transient lower bound: max_s (streamed + prefetch + workspace_in_arena)
+  uint64_t peak_transient_bytes = 0;       // combined transient lower bound: max_s of all it packs
   uint64_t arena_packing_waste_bytes = 0;  // stream_arena_bytes - peak_transient_bytes
-  uint64_t arena_peak_bytes = 0;           // unrounded peak VRAM need with the transient arena mapped once
-  int arena_peak_step = -1;
-  uint64_t held_peak_bytes = 0;            // granule-rounded held VRAM peak matching PagedRuntime::load_plan Phase 4a
-  int held_peak_step = -1;
+  // What the pool holds of the plan, in whole granules, from its first step to its last (PagedRuntime::load_plan maps
+  // as much); a decode plan's with its dense ring in place of the arena (decode_ring_held_bytes).
+  uint64_t held_peak_bytes = 0;
   // A decode plan's pageable expert stage, beside the pool above: never computed by walk() (0), set by the planner
   // that placed the plan (core/plan/pageable_stage.h decode_pageable_stage_bytes); admitted with walk_device_need.
   uint64_t pageable_stage_bytes = 0;
@@ -223,31 +210,13 @@ struct WalkResult {
   std::array<uint64_t, 12> host_peak_by_kind{};  // host_peak_bytes at host_peak_step, indexed by ObjectKind
   uint64_t resident_bytes = 0;  // objects resident for the whole walk
   uint64_t h2d_total = 0, d2h_total = 0, host_read_total = 0;
-  uint64_t vmm_map_calls_total = 0;
-  uint64_t vmm_unmap_calls_total = 0;
-  uint64_t vmm_access_calls_total = 0;
-  uint64_t vmm_mapped_granules_total = 0;
-  uint64_t vmm_unmapped_granules_total = 0;
-  uint64_t vmm_access_granules_total = 0;
-  double vmm_overhead_total_ms = 0.0;
   bool valid = true;
   const char* error = nullptr;
 };
 
-// The device pool a walk holds at its peak: the granule-rounded held peak, else the arena peak (a walk without held
-// accounting), else the logical peak.  walk_device_need (core/plan/pageable_stage.h) adds the decode stage beside it.
-inline uint64_t walk_pool_need(const WalkResult& w) {
-  return w.held_peak_bytes > 0 ? w.held_peak_bytes : (w.arena_peak_bytes > 0 ? w.arena_peak_bytes : w.peak_bytes);
-}
-
 // The pinned stage ring a walk page-locks: none when it keeps the ring the passes before it used.
 inline uint64_t walk_stage_ring_alloc_bytes(const WalkResult& w) {
   return w.stage_ring_bytes == w.stage_ring_floor_bytes ? 0 : w.stage_ring_bytes;
-}
-
-// The VRAM a walk holds: its held peak, else its arena peak.
-inline uint64_t walk_held_vram(const WalkResult& w) {
-  return w.held_peak_bytes > 0 ? w.held_peak_bytes : w.arena_peak_bytes;
 }
 
 // Walks one placement of the indexed manifest.  The manifest overload indexes it for this walk only: a caller with
@@ -255,22 +224,10 @@ inline uint64_t walk_held_vram(const WalkResult& w) {
 WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions& options = {});
 WalkResult walk(const interfaces::ResourceManifest& manifest, const WalkPlan& plan, const WalkOptions& options = {});
 
-// True for state the session keeps in its own memory in every phase, never a plane of the paged slots: kv_exact or
-// recurrent_state owned neither by a target visit nor by a drafter's paged planes (OwnerKind::drafter) -- a drafter
-// cache the session holds itself (OwnerKind::model), its other state.  walk() gives it no piece and no resident bytes
-// whatever its Keep, and flatten_resource_plan lends it with nothing to lend.  The backend states the same rule
-// (backends/cuda/runtime/paged/object_table.h held_by_sequence).
-bool held_by_session(interfaces::ObjectKind kind, interfaces::OwnerKind owner);
-
 // True for a drafter cache's paged planes (kv_exact owned by OwnerKind::drafter): every drafted round reads and writes
 // them at the addresses its graphs hold, and the slots commit only the rows in use, so every plan the planner makes
 // keeps them on the card (floor_plan, every decode layout, a prompt's).
 bool always_resident(interfaces::ObjectKind kind, interfaces::OwnerKind owner);
-
-// True for an object a decode plan keeps in the sequence's unpaged allocation rather than the paged device pool:
-// row_result, feature_tap, and the state the session holds (held_by_session).  The one rule walk()
-// (WalkOptions::exclude_decode_lent_rows), the backend's publish simulation and its plan translation share.
-bool lives_in_decode_seq_allocation(interfaces::ObjectKind kind, interfaces::OwnerKind owner);
 
 // C strings kept one after another in one buffer: a plan names every object of its manifest, ~10^4 on a model with many
 // experts.  emplace_back moves them; get pointers once the list is complete.
@@ -293,9 +250,8 @@ class NameList {
   std::vector<char> text_;
 };
 
-// Owning flat C-ABI representation of a manifest + walk result for ABI 124 explicit resource operations
-// (reserve_resources, place_weights, enter_prefill, enter_decode).
-struct FlatResourcePlan {
+// The arrays a flat plan's C views point into.
+struct FlatPlanArrays {
   NameList names;
   std::vector<flyx_res_object> objects;
   std::vector<flyx_res_step> steps;
@@ -306,69 +262,26 @@ struct FlatResourcePlan {
   std::vector<int32_t> clobbers;
   std::vector<flyx_res_piece> resident_spans;
   std::vector<flyx_cold_split> cold_splits;
+};
+
+// Owning flat C-ABI representation of a manifest + walk result for ABI 124 explicit resource operations
+// (reserve_resources, place_weights, enter_prefill, enter_decode).
+struct FlatResourcePlan : FlatPlanArrays {
   bool is_decode = false;
   flyx_res_pass_plan header{};
 
   FlatResourcePlan() = default;
-  FlatResourcePlan(const FlatResourcePlan& o)
-      : names(o.names),
-        objects(o.objects),
-        steps(o.steps),
-        pull_before_first(o.pull_before_first),
-        pieces(o.pieces),
-        stage_before_first(o.stage_before_first),
-        resident_slots(o.resident_slots),
-        clobbers(o.clobbers),
-        resident_spans(o.resident_spans),
-        cold_splits(o.cold_splits),
-        is_decode(o.is_decode),
-        header(o.header) {
+  // A copy's or a move's header and names point into its own arrays.
+  FlatResourcePlan(const FlatResourcePlan& o) : FlatPlanArrays(o), is_decode(o.is_decode), header(o.header) {
     rebind_pointers();
   }
   FlatResourcePlan(FlatResourcePlan&& o) noexcept
-      : names(std::move(o.names)),
-        objects(std::move(o.objects)),
-        steps(std::move(o.steps)),
-        pull_before_first(std::move(o.pull_before_first)),
-        pieces(std::move(o.pieces)),
-        stage_before_first(std::move(o.stage_before_first)),
-        resident_slots(std::move(o.resident_slots)),
-        clobbers(std::move(o.clobbers)),
-        resident_spans(std::move(o.resident_spans)),
-        cold_splits(std::move(o.cold_splits)),
-        is_decode(o.is_decode),
-        header(o.header) {
+      : FlatPlanArrays(std::move(o)), is_decode(o.is_decode), header(o.header) {
     rebind_pointers();
   }
-  FlatResourcePlan& operator=(const FlatResourcePlan& o) {
-    if (this == &o) return *this;
-    names = o.names;
-    objects = o.objects;
-    steps = o.steps;
-    pull_before_first = o.pull_before_first;
-    pieces = o.pieces;
-    stage_before_first = o.stage_before_first;
-    resident_slots = o.resident_slots;
-    clobbers = o.clobbers;
-    resident_spans = o.resident_spans;
-    cold_splits = o.cold_splits;
-    is_decode = o.is_decode;
-    header = o.header;
-    rebind_pointers();
-    return *this;
-  }
+  FlatResourcePlan& operator=(const FlatResourcePlan& o) { return *this = FlatResourcePlan(o); }
   FlatResourcePlan& operator=(FlatResourcePlan&& o) noexcept {
-    if (this == &o) return *this;
-    names = std::move(o.names);
-    objects = std::move(o.objects);
-    steps = std::move(o.steps);
-    pull_before_first = std::move(o.pull_before_first);
-    pieces = std::move(o.pieces);
-    stage_before_first = std::move(o.stage_before_first);
-    resident_slots = std::move(o.resident_slots);
-    clobbers = std::move(o.clobbers);
-    resident_spans = std::move(o.resident_spans);
-    cold_splits = std::move(o.cold_splits);
+    FlatPlanArrays::operator=(std::move(o));
     is_decode = o.is_decode;
     header = o.header;
     rebind_pointers();
@@ -377,24 +290,15 @@ struct FlatResourcePlan {
 
   void rebind_pointers() {
     for (size_t i = 0; i < objects.size() && i < names.size(); ++i) objects[i].name = names[i];
-    header.objects = objects.empty() ? nullptr : objects.data();
-    header.n_objects = uint32_t(objects.size());
-    header.steps = steps.empty() ? nullptr : steps.data();
-    header.n_steps = uint32_t(steps.size());
-    header.pull_before_first = pull_before_first.empty() ? nullptr : pull_before_first.data();
-    header.n_pull_before_first = uint32_t(pull_before_first.size());
-    header.pieces = pieces.empty() ? nullptr : pieces.data();
-    header.n_pieces = uint32_t(pieces.size());
-    header.stage_before_first = stage_before_first.empty() ? nullptr : stage_before_first.data();
-    header.n_stage_before_first = uint32_t(stage_before_first.size());
-    header.resident = resident_slots.empty() ? nullptr : resident_slots.data();
-    header.n_resident = uint32_t(resident_slots.size());
-    header.clobbers = clobbers.empty() ? nullptr : clobbers.data();
-    header.n_clobbers = uint32_t(clobbers.size());
-    header.resident_spans = resident_spans.empty() ? nullptr : resident_spans.data();
-    header.n_resident_spans = uint32_t(resident_spans.size());
-    header.cold_splits = cold_splits.empty() ? nullptr : cold_splits.data();
-    header.n_cold_splits = uint32_t(cold_splits.size());
+    point_to(objects, header.objects, header.n_objects);
+    point_to(steps, header.steps, header.n_steps);
+    point_to(pull_before_first, header.pull_before_first, header.n_pull_before_first);
+    point_to(pieces, header.pieces, header.n_pieces);
+    point_to(stage_before_first, header.stage_before_first, header.n_stage_before_first);
+    point_to(resident_slots, header.resident, header.n_resident);
+    point_to(clobbers, header.clobbers, header.n_clobbers);
+    point_to(resident_spans, header.resident_spans, header.n_resident_spans);
+    point_to(cold_splits, header.cold_splits, header.n_cold_splits);
   }
 
   const flyx_res_pass_plan* c_pass() const { return &header; }
@@ -404,15 +308,11 @@ struct FlatResourcePlan {
   flyx_res_layout make_layout(uint64_t device_pool_va_bytes = 0) const {
     flyx_res_layout lay{};
     lay.struct_size = uint32_t(sizeof(flyx_res_layout));
-    lay.n_objects = uint32_t(objects.size());
     lay.session_id = header.session_id;
-    lay.objects = objects.empty() ? nullptr : objects.data();
-    lay.resident = resident_slots.empty() ? nullptr : resident_slots.data();
-    lay.n_resident = uint32_t(resident_slots.size());
-    lay.resident_spans = resident_spans.empty() ? nullptr : resident_spans.data();
-    lay.n_resident_spans = uint32_t(resident_spans.size());
-    lay.cold_splits = cold_splits.empty() ? nullptr : cold_splits.data();
-    lay.n_cold_splits = uint32_t(cold_splits.size());
+    point_to(objects, lay.objects, lay.n_objects);
+    point_to(resident_slots, lay.resident, lay.n_resident);
+    point_to(resident_spans, lay.resident_spans, lay.n_resident_spans);
+    point_to(cold_splits, lay.cold_splits, lay.n_cold_splits);
     lay.device_pool_va_bytes = std::max(device_pool_va_bytes, header.stream_arena_bytes);
     lay.max_workspace_bytes = header.max_workspace_bytes;
     lay.held_peak_bytes = header.held_peak_bytes;
@@ -420,6 +320,13 @@ struct FlatResourcePlan {
     lay.pageable_peak_bytes = header.pageable_peak_bytes;
     lay.device_budget_bytes = header.device_budget_bytes;
     return lay;
+  }
+
+ private:
+  template <typename T>
+  static void point_to(const std::vector<T>& v, const T*& at, uint32_t& n) {
+    at = v.empty() ? nullptr : v.data();
+    n = uint32_t(v.size());
   }
 };
 

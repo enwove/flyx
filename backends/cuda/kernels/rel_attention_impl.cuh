@@ -3,6 +3,7 @@
 #pragma once
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/launchers/kv.cuh"
 #include "backends/cuda/kernels/launchers/rel_attention.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
 
@@ -13,12 +14,23 @@ __device__ __forceinline__ int rel_splits_used(int span, int max_splits) {
   return min(max_splits, max(1, (span + 63) / 64));
 }
 
-// A piece of an FP8 key tile as the far kernels move it through registers: 16 dimensions of K and of V at one
-// position of a KV head (head dim 128), with the position's scales.
+// A piece of an FP8 key tile as the kernels of head dim 128 move it through registers: 16 dimensions of K and of V at
+// one position of a KV head, with the position's scales.
 struct RelFarPiece {
   uint4 k, v;
   float ks, vs;
 };
+// K's half of a piece (v 0) or V's: dims col .. col + 15 at position pos, or zeros (`has` false).
+template <int HD>
+__device__ __forceinline__ void rel_fetch(const KvRef& kv, int v, int nkv, int kvh, int pos, int col, bool has,
+                                          uint4& values, float& scale) {
+  values = make_uint4(0, 0, 0, 0), scale = 0.f;
+  if (!has) return;
+  const int cell = kv.slot_of(pos);
+  const size_t head = size_t(cell) * nkv + kvh;
+  values = *reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(v ? kv.v : kv.k) + head * HD + col);
+  scale = (v ? kv.vscales(cell) : kv.kscales(cell))[head];
+}
 // Eight e4m3 values (lo's four, then hi's) times scale, each product rounded to binary16.
 __device__ __forceinline__ uint4 fp8x8_to_f16(uint32_t lo, uint32_t hi, float scale) {
   float f[8];

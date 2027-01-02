@@ -10,6 +10,7 @@
 #include <nlohmann/json.hpp>
 
 #include "flyx/backend_abi.h"
+#include "models/model.h"
 
 namespace flyx::models::drafters {
 
@@ -24,7 +25,6 @@ struct TargetSpec {
   int head = -1;           // target FLYX_BLOCK_HEAD index (populated before attach)
   float softcap = 0.0f;    // target logit softcap (default fallback for drafters without explicit key)
   bool gguf = false;       // true when the target model was opened from GGUF
-  bool has_post_norm_tap = false;  // architecture calls emit_post_norm_taps() after its own final residual mix
   bool dspark_taps = false;        // architecture's programs give a DSpark drafter its taps: emit_pre_visit_taps()
                                    // before every layer and emit_post_norm_taps(); without them it drafts from
                                    // rows nothing wrote, so its file is refused
@@ -52,7 +52,7 @@ struct MtpLayerBlocks {
   // Without hyper-connections: the side rows its MoE routes from (routed_from_side), side_norm(x0), x0 the layer's
   // rows after its fc (flyx_mtp_block::has_side, NemoChonk Nano's MTP).
   bool has_side = false;
-  flyx_norm side_norm{-1, 0, 0.0, 0.0};
+  flyx_norm side_norm = kNoNorm;
   // Its MoE's routed experts an expert layer of their own (flyx_mtp_block::expert_layer; the models' choice:
   // drafter_tree.h mtp_experts_apart).
   bool expert_layer = false;

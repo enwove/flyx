@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -15,11 +16,10 @@
 
 namespace flyx::cuda::paged {
 
-int cold_cpu_mat_dtype(const ExpertMat& mat, ExpertMatPlanes planes, int rounds) {
-  if (planes.blk_data) return mat.blk.q8 ? mat.blk.dtype : 0;
-  if (planes.q && planes.s)
-    return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : 0;
-  return planes.w ? kColdBf16Rows : 0;
+int cold_cpu_mat_dtype(const ExpertMatFormat& w, int rounds) {
+  if (w.planes.blk_data) return w.mat.blk.q8 ? w.mat.blk.dtype : 0;
+  if (w.planes.q && w.planes.s) return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : 0;
+  return w.planes.w ? kColdBf16Rows : 0;
 }
 
 namespace {
@@ -27,9 +27,9 @@ void sync_hybrid_planes_quiesced(PagedWeightsState& st, const ObjectTable& tbl) 
   auto* pool = st.workers();
   if (!pool) return;
   pool->clear_planes();
-  tbl.for_each_readable_expert_host_run([&](const uint8_t* base, size_t bytes) {
-    if (base && bytes > 0) pool->register_readable_slab(base, bytes);
-  });
+  for (HostTier tier : {HostTier::pinned, HostTier::pageable})
+    tbl.host_arena(tier).range().for_each_run(
+        [&](const uint8_t* base, size_t bytes) { pool->register_readable_slab(base, bytes); });
   if (st.from_test || !st.owner_model) {
     pool->clear_q4k_panels();
     return;
@@ -48,26 +48,17 @@ void sync_hybrid_planes_quiesced(PagedWeightsState& st, const ObjectTable& tbl) 
   std::vector<HybridPool::Q4KPanelDesc> descs;
   for (size_t li = 0; li < st.expert_layers.size(); ++li) {
     const ExpertLayer& el = st.expert_layers[li];
-    if (el.moe_blocks.empty() || el.group_experts <= 0) continue;
+    if (el.moe_blocks.empty()) continue;
     const auto& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
     const PagedGroupLayout& lo = el.layout;
-    const auto gu_p = lo.described ? lo.gu_planes : ExpertMatPlanes::of(lo.gu_template);
-    const auto dn_p = lo.described ? lo.dn_planes : ExpertMatPlanes::of(lo.dn_template);
-    const int gu_dt = cold_cpu_mat_dtype(lo.gu_template, gu_p, rounds);
-    const int dn_dt = cold_cpu_mat_dtype(lo.dn_template, dn_p, rounds);
-    int up_dt = 0;
-    if (moe.separate_gate_up && lo.separate) {
-      const auto up_p = lo.described ? lo.up_planes : ExpertMatPlanes::of(lo.up_template);
-      up_dt = cold_cpu_mat_dtype(lo.up_template, up_p, rounds);
-    }
+    const int gu_dt = cold_cpu_mat_dtype(lo.gate_up.format, rounds);
+    const int dn_dt = cold_cpu_mat_dtype(lo.down.format, rounds);
+    const int up_dt = moe.separate_gate_up && lo.separate ? cold_cpu_mat_dtype(lo.up.format, rounds) : 0;
     const bool want_gu = (gu_dt == FLYX_DT_GGML_Q4_K && moe.hidden > 0 && (moe.hidden % 256) == 0);
     const bool want_up = (up_dt == FLYX_DT_GGML_Q4_K && moe.hidden > 0 && (moe.hidden % 256) == 0);
     const bool want_dn = (dn_dt == FLYX_DT_GGML_Q4_K && moe.inter > 0 && (moe.inter % 256) == 0);
     if (!want_gu && !want_up && !want_dn) continue;
 
-    const int gu_rows = lo.gu_template.N;
-    const int up_rows = lo.up_template.N;
-    const int dn_rows = lo.dn_template.N;
     const size_t gu_p_row = cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, moe.hidden);
     const size_t dn_p_row = cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, moe.inter);
 
@@ -84,16 +75,17 @@ void sync_hybrid_planes_quiesced(PagedWeightsState& st, const ObjectTable& tbl) 
         continue;
       const uint8_t* base = rec.host_ptr();
       if (!base) continue;
-      auto push_panel = [&](bool want, int rows, size_t off, size_t stride, size_t p_row, int K, uint64_t proj,
+      auto push_panel = [&](bool want, const PagedGroupLayout::Projection& w, size_t p_row, int K, uint64_t proj,
                             int in_g) {
+        const int rows = w.format.mat.N;
         if (!want || rows <= 0) return;
-        const uint8_t* p = base + off + size_t(in_g) * stride;
+        const uint8_t* p = base + w.at.data_off + size_t(in_g) * w.at.data_stride;
         if (pool->readable(p, size_t(rows) * p_row)) descs.push_back({p, p_row, rows, K, make_tag(ge.tid, in_g, proj)});
       };
       for (int in_g = 0; in_g < ge.count; ++in_g) {
-        push_panel(want_gu, gu_rows, lo.gu_data_off, lo.gu_data_stride, gu_p_row, moe.hidden, 0, in_g);
-        push_panel(want_up, up_rows, lo.up_data_off, lo.up_data_stride, gu_p_row, moe.hidden, 1, in_g);
-        push_panel(want_dn, dn_rows, lo.dn_data_off, lo.dn_data_stride, dn_p_row, moe.inter, 2, in_g);
+        push_panel(want_gu, lo.gate_up, gu_p_row, moe.hidden, 0, in_g);
+        push_panel(want_up, lo.up, gu_p_row, moe.hidden, 1, in_g);
+        push_panel(want_dn, lo.down, dn_p_row, moe.inter, 2, in_g);
       }
     }
   }
@@ -118,13 +110,10 @@ ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& mo
                                         HybridScratchShape* scratch, int* max_K, int* max_N) {
   ColdCpuLayerFit fit;
   const int rounds = m->opt.kernels.moe_nvfp4_rounds;
-  const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
-  const auto gu = lo.described ? lo.gu_planes : ExpertMatPlanes::of(lo.gu_template);
-  const auto dn = lo.described ? lo.dn_planes : ExpertMatPlanes::of(lo.dn_template);
-  const int gu_dt = cold_cpu_mat_dtype(lo.gu_template, gu, rounds);
+  const int gu_dt = cold_cpu_mat_dtype(lo.gate_up.format, rounds);
   const int align = cold_split_block_align(gu_dt);
-  if (!base_act || moe.act.bias) {
-    fit.why = "its activation is neither SwiGLU nor SiTU without a bias";
+  if (!moe_act_base(moe.act)) {
+    fit.why = "its activation is not SwiGLU, SiTU or GELU without a bias";
     return fit;
   }
   // Gated layers' MXFP4 experts stay on the GPU.
@@ -137,8 +126,8 @@ ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& mo
     fit.why = "its gate|up dtype or hidden width has no CPU dot";
     return fit;
   }
-  const int dn_dt = cold_cpu_mat_dtype(lo.dn_template, dn, rounds);
-  // A round's bf16 rows run together, and in the kernels whose sums the pool leaves (takes_hybrid, hybrid_land_down).
+  const int dn_dt = cold_cpu_mat_dtype(lo.down.format, rounds);
+  // A round's bf16 rows run together, and in the kernels whose sums the pool leaves (takes_hybrid, land_down).
   const bool bf16 = gu_dt == kColdBf16Rows;
   if (bf16 && (dn_dt != kColdBf16Rows || moe.down_b || moe.latent > 0)) {
     fit.why = "its bf16 gate|up runs beside a down of another format, down biases or latent experts";
@@ -146,12 +135,11 @@ ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& mo
   }
   int up_dt = 0;
   if (moe.separate_gate_up) {
-    if (!lo.separate || lo.gu_template.N != moe.inter || lo.up_template.N != moe.inter) {
+    if (!lo.separate || lo.gate_up.format.mat.N != moe.inter || lo.up.format.mat.N != moe.inter) {
       fit.why = "its separate gate and up layout does not match inter width";
       return fit;
     }
-    const auto up = lo.described ? lo.up_planes : ExpertMatPlanes::of(lo.up_template);
-    up_dt = cold_cpu_mat_dtype(lo.up_template, up, rounds);
+    up_dt = cold_cpu_mat_dtype(lo.up.format, rounds);
     const int up_align = cold_split_block_align(up_dt);
     if (!handed(up_dt) || up_align <= 0 || (moe.hidden % up_align) != 0 ||
         !cold_hybrid_same_inputs(gu_dt, up_dt)) {
@@ -160,7 +148,7 @@ ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& mo
     }
   }
   fit.gate_up = true;
-  const int gu_N = moe.separate_gate_up ? 2 * lo.gu_template.N : lo.gu_template.N;
+  const int gu_N = (moe.separate_gate_up ? 2 : 1) * lo.gate_up.format.mat.N;
   if (max_K) *max_K = std::max(*max_K, moe.hidden);
   if (max_N) *max_N = std::max(*max_N, gu_N);
   if (scratch) {
@@ -181,7 +169,7 @@ ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& mo
       handed(dn_dt) && cold_hybrid_whole_pair(gu_dt, dn_dt) && dn_align > 0 && (moe.inter % dn_align) == 0 &&
       moe.inter <= kColdSplitMaxK) {
     fit.whole = true;
-    if (max_N) *max_N = std::max(*max_N, lo.dn_template.N);
+    if (max_N) *max_N = std::max(*max_N, lo.down.format.mat.N);
     if (scratch) {
       scratch->max_down_I = std::max(scratch->max_down_I, moe.inter);
       if (dn_dt == FLYX_DT_GGML_Q4_K) scratch->need_down_q4k = true;
@@ -205,7 +193,7 @@ ColdCpuLayerFit cold_cpu_layer_fit(const flyx_bmodel* m, const PagedWeightsState
     return fit;
   }
   const auto& el = st.expert_layers[li];
-  if (el.moe_blocks.empty() || el.group_experts <= 0) {
+  if (el.moe_blocks.empty()) {
     fit.why = "no paged expert groups";
     return fit;
   }
@@ -214,7 +202,7 @@ ColdCpuLayerFit cold_cpu_layer_fit(const flyx_bmodel* m, const PagedWeightsState
 }
 
 static bool cache_split_enabled(const flyx_bmodel* m) {
-  return m && m->opt.expert_cache && m->opt.expert_overlap && m->opt.kernels.moe_tables;
+  return m && m->opt.expert_cache && m->opt.expert_overlap;
 }
 
 bool cache_split_auto(const flyx_bmodel* m) {
@@ -236,23 +224,20 @@ static bool cache_split_dims(const MoeBlock& moe) {
          K % align == 0 && I > 0 && I % align == 0 && K <= kColdSplitMaxK && I <= kColdSplitMaxK;
 }
 
-static bool cache_split_mat(const ExpertMat& mat, ExpertMatPlanes planes, int rows) {
-  return mat.N == rows && planes.blk_data && mat.blk.q8 && mat.blk.dtype == FLYX_DT_GGML_MXFP4;
+static bool cache_split_mat(const ExpertMatFormat& w, int rows) {
+  return w.mat.N == rows && w.blocks(FLYX_DT_GGML_MXFP4) && w.mat.blk.q8;
 }
 
 bool cache_split_shape(const MoeBlock& moe) {
   if (!cache_split_dims(moe)) return false;
   const auto mats = expert_formats(moe);
-  return mats.size() == 2 && cache_split_mat(mats[0].mat, mats[0].planes, moe.inter) &&
-         cache_split_mat(mats[1].mat, mats[1].planes, moe.latent);
+  return mats.size() == 2 && cache_split_mat(mats[0], moe.inter) && cache_split_mat(mats[1], moe.latent);
 }
 
 bool cache_split_fit(const MoeBlock& moe, const PagedGroupLayout& lo, HybridScratchShape* scratch, int* max_K,
                      int* max_N) {
   const int K = moe.latent, I = moe.inter;
-  if (!cache_split_dims(moe) ||
-      !cache_split_mat(lo.gu_template, lo.described ? lo.gu_planes : ExpertMatPlanes::of(lo.gu_template), I) ||
-      !cache_split_mat(lo.dn_template, lo.described ? lo.dn_planes : ExpertMatPlanes::of(lo.dn_template), K))
+  if (!cache_split_dims(moe) || !cache_split_mat(lo.gate_up.format, I) || !cache_split_mat(lo.down.format, K))
     return false;
   if (max_K) *max_K = std::max(*max_K, K);
   if (max_N) *max_N = std::max({*max_N, I, K});
@@ -355,12 +340,20 @@ bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds) {
       return w.mat.blk.q8 && (w.mat.blk.dtype == FLYX_DT_GGML_Q8_0 || w.mat.blk.dtype == FLYX_DT_GGML_Q4_K);
     return w.planes.w || (w.planes.q && w.planes.s && rounds == kNvfp4RoundsQ8);
   };
-  const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
-  if (!base_act || moe.act.bias || moe.down_b) return false;
+  if (!moe_act_base(moe.act) || moe.down_b) return false;
   const std::vector<ExpertMatFormat> mats = expert_formats(moe);
   if (!std::all_of(mats.begin(), mats.end(), exact)) return false;
-  // Whole-expert late fallback (hybrid_land_down) dispatches one template kernel for gate and up.
+  // Whole-expert late fallback (MoeRun::land_down) dispatches one template kernel for gate and up.
   return !moe.separate_gate_up || (mats.size() == 3 && mats[0].same_kernel(mats[2]));
+}
+
+void add_cold_cpu_values(const MoeBlock& moe, int rounds, std::map<int, double>* values) {
+  const std::vector<ExpertMatFormat> mats = expert_formats(moe);
+  for (size_t i = 0; i < mats.size(); ++i) {
+    const int dtype = cold_cpu_mat_dtype(mats[i], rounds);
+    const int K = i == 1 ? moe.inter : moe.latent > 0 ? moe.latent : moe.hidden;  // [1]: the down
+    if (cold_split_dot_type(dtype)) (*values)[dtype] += double(mats[i].mat.n_experts) * mats[i].mat.N * K;
+  }
 }
 
 int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers) {
@@ -390,7 +383,7 @@ int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capa
     }
     uint32_t bits = 0;
     // The binder gives every paged expert layer in-place host reads.
-    if (m->cpu_execution && el.group_experts > 0 && !el.groups.empty()) bits |= FLYX_COLD_CAP_GPU_MAPPED;
+    if (m->cpu_execution && !el.groups.empty()) bits |= FLYX_COLD_CAP_GPU_MAPPED;
     // Workers already attached decide what they serve; before any, the rule they will be built by.
     const ColdCpuLayerFit fit = cold_cpu_layer_fit(m, *st, li);
     const bool gate_up = fit.gate_up && (!st->workers() || ready);

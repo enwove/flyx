@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Inkling-2-Mini NVFP4's prompt-pass ops, each at its shape and called as the backend's regions call it
-// (regions/layers.cpp, runtime/offload/hybrid_moe.cpp), over a sweep of row counts:
+// (regions/, runtime/offload/hybrid_moe.cpp), over a sweep of row counts:
 //
 //   cuda_bench inkling [--ops a,b,...] [--rows r,r,...] [--reps N] [--ctx N] [--list]
 //
@@ -23,6 +23,7 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "bench/microbench/bench.cuh"
+#include "tests/backends/cuda/moe_calls.h"
 
 using namespace flyx::cuda;
 using namespace flyx::bench;
@@ -380,7 +381,7 @@ std::vector<Op> ops() {
       const RoundWeight rw{nullptr, w[(*at)++ % w.size()]};
       const Launch L = b.launch();
       if (moe_route_pass(x, H, rw, R, E, H, K, bias, true, true, 1e-20f, 8.f, idx, ew, logits, L, nullptr)) return;
-      linear_f32(x, H, rw, E, H, logits, E, R, false, b.st);
+      linear_f32(x, H, rw, E, H, logits, E, R, false, Launch{b.st});
       moe_route(logits, bias, R, E, K, true, true, 1e-20f, 8.f, idx, ew, L, nullptr);
     };
   });
@@ -419,11 +420,11 @@ std::vector<Op> ops() {
                 if (R > FLYX_MAX_ROWS) sc.down16 = reinterpret_cast<__half*>(sc.down_buf);
                 const BankRange bank{0, E};
                 if (down)
-                  moe_bank_down(x->act, I, W, x->eidx, x->ew, R, K, H, I, y, H, false, &sc, L, nullptr, 0,
-                                {bank, true});
+                  moe_down(x->act, I, W, x->eidx, x->ew, R, K, H, I, y, H, false, &sc, L,
+                           [&](MoeDown& p) { p.bank = bank; p.defer_reduce = true; });
                 else
-                  moe_bank_gate_up(in, H, W, x->eidx, R, K, I, H, MoeAct{FLYX_MOE_SITU, 4.f, 25.f}, true, x->act, I,
-                                   &sc, L, false, nullptr, bank);
+                  moe_gate_up(in, H, W, x->eidx, R, K, I, H, MoeAct{FLYX_MOE_SITU, 4.f, 25.f}, true, x->act, I, &sc, L,
+                              [&](MoeGateUp& p) { p.bank = bank; });
               };
             },
             ram ? 4096 : 32768);

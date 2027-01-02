@@ -25,6 +25,8 @@
 
 namespace flyx::plan {
 
+inline constexpr double kMinRate = 1e-6;  // a rate (bytes or FLOPs a ms) no higher is none
+
 // Measured GPU compute throughput at one anchor row count (effective GEMM FLOPs/ms).
 struct ComputeAnchor {
   int rows = 1;
@@ -38,9 +40,6 @@ struct StepWorkEstimate {
   double kv_read_bytes = 0.0;       // total KV cache bytes read by attention
   double act_bytes = 0.0;           // activation / norm / residual bandwidth bytes
   double attn_flops = 0.0;          // attention-specific FLOPs (subset of compute_flops, optional)
-  double cold_weight_bytes = 0.0;   // host_compute CPU cold expert weight bytes read (optional)
-  double cold_flops = 0.0;          // host_compute CPU cold expert FLOPs (rows * cold_routes * 6*H*I)
-  double row_handoff_bytes = 0.0;   // GPU<->CPU activation handoff bytes when cold_weight_bytes > 0
   int launch_count = 1;             // approximate kernel launches inside the step
   // Exact MoE per-step geometry (0 when non-MoE) so cold-expert roofline splits hot/cold FLOPs & handoff cleanly.
   double moe_flops_per_route = 0.0;   // 6 * hidden * moe_inter
@@ -54,23 +53,6 @@ struct StepWorkEstimate {
   // Each kind's entries sum to at most its total.  Empty: the producer does not say, and a step whose objects a
   // candidate reads in place keeps them in its device-memory reads (build_step_speeds_from_hardware).
   std::vector<double> use_read_bytes;
-};
-
-// Cold-expert execution strategies compared by the multi-row cold roofline (P5/P6).
-enum class ColdStrategy : uint8_t {
-  gpu_mapped = 0,   // B1: GPU zero-copy kernel reads cold weights directly over PCIe mapped host pages
-  gpu_gather = 1,   // B2: Side-stream H2D gather into scratch buffer + resident-speed GPU GEMM
-  cpu_overlap = 2,  // A: CPU runs cold experts post-router overlapped with GPU hot MoE
-  hybrid_split = 3, // C: M4 concurrent CPU+GPU split priced against measured DDR contention curve
-};
-
-struct ColdMoeCost {
-  ColdStrategy best = ColdStrategy::gpu_mapped;
-  double best_ms = 0.0;
-  double gpu_mapped_ms = 0.0;
-  double gpu_gather_ms = 0.0;
-  double cpu_overlap_ms = 0.0;
-  double hybrid_split_ms = 0.0;
 };
 
 // Single authoritative phase-transition byte summary (P9): shared by UnifiedPlanner, Eq 3 ranker & ResidencySolver.
@@ -96,6 +78,13 @@ struct TransitionTiming {
   double total_ms = 0.0;
 };
 
+// What a decode round reads, by where (decode_round_reads).
+struct ReadBytes {
+  double device_bytes = 0.0;  // weights and K/V from device memory
+  double host_bytes = 0.0;    // ... in place from host memory, over the link
+  double cpu_bytes = 0.0;     // the cold expert weights the CPU computes with
+};
+
 // Plain-data execution telemetry emitted asynchronously by the executor after a pass or sampled decode round.
 // A rate is fitted only from a window that measured its resource alone; what a producer cannot vouch for stays
 // 0/false, and HardwareSpeeds::ingest then leaves the rates it would feed untouched.
@@ -117,9 +106,9 @@ struct ExecutionMetrics {
   double tail_flops = 0.0;       // that slice's GEMM FLOPs (part of total_flops - attn_flops)
   double compute_ms = 0.0;       // decode: the round's time
 
-  // Decode: device-memory bytes the round reads (active weights + K/V), set only for a plain round whose weights and
-  // K/V all sit on the device; with compute_ms it gives the effective decode bandwidth probe seeds.
-  double total_weight_bytes = 0.0;
+  // Decode: what the round read, where the producer knows it all.  With compute_ms it feeds HardwareSpeeds' round
+  // regression (DecodeRoundRegression), never a rate directly; unset, a round fits nothing.
+  std::optional<ReadBytes> round_reads;
 
   // Copies.  H2D/D2H count only in a window with no staging beside them (DDR contention) and !host_in_kernels;
   // stage_bytes > 0 marks DDR contention beside copies (staging bandwidth itself is measured by probe_hardware, never
@@ -137,14 +126,6 @@ struct ExecutionMetrics {
   // window fits the curve, and one they are a small part of (an embedding table in host memory) fits the curve.
   bool cpu_in_kernels = false;  // CPU cold experts ran inside the compute window
   double host_read_bytes = 0.0;
-
-  // Decode round features (decode_features): what the round read, by where it read it, from the step work model over
-  // the active decode placement.  They feed HardwareSpeeds' round regression (DecodeRoundRegression), never a rate
-  // directly: hbm_bytes from device memory (weights and K/V), host_read_bytes in place from host memory (mapped
-  // weights and host K/V), cpu_cold_bytes the cold expert weights the CPU read.  compute_ms is the round's time.
-  bool decode_features = false;
-  double hbm_bytes = 0.0;
-  double cpu_cold_bytes = 0.0;
 };
 
 // Where a rate's current value came from.  A prior is a built-in default or a heuristic seed, a probe a measurement
@@ -285,8 +266,8 @@ class HardwareSpeeds final {
   // Whether the packed layers' capabilities are known and none gives a plan CPU work: a CPU path the user forced has
   // then nothing to place (WorkBatch::force_host_compute), and the layers are planned as without it.
   bool plans_no_cpu_work() const;
-  // An automatic choice may: the CPU runs them as whole pairs (what cpu_overlap_ms prices), the layer's CPU arithmetic
-  // is the GPU kernel's bit for bit, and the global Gate 4 evidence above holds.
+  // An automatic choice may: the CPU runs them as whole pairs (what expected_split_ms prices), the layer's CPU
+  // arithmetic is the GPU kernel's bit for bit, and the global Gate 4 evidence above holds.
   bool cold_cpu_auto_eligible(int physical_layer) const;
 
   // Two counters, kept apart.  price_revision: bumped by every online sample that changed a priced rate or anchor
@@ -376,9 +357,12 @@ class HardwareSpeeds final {
   // Price in-place PCIe host_read latency for `read_in_place_bytes` at mapped_read_bytes_per_ms.
   double price_host_read_ms(uint64_t read_in_place_bytes) const;
 
-  // Price parallel GPU + CPU host_compute split for a step with cold experts on CPU (BW + FLOP ceiling + handoff).
+  // The time of a visit whose cold experts the CPU computes beside the GPU's hot ones (`hot_ms`), at the costs `p`:
+  // `mean` distinct cold experts expected for `routes` of the rows' routes.  The CPU takes as many of them as the
+  // router does: the number the costs say is fastest, or with `take_all` (the user's choice, the plan states no costs)
+  // every one its mailbox carries; the GPU reads the rest in place.  Infinite where the costs are unmeasured.
   static double expected_split_ms(const flyx_cold_split& p, int rows, int top_k, double mean, double routes,
-                                  double hot_ms);
+                                  double hot_ms, bool take_all);
   flyx_cold_split cold_split_costs(double expert_bytes, double route_flops, int hidden) const;
   double price_host_compute_ms(uint64_t cold_weight_bytes, uint64_t row_handoff_bytes, double cold_flops = 0.0) const;
   // The CPU's time for `rows` rows through a dense MLP of `bytes` weights holding `flops_per_row` FLOPs a row, the
@@ -387,11 +371,9 @@ class HardwareSpeeds final {
   // the widest along the last two), else price_host_compute_ms's roofline.
   double price_dense_cpu_mlp_ms(uint64_t bytes, uint64_t row_handoff_bytes, int rows, double flops_per_row) const;
 
-  // Multi-strategy cold-expert roofline comparing B1 (GPU mapped), B2 (GPU gather), A (CPU overlap), and
-  // C (M4 DDR-contention hybrid split) for a layer visit at batch width `rows`.
-  ColdMoeCost price_cold_moe_ms(int rows, double hot_gpu_ms, double cold_distinct_bytes, double cold_flops,
-                                double expected_cold_experts, uint64_t row_handoff_bytes, bool allow_cpu_compute,
-                                bool force_cpu_compute = false) const;
+  // `hot_ms` of a visit's work, then the GPU reading its cold experts (`bytes` of `experts` distinct ones, expected):
+  // in place over the link or, where the probe measured a gain, gathered into device scratch first; the faster.
+  double price_cold_read_ms(double hot_ms, double bytes, double experts) const;
 
   // Single authoritative full-duplex transition pricer (H2D pinned/pageable + KV reload || D2H + VMM granules).
   TransitionTiming price_transition_components(const TransitionBytes& tr) const;
@@ -406,6 +388,7 @@ class HardwareSpeeds final {
   // The version bump ingest deferred (or any drift since the last one): commits the fitted rates waiting for one and
   // re-anchors.  True when the version moved.
   bool commit_version_if_drifted();
+  void anchor_version();  // the rates now are the last bump's
 };
 
 // Bounded thread-safe queue decoupling hot execution paths from HardwareSpeeds updates.

@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Indexed sparse attention (QSA): its indexer's scores and selection, and a layer's K/V read by selection from host
-// memory (indexed_attention.cu, qsa_cache.cu).
+// memory (qsa_index.cu, qsa_score.cu, qsa_select.cu, indexed_attention.cu, qsa_cache.cu).
 #pragma once
 
 #include <algorithm>
@@ -13,7 +13,7 @@
 
 namespace flyx::cuda {
 
-// QSA (qsa_*, indexed_attention): rows a tile scores and selects at once (kIndexTile, at most kIndexTileMax where the
+// Rows a tile scores and selects at once (kIndexTile, at most kIndexTileMax where the
 // scores' buffer takes them), the splits of the decode attention, and the chunks of the 2-stage select (past
 // kQsaSelectSplitMin groups).  A QSA cache (QsaCache) prepares and attends kQsaCacheTile rows of a tile at a time: its
 // misses and the session's spill cells hold that many rows' groups.
@@ -229,78 +229,102 @@ void qsa_encode(const QsaCache& c, const KvRef& kv, void* enc_k, void* enc_v, in
 void qsa_stage_decode(const QsaCache& c, const KvRef& dst, const void* src_k, const void* src_v, int dst_row_off,
                       int count, bool skip_k, cudaStream_t st);
 
-// Stage 1: rotate indexer queries in `proj`, write raw keys into `cache.raw`, and (when not in a tree) materialize any
-// newly completed groups into `cache.groups`.
-void qsa_write_index(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p,
-                     const TreeRows* tree, cudaStream_t st, const Launch* L = nullptr);
-// Stage 2: score materialized `cache.groups` (and tree-crossing groups from `cache.raw`) for rows [first, first + n)
-// and select top-`index.keep` groups into `selected[n, index.keep]` in ascending logical group order: the scores
-// (qsa_score_groups: `scores[n, score_stride]`, a row's groups 0 .. its count - 1), then the select
-// (qsa_select_groups: at a score_stride past kQsaSelectSplitMin, a launch of up to FLYX_MAX_ROWS rows in chunks where
-// `select_scratch` takes them; any other launch whose score_stride passes 16385 (rows that may hold more groups than
-// a block's registers, 16384) on k_select_long, its rows however short; the rest a block a row).
-void qsa_score_groups(SparseIndex index, const float* proj, IndexCache cache, int first, int n, float* scores,
-                      int score_stride, const DevParams* p, const TreeRows* tree, cudaStream_t st,
-                      bool prefill_tc = false, const Launch* L = nullptr);
-void qsa_select_groups(SparseIndex index, const float* scores, int score_stride, int* selected, int first, int n,
-                       const DevParams* p, const TreeRows* tree, cudaStream_t st, void* select_scratch = nullptr,
-                       const Launch* L = nullptr);
-void qsa_score_and_select(SparseIndex index, const float* proj, IndexCache cache, int first, int n, float* scores,
-                          int score_stride, int* selected, const DevParams* p, const TreeRows* tree, cudaStream_t st,
-                          bool prefill_tc = false, void* select_scratch = nullptr, const Launch* L = nullptr,
-                          int tile = 0, void* key_scratch = nullptr, size_t key_bytes = 0);
-// qsa_score_and_select's `scores` holds [tile, score_stride] (tile 0: n): the rows are scored and selected that many at
-// a time.  A DSA pass may lend key_bytes bytes at key_scratch for its converted keys until the selection is done.
-// Stage 3: attend rows [first, first + n) over their selected groups and the trailing partial group (binary16 or FP8
-// K/V; `selected` those rows').  Where a position is: a selected group's position before P->position, with
-// `group_to_slot` (QsaCache::map; null: none), at group_to_slot[g] + pos % group in `kv` where that is >= 0 and at
-// -2 - group_to_slot[g] + pos % group in `far` (QsaCache::spill) where it is <= -2; every other position (a group
-// mapped -1, the rows' own, the trailing partial group, every position without a map) at kv.slot_of(tree_slot(pos)).
-// With exact_win.host_store != 0: positions p < exact_win.sink or p >= q - exact_win.window read exact kv.slot_of;
-// positions sink <= p < q - exact_win.window read store-rounded values from group_to_slot/far (or on-the-fly fallback).
-// Which cells hold a position changes no bit of the output.  `part` (float32 split-K partials, `max_splits` at most)
-// takes the decode / narrow kernel's splits for FLYX_MAX_ROWS rows; prefill_tc: the wide prompt pass's tensor-core
-// kernel (no tree).  decode_tc_parts: the decode / narrow kernel on the tensor cores (KernelOptions::rows_mma) where
-// qsa_decode_tc_parts takes the shape and exact_win.host_store is 0 (a rounded host store keeps the float32 kernel at
-// every row count, its on-the-fly rounding the float32 kernel's alone), q and p in that many binary16 parts:
-// 0 the float32 kernel, -1 the default (three parts, 33-bit precision), 1 to 3 that many (rows_attention_parts).
-// Split-K partition count for QSA decode / narrow attention (depends only on keep, group, and max_splits).
+// The rows [first, first + n) a call works on, of a pass or round of `rows` rows from P's position (0: they end it);
+// tree null: a chain.
+struct QsaRows {
+  int first, n;
+  const DevParams* p;
+  const TreeRows* tree = nullptr;
+  int rows = 0;
+};
+// Where the rows' scores go, [tile, stride], and the groups picked from them, [n, keep] in ascending order.
+struct QsaPicks {
+  float* scores;
+  int stride;
+  int* selected;
+  void* scratch = nullptr;  // qsa_select_scratch_bytes: for a round's rows, past kQsaSelectSplitMin groups
+  int tile = 0;             // rows scored and picked at a time (0: all)
+  // Bytes a DSA prompt pass may use for its converted keys until its groups are picked.
+  void* keys = nullptr;
+  size_t key_bytes = 0;
+};
+// An attention layer's heads: every row's q and gate (null: none), the K/V's cells, and where the rows' output goes.
+struct QsaHeads {
+  const float* q;
+  KvRef kv;
+  int nh, nkv, hd;
+  const float* gate;
+  int ld_gate;
+  float* out;
+};
+// How the rows attend.  tensor_cores: the wide prompt pass's kernels (no tree).  Otherwise the decode / narrow kernel,
+// FLYX_MAX_ROWS rows at a time in up to max_splits parts of the keys where `part` holds the parts' partials; on the
+// tensor cores too (KernelOptions::rows_mma) where qsa_decode_tc_parts takes the shape and no rounded host store is
+// read (its on-the-fly rounding is the float32 kernel's alone, so such a layer keeps that kernel at every row count),
+// q and p in tc_parts binary16 parts: 0 the float32 kernel, -1 the default (three parts, 33-bit precision), 1 to 3 that
+// many (rows_attention_parts).
+// stage_q8: the rows also in 8 bits where split_out(L, rows, nh hd, true) puts them, k_stage_q8's bits: a prompt pass
+// of more than FLYX_MAX_ROWS rows (the BlockUnion kernel writes them in place of `out`, which is then scratch; the
+// others write `out` and stage it), or rows attended in parts.
+struct QsaAttend {
+  float* part = nullptr;
+  int max_splits = 0;
+  bool tensor_cores = false;
+  int tc_parts = 0;
+  bool stage_q8 = false;
+};
+// The cells of a layer's K/V in host memory (QsaCache::map and ::spill, or a prompt pass's staged ones).  A selected
+// group's position before P->position is at map[g] + pos % group in QsaHeads::kv where map[g] >= 0 and at
+// -2 - map[g] + pos % group in `spill` where map[g] <= -2; every other position (a group mapped -1, the rows' own, the
+// trailing partial group, every position without a map) at kv.slot_of(tree_slot(pos)).  With exact.host_store != 0:
+// positions p < exact.sink or p >= q - exact.window read exact kv.slot_of; positions between them read store-rounded
+// values from map/spill (or on-the-fly fallback).  Which cells hold a position changes no bit of the output.
+struct QsaHostCells {
+  const int* map = nullptr;
+  KvRef spill = {};
+  QsaExactWindow exact = {};
+};
+
+// Step 1: rotate the rows' queries in `proj`, write their raw keys into `cache.raw`, and (when not in a tree)
+// materialize any newly completed groups into `cache.groups`.
+void qsa_write_index(const SparseIndex& index, float* proj, const IndexCache& cache, int rows, const DevParams* p,
+                     const TreeRows* tree, const Launch& L);
+// Step 2: the rows' scores of the materialized `cache.groups` (and of tree-crossing groups from `cache.raw`), a row's
+// groups 0 .. its count - 1 in scores[n, stride], and of them the index.keep best: at a stride past
+// kQsaSelectSplitMin, a launch of up to FLYX_MAX_ROWS rows in chunks where `scratch` takes them; any other launch whose
+// stride passes 16385 (rows that may hold more groups than a block's registers, 16384) on k_select_long, its rows
+// however short; the rest a block a row.
+void qsa_score_groups(const SparseIndex& index, const float* proj, const IndexCache& cache, const QsaRows& rows,
+                      float* scores, int stride, const Launch& L, bool tensor_cores = false);
+void qsa_select_groups(const SparseIndex& index, const float* scores, int stride, int* selected, const QsaRows& rows,
+                       const Launch& L, void* scratch = nullptr);
+void qsa_score_and_select(const SparseIndex& index, const float* proj, const IndexCache& cache, const QsaRows& rows,
+                          const QsaPicks& to, const Launch& L, bool tensor_cores = false);
+// Step 3: the rows over their selected groups (`selected`: those rows') and the trailing partial group.  A caller that
+// attends a pass in tiles (a hosted layer's kQsaCacheTile rows, launches of attend_tile rows) gives the pass's rows in
+// QsaRows::rows.  On the tensor cores the BlockUnion kernel takes the rows at positions 8 b .. 8 b + 7 together: tiles
+// cut at multiples of 8 positions give the whole pass's bits.
+void qsa_selected_attention(const SparseIndex& index, const int* selected, const QsaHeads& heads, const QsaRows& rows,
+                            const QsaAttend& how, const Launch& L, const QsaHostCells& host = {});
+// The parts of its keys a row's decode / narrow attention is split into (by keep, group and max_splits alone).
 int qsa_decode_splits(int keep, int group, int max_splits);
-void qsa_selected_attention(SparseIndex index, const int* selected, const float* q, KvRef kv, int nh, int nkv, int hd,
-                            const float* gate, int gate_stride, float* out, int first, int n, const DevParams* p,
-                            const TreeRows* tree, cudaStream_t st, float* part = nullptr, int max_splits = 0,
-                            bool prefill_tc = false, const int* group_to_slot = nullptr, KvRef far = {},
-                            QsaExactWindow exact_win = {}, int decode_tc_parts = 0, const Launch* L = nullptr,
-                            bool stage_q8 = false, int total_rows = 0);
-// total_rows: the rows of the pass that rows [first, first + n) belong to (eff_rows; 0: first + n), passed by callers
-// that attend a pass in tiles (a hosted QSA layer's kQsaCacheTile rows, qsa_stage's tiles, launches of attend_tile
-// rows).  With prefill_tc it fixes the rows the BlockUnion kernel takes: the pass's rows in chunks of 512 from its
-// first, but a last chunk of fewer than 128 rows, which the per-row kernels take, so that a row's bits do not depend on
-// the tiles.  stage_q8 with prefill_tc (a prompt pass of more than FLYX_MAX_ROWS rows): the rows also in 8 bits where
-// split_out(*L, eff_rows, nh hd, true) puts them, k_stage_q8's bits (the BlockUnion kernel writes them in place of
-// `out`, which is then scratch; the others write `out` and stage it).
-// The binary16 parts the QSA decode / narrow tensor-core kernel takes q and p in for `decode_tc_parts` (as
-// qsa_selected_attention's) at a shape: 1 to 3, or 0 where it runs the float32 kernel (more than 8 query heads a KV
-// head, head dims other than 128 and 256).
-int qsa_decode_tc_parts(int decode_tc_parts, int nh, int nkv, int hd);
-// Stages 1-3: scores and selects in mini-tiles of `tile` rows into `selected[attend_tile, keep]`, then attends each
-// `attend_tile` batch at once (defaulting `attend_tile` to `tile` when 0).  With `qsa` (a QSA layer's K/V in host
-// memory): `kv` is the cache's cells, each batch's rows prepared (qsa_prepare) and attended kQsaCacheTile at a time,
-// its groups found through qsa->map and qsa->spill.
-void indexed_attention(SparseIndex index, float* proj, IndexCache cache, float* scores, int score_stride,
-                       int* selected, const float* q, KvRef kv, int nh, int nkv, int hd, const float* gate,
-                       int gate_stride, float* out, int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st,
-                       int tile = kIndexTile, float* part = nullptr, int max_splits = 0, bool prefill_tc = false,
-                       void* select_scratch = nullptr, const QsaCache* qsa = nullptr, int decode_tc_parts = 0,
-                       int attend_tile = 0, const Launch* L = nullptr, bool stage_q8 = false);
-// Writes raw keys, materializes completed groups, and rotates queries for dense prefix rows (no tree).
-void index_keys(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p, cudaStream_t st);
+// The binary16 parts the decode / narrow tensor-core kernel takes q and p in for `tc_parts` (QsaAttend's) at a shape:
+// 1 to 3, or 0 where it runs the float32 kernel (more than 8 query heads a KV head, head dims other than 128 and 256).
+int qsa_decode_tc_parts(int tc_parts, int nh, int nkv, int hd);
+// The three steps over the rows of a pass or round: picked `picks.tile` at a time into picks.selected[attend_tile,
+// keep], then attended attend_tile at once (0: picks.tile).  With `qsa` (a layer's K/V in host memory): heads.kv is the
+// cache's cells, each batch's rows prepared (qsa_prepare) and attended kQsaCacheTile at a time; `position` is then
+// P->position, row 0's.
+void indexed_attention(const SparseIndex& index, float* proj, const IndexCache& cache, const QsaPicks& picks,
+                       const QsaHeads& heads, int rows, const DevParams* p, const TreeRows* tree, const QsaAttend& how,
+                       const Launch& L, int attend_tile = 0, const QsaCache* qsa = nullptr, int position = 0);
 // Compacts accepted tree rows in `cache.raw` and materializes newly completed groups into `cache.groups`.
-void compact_index(SparseIndex index, IndexCache cache, const DevParams* p, const TreeRows* tree, cudaStream_t st);
-// ---- DSA: DeepSeek's lightning indexer on QSA's selector (indexed_attention.cu) ----
+void compact_index(const SparseIndex& index, const IndexCache& cache, const DevParams* p, const TreeRows* tree,
+                   cudaStream_t st);
+// ---- DSA: DeepSeek's lightning indexer on QSA's selector (qsa_index.cu, qsa_score.cu, qsa_select.cu) ----
 // SparseIndex::mode FLYX_INDEX_DSA takes the QSA launchers above with groups of one position (group 1: a row's
 // count is its position + 1, its own key among them), in template instances of their own:
-//   * qsa_write_index, index_keys: a row's key is LayerNorm(proj's key; kn, kb, k_eps) in float32 (mean and variance
+//   * qsa_write_index: a row's key is LayerNorm(proj's key; kn, kb, k_eps) in float32 (mean and variance
 //     in two passes, each over one fixed tree), rounded to binary16 (kv16_of, saturating as ops::round_kv16) where
 //     key_bits is 16; it goes to the raw ring (float32 holding the rounded value, the 3 coordinates 0) and, off a
 //     tree, to cache.groups at once (the group of one is complete).  The queries stay as projected (no norm, no
@@ -309,13 +333,13 @@ void compact_index(SparseIndex index, IndexCache cache, const DevParams* p, cons
 //     product float32 in QSA's lane order and tree (ops/qsa/ref.h dsa_score): signed.  A chain at 128 dims,
 //     1, 2, 4 or 8 heads, binary16 or float32 keys and proj on 16 bytes runs on k_score_groups_oct's DSA instance,
 //     every other launch on k_score_groups_vec's: the same bits, so a row's scores do not depend on its pass.
-//     Under KernelOptions::flash_fp8 (L's), a prompt pass's chain (prefill_tc, no tree) at 128 dims, 4 heads (8 too
+//     Under KernelOptions::flash_fp8 (L's), a prompt pass's chain (tensor_cores, no tree) at 128 dims, 4 heads (8 too
 //     in a build with the tuning candidates), binary16 keys and proj on 16 bytes runs on FP8 tensor cores instead
 //     (indexer_fp8.cu): each query head and each key times a power of two of its own, rounded to e4m3, the dot
 //     products and the weighted sum over the heads in binary16.  Other bits than a round's, the same in every such
 //     launch, wherever a pass starts or ends.
 //     qsa_score_and_select then keeps what qsa_select_groups keeps of those scores without storing them (where
-//     score_stride passes 16385, keep is at most 2048 and `scores` holds a row's work; elsewhere through both): of
+//     the stride passes 16385, keep is at most 2048 and `scores` holds a row's work; elsewhere through both): of
 //     each row's keys that reach a bound taken from a sample of its scores, the best.
 //   * qsa_select_groups, qsa_score_and_select: the keep best positions by DsaKey (every float in order on 32 bits,
 //     -0 equal to +0, NaN below every number), ties to the earlier position, in ascending order (ops::qsa_positions

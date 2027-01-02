@@ -33,11 +33,6 @@ inline constexpr int kSituFast = 0, kSituExact = 1;
 // The kernels some values below ask for alone are compiled with the tuning candidates (FLYX_TUNE_CANDIDATES): a release
 // build leaves them out and refuses the option that names such a value (backend.cpp with_candidates).
 
-// A prompt pass's QSA attention at head dim 256 over FP8 caches (KernelOptions::qsa_union, option qsa_union): the
-// BlockUnion kernel on the e4m3 tensor cores where its code is sm_90's or later, else the per-row kernels (auto, e4m3);
-// on binary16 tensor cores on every GPU (f16); or never (off: every pass on the per-row kernels).  Other bits, not a
-// tuning: measurement and tests.
-inline constexpr int kQsaUnionAuto = -1, kQsaUnionOff = 0, kQsaUnionF16 = 1, kQsaUnionE4m3 = 2;
 struct KernelOptions {
   int tuning = -1;            // GEMM tuning table (gemm_tuning_for), -1 = the defaults
   int tuning_arch = 0;        // the compute capability whose table `tuning` is where the GPU runs it as an
@@ -160,7 +155,7 @@ struct KernelOptions {
   int loop_gate_four = 0;     // two outputs, and four (0: no count); the backend: the GPU's own table's
                               // (gemm_tuning_loop_gate)
   int moe_situ = kSituFast;   // the experts' and a dense SwiGLU MLP's activation in the 8-bit (and bf16 experts')
-                              // rounds and passes of 16 rows or fewer (moe_situ_exact, mlp_body_impl): tanhf and
+                              // rounds and passes of 16 rows or fewer (moe_situ_exact, MlpWeights): tanhf and
                               // __expf, or the CPU-reproducible sequence (kSituExact)
   int moe_nvfp4_rounds = kNvfp4RoundsMma;  // NVFP4 experts in rounds and in passes of 16 rows or fewer: which kernels
                               // (kNvfp4Rounds*: moe_nvfp4_rounds_kind); longer prompt passes keep the
@@ -176,8 +171,6 @@ struct KernelOptions {
                               // bits; 2 (the default), NVFP4 inputs (kMoeA4Terms FP4 terms) on the block-scaled FP4
                               // tensor cores where they run (moe_w4a4_supported: sm_120a), another arithmetic contract
                               // (numerics.md), else as 1
-  bool moe_a4_half = false;   // ... 2 also where an expert's K ends inside a 128-value stage (K % 128 == 64), else bf16
-                              // inputs there: on at load for gateless experts alone (resolve_nvfp4_decode)
   int moe_nvfp4_tile = 64;    // ... moe_nvfp4 1 (and 2 where its FP4 inputs do not run) on bf16 rows: tasks of this
                               // many rows an expert, 64 (k_moe_nvfp4_mma_wide) or 16 (k_moe_nvfp4_mma).  Same bits
   bool moe_gu_units2 = false; // the 8-bit rounds' NVFP4 gate|up of 2 to 16 rows (nvfp4_q8_gu_q8out): two units a
@@ -239,15 +232,13 @@ struct KernelOptions {
                               // as the MoE block before it ends (before_node); the backend: the GPU's own table's
                               // (gemm_tuning_mixer_ahead_blocks) unless option mixer_ahead_blocks says.  Same bits
   int index_prec = 2;         // materialized QSA group_keys precision: 0 = fp32, 1 = fp16, 2 = fp8 (IndexPrec)
-  int qsa_union = kQsaUnionAuto;  // a prompt pass's QSA BlockUnion kernel and its tensor cores (kQsaUnion*)
+  bool qsa_union = true;  // a prompt pass's QSA attention 8 rows a block, where it can be (qsa_attend_union.cu)
   // Prompt-pass MoE options, each the same bits as without it (decode rounds untouched), on by default:
   bool moe_q8_fast = true;     // Q8_0 and Q5_0 experts' prompt MMQ: 64x128x64 tiles, 3-stage cp.async (Q8_0's codes
                                 // read by a swizzled ldmatrix, Q5_0's blocks decoded by the lane that takes them);
                                 // the weighted sums of the down pairs in float4
   bool moe_group_wide = true;   // a prompt pass's routed pairs grouped into expert tiles by 1024 threads, the
                                 // experts' ids read once in one batch (group_tasks)
-  bool moe_tables = true;       // a paged MoE layer's experts read through its group tables where a kernel takes them;
-                                // off (tests): each group at its own address (the per-group loop)
   bool moe_pairs_f16 = false;   // a prompt pass's MoE down pairs in binary16 where its expert kernels write them so
                                 // (moe_down_pairs16): auto resolves to on for NVFP4 expert files and off for GGML-type
                                 // MoE files (numerics.md, moe_pairs_f16)

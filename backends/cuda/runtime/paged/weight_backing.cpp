@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The memory a load packs into: slots of the shared pool, host slabs, and the page-locked memory opened as it goes.
 #include "backends/cuda/runtime/paged/weight_load.h"
+#include "backends/cuda/runtime/paged/vmm.h"
 
 #include <algorithm>
 #include <atomic>
@@ -50,8 +51,7 @@ void place_group(WeightLoad& load, ExpertItem& it, int gi) {
   g.part = rec.part;
   g.first_expert = int(rec.expert_first);
   g.count = int(rec.expert_count);
-  g.layout = g.count == it.layer.group_experts ? it.layer.layout : paged_group_layout(*it.described, g.count);
-  g.packed_bytes = g.layout.group_bytes;
+  g.packed_bytes = it.layer.layout.bytes;
   g.slab_bytes = rec.logical_bytes;
   if (g.packed_bytes > g.slab_bytes) {
     throw std::out_of_range("paged bind_weights: " + rec.name + " packed bytes (" + std::to_string(g.packed_bytes) +
@@ -111,19 +111,18 @@ void queue_reads(WeightLoad& load) {
   WeightLoader& loader = load.loader;
   if (!loader.reads_file()) return;
   for (const DenseItem& it : load.dense) {
-    const bool to_host = it.into != PackInto::device;
     for (int bi : it.blocks) {
       if (it.dflash2_codebooks) {
-        queue_dflash2_codebooks_reads(loader, load.sd, bi, to_host);
+        queue_dflash2_codebooks_reads(loader, load.sd, bi);
       } else {
-        queue_block_dense_reads(loader, load.sd, bi, to_host, has_split_codebooks(load.sd, bi));
+        queue_block_dense_reads(loader, load.sd, bi, has_split_codebooks(load.sd, bi));
       }
     }
   }
   for (const ExpertItem& it : load.experts) {
     const PagedExpertLayer& layer = *it.described;
     for (const PagedExpertProjection* pr : {&layer.gate_up, layer.separate ? &layer.up : nullptr, &layer.down}) {
-      if (pr) loader.expert_ahead(pr->weights, pr->experts, /*mapped=*/false);
+      if (pr) loader.expert_ahead(pr->weights);
     }
   }
 }
@@ -140,9 +139,9 @@ void place_first_pack(WeightLoad& load) {
     }
   }
   if (!first.empty()) {
-    const uint8_t* const arena = static_cast<const uint8_t*>(load.tbl.stream_arena_ptr());
+    const uint8_t* const arena = static_cast<const uint8_t*>(load.tbl.arena().ptr());
     load.rt.place_first_pack_in_pool(first);
-    if (arena && load.tbl.stream_arena_ptr() != arena) load.m->opened_epoch.fetch_add(1, std::memory_order_relaxed);
+    if (arena && load.tbl.arena().ptr() != arena) load.m->opened_epoch.fetch_add(1, std::memory_order_relaxed);
   }
   load.rt.adopt_first_pack_candidates();
   load.pool_s = watch.seconds();

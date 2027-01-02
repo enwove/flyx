@@ -5,7 +5,7 @@
 // description's tables (backend_abi.h), one block here per block there, with
 // the weights laid out as the kernels want them (q|k|v and gate|up stacked);
 // the regions, row buffers, sequence state, commit, rollback and checkpoints
-// read only these.  supported() (regions/plan.cpp) says which blocks the kernels take.
+// read only these.  supported() (regions/supported.cpp) says which blocks the kernels take.
 #pragma once
 
 #include <memory>
@@ -314,9 +314,6 @@ struct MlpBlock {
   bool plain() const {  // SwiGLU with none of Gemma 4's stages: added as it is, or a body's (which has none of them)
     return act == FLYX_MOE_SWIGLU && !post_norm.w && !out_scale && per_layer < 0;
   }
-  bool takes_lora() const {  // SwiGLU with or without post_norm (never body_only, out_scale, or per_layer)
-    return act == FLYX_MOE_SWIGLU && !body_only && !out_scale && per_layer < 0;
-  }
 };
 
 // Every layer's input of its own (ABI 91, Gemma 4's E2B / E4B), into RowBufs::pli: its table's rows (as an
@@ -366,7 +363,7 @@ struct MtpBlock {
   Norm side_norm;
 };
 
-// EAGLE-4 (flyx_eagle4_block): MTP's step loop (regions/layers.cpp eagle4_draft) over its own layer.  A step's input
+// EAGLE-4 (flyx_eagle4_block): MTP's step loop (regions/drafters.cpp eagle4_draft) over its own layer.  A step's input
 // [in_norm(embed[token]) | hidden_norm(h)] (mtp_gather's pair) goes through attn's q|k|v [n_in, 2 hidden] with no
 // norm of attn's own and no q/k norms, h is the residual, mlp's norm is its post_norm; norm's output the next step's h
 // and the candidate head's input: the n_cands best of cand_up (cand_down g), scored exactly by head.  Its context
@@ -382,7 +379,7 @@ struct Eagle4Block {
   const bf16* head = nullptr;                      // [rows, hidden], bf16
 };
 
-// MTP on the target's K/V (flyx_kv_shared_mtp_block, Gemma 4's assistant; regions/layers.cpp kv_shared_mtp_draft):
+// MTP on the target's K/V (flyx_kv_shared_mtp_block, Gemma 4's assistant; regions/drafters.cpp kv_shared_mtp_draft):
 // its layers (blocks first_layer + 2 i: an AttnBlock reading the target's K/V, kv_shared; + 2 i + 1: an MlpBlock) a
 // step a draft at the anchor's position, from [embed(t) | h] through pre_proj; its own head (a HeadBlock of its
 // width), whose norm's output post_proj takes to the next step's h.  Its ring (MTP's) keeps the target's
@@ -402,7 +399,7 @@ struct KvSharedMtpBlock {
 // DFlash2: a block of `block` rows (the anchor, then mask tokens) through its
 // layers attending to the context K/V, then unary top-k from the head and the
 // selector walk.  Its layers wrap attention and MLP in grouped dynamic convs.
-// DSpine (flyx_dspine_block, regions/layers.cpp dspine_block) is the same block with causal attention, no convs, the
+// DSpine (flyx_dspine_block, regions/drafters.cpp dspine_block) is the same block with causal attention, no convs, the
 // code bridge's write after every layer (read and write) and its walk in place of the selector's (DSpineBridge).
 struct DFlashLayer {
   Norm norm, post_norm, q_norm, k_norm;
@@ -483,43 +480,68 @@ struct VNorm {
   bool present() const { return w.present() || b.present(); }
 };
 
-// Vision linear weight [N, K] (zero-padded to K_pad when quantized with K % align != 0),
-// resident on GPU, in pinned host RAM (on_host: 0 VRAM), or in an auto-deleted disk file (on_disk: 0 VRAM & 0 locked RAM).
+// The encoder's buffers and its weights' planes start at multiples of 256 bytes, on the device and on the disk.
+constexpr size_t vision_align(size_t bytes) { return (bytes + 255) / 256 * 256; }
+
+// A linear's weight [N, K] of the vision encoder: on the GPU, in pinned host memory (on_host: 0 VRAM), or in a file
+// deleted with the model (on_disk: 0 VRAM, no locked memory).
 struct VisionLin {
-  enum DiskKind { kDiskNone = 0, kDiskBf16 = 1, kDiskNvfp4 = 2, kDiskPacked = 3 };
-  Lin w;  // device ptrs on GPU; pinned host ptrs when on_host; BlockMat metadata (null ptrs) when on_disk + kDiskPacked
-  int N = 0, K = 0, K_pad = 0;
-  bool on_host = false;
-  bool on_disk = false;
+  enum class Form { none, bf16, nvfp4, blocks };
+  Form form = Form::none;
+  // Its planes, in device or host memory; null on the disk, where blk still says which runs of rows there are.
+  Lin w;
+  int N = 0, K = 0;
+  int K_pad = 0;  // K in whole groups of the form's values: each row ends in zeros
+  bool on_host = false, on_disk = false;
+  bool quantized = false;  // at load, from the file's floating-point values (vision_quant)
   bool a4 = false;  // pre-quantized NVFP4 weight calibrated for W4A4 prefill activations (FLYX_ACT_NVFP4_BF16)
-  DiskKind disk_kind = kDiskNone;
   uint64_t disk_off = 0;
-  size_t disk_bytes = 0;
-  bool present() const {
-    return N > 0 && (w.w != nullptr || w.q != nullptr || w.packed() || (on_disk && disk_kind != kDiskNone));
-  }
+  bool present() const { return form != Form::none; }
   bool offloaded() const { return on_host || on_disk; }
   bool q8_inputs() const { return w.q8_inputs(); }
-  int eff_k() const { return K_pad > 0 ? K_pad : K; }
-  size_t staging_bytes() const {
-    if (!present()) return 0;
-    if (on_disk) return disk_bytes;
-    const size_t ke = size_t(eff_k());
-    auto align256 = [](size_t b) { return (b + 255) / 256 * 256; };
-    if (w.packed()) {
-      size_t total = 0;
-      for (const BlockMat& bm : w.blk) {
-        const BlockLayout lo = blocks_layout(bm.dtype);
-        const size_t per_row = ke / size_t(lo.values);
-        total += align256(size_t(bm.rows) * per_row * size_t(lo.stride));
-        total += align256(size_t(bm.rows) * per_row * size_t(lo.scales) * sizeof(uint16_t));
-      }
-      return total;
+
+  // Its planes in the order the disk and a slot on the device hold them: fn(the plane's pointer, its bytes).
+  template <class Fn>
+  void each_plane(Fn&& fn) {
+    planes(*this, fn);
+  }
+  template <class T>
+  static void point(T*& plane, void* at) {
+    plane = static_cast<T*>(at);
+  }
+  size_t bytes() const {
+    size_t sum = 0;
+    planes(*this, [&](const auto&, size_t bytes) { sum += bytes; });
+    return sum;
+  }
+  // The planes one after another, each from a multiple of 256 bytes on.
+  size_t stored_bytes() const {
+    size_t sum = 0;
+    planes(*this, [&](const auto&, size_t bytes) { sum += vision_align(bytes); });
+    return sum;
+  }
+
+ private:
+  template <class Self, class Fn>
+  static void planes(Self& l, Fn&& fn) {
+    const size_t rows = size_t(l.N), cols = size_t(l.K_pad);
+    switch (l.form) {
+      case Form::none: break;
+      case Form::bf16: fn(l.w.w, rows * cols * sizeof(bf16)); break;
+      case Form::nvfp4:
+        fn(l.w.q, rows * cols / 2);
+        fn(l.w.s, rows * cols / 16);
+        fn(l.w.rs, rows * sizeof(float));
+        break;
+      case Form::blocks:
+        for (auto& run : l.w.blk) {
+          const BlockLayout lo = blocks_layout(run.dtype);
+          const size_t blocks = size_t(run.rows) * (cols / size_t(lo.values));
+          fn(run.data, blocks * size_t(lo.stride));
+          if (lo.scales) fn(run.scales, blocks * size_t(lo.scales) * sizeof(uint16_t));
+        }
+        break;
     }
-    if (w.q) {
-      return align256(size_t(N) * ke / 2) + align256(size_t(N) * ke / 16) + align256(size_t(N) * sizeof(float));
-    }
-    return align256(size_t(N) * ke * sizeof(bf16));
   }
 };
 
@@ -620,22 +642,6 @@ enum RelLora { kRelLoraQ = 0, kRelLoraGate, kRelLoraRel, kRelLoraK, kRelLoraV, k
 // Sparse MoE block (Inkling-2's with AttnRes, optional cross-pass loop control, SiTU activation and post ShortConv;
 // gpt-oss's with biases and its own activation).
 struct PagedExpertLayer;
-// One paged expert_group object (Class 4) bound to a MoeBlock: fixed-VA device views (or host_read pointers)
-// for a contiguous slice of physical expert slots [first_expert, first_expert + count).
-struct PagedExpertGroup {
-  // gate_up: the stacked gate|up, or the gate where the layer stores its up apart (MoeBlock::separate_gate_up: up
-  // then holds the group's up, bound to planes of its own in the group's object).
-  ExpertMat gate_up, down, up;
-  int first_expert = 0;
-  int count = 0;
-  bool resident = false;
-  bool host_read = false;
-};
-// A separate gate or up whose rounds require the packed 8-bit table kernels (moe_grouped_blocks_takes).
-inline bool paged_separate_table_type(const ExpertMat& w) {
-  return w.packed() && w.blk.q8 && !w.blk.mxfp8 && !w.blk.mxfp8_q8 && !w.blk.bf16 &&
-         w.blk.dtype != FLYX_DT_GGML_MXFP4;
-}
 // gateless(): experts of up and down alone (FLYX_MOE_RELU2), gate_up their up [E][I] and shared_gu the shared one's.
 struct MoeBlock {
   bool gateless() const { return act.kind == FLYX_MOE_RELU2; }
@@ -691,9 +697,10 @@ struct MoeBlock {
   // (RowBufs::lora_ids, never a mapped layer's slots).  Its experts run unfused (its sublayer boundaries fused:
   // moe_layer) and on the GPU (resident or read from their mapped pages), never on the CPU.
   Adapters lora;
-  // Paged Class 4 (expert_group) state, populated by paged::bind_paged_weights:
-  // When non-empty, moe_layer executes exclusively through paged_groups.
-  std::vector<PagedExpertGroup> paged_groups;
+  // Experts in paged groups (Class 4, expert_group), populated by paged::bind_paged_weights: each group an object of
+  // paged_group_experts experts (0: none), which the kernels find through the layer's table of their addresses.
+  // gate_up, up and down then say the layer's shapes and formats, their addresses the first group's.
+  bool in_groups() const { return paged_group_experts > 0; }
   const uint8_t* const* paged_group_bases_dev = nullptr;  // device [n_groups] base ptrs (dev or host_read)
   const uint8_t* const* paged_group_hosts_dev = nullptr;  // device [n_groups] GPU-mapped host ptrs (for gather)
   const uint8_t* paged_resident_dev = nullptr;            // device [n_experts] 0/1 resident flags (for gather)
@@ -708,7 +715,7 @@ struct MoeBlock {
   // streams is on the device while the layer runs, and counts as the device's.
   int paged_cold_experts = 0;
   // Whether a prompt pass on the decode layout reads every expert off the device through the group table: pinned
-  // pages, or pageable groups the pass stages first, the routed ones (MoeRun::paged_experts), none on the CPU.
+  // pages, or pageable groups the pass stages first, the routed ones (MoeRun::stage_pageable), none on the CPU.
   bool paged_cold_pass_readable = false;
   // The paged experts the CPU can read and the decode plan's split.
   const uint8_t* paged_cpu_ok_dev = nullptr;       // device [n_experts] 0/1: off-GPU & pinned host_ptr readable by CPU
@@ -761,6 +768,19 @@ using Block = std::variant<EmbedBlock, AttnBlock, GdnBlock, MlpBlock, HeadBlock,
                            VisionStemBlock, VitAttnBlock, VitMlpBlock, VisionMergeBlock, RelAttnBlock, MoeBlock,
                            DSparkBlock, DSparkLayer, Eagle4Block, HcBlock, PleBlock, KvSharedMtpBlock,
                            PerLayerInputBlock>;
+
+// Whether b is a block of one of these kinds; none (null) is of no kind.
+template <class... Kinds>
+bool is_a(const Block* b) {
+  return b && (std::holds_alternative<Kinds>(*b) || ...);
+}
+
+// The K/V cache the attention b reads and writes; -1: b is no attention of a target's layer.
+inline int attention_kv(const Block* b) {
+  if (const auto* a = std::get_if<AttnBlock>(b)) return a->kv;
+  if (const auto* r = std::get_if<RelAttnBlock>(b)) return r->kv;
+  return -1;
+}
 
 // ---- a sequence's state, as the table declares it -------------------------------------------
 struct KvBuf {

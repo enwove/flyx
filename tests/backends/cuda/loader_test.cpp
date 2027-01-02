@@ -30,6 +30,7 @@
 
 #include "backends/common/packed_rows.h"
 #include "backends/cuda/kernels/block_layout.h"
+#include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/loader/expert_planes.h"
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/loader/paged_expert_layout.h"
@@ -48,6 +49,7 @@
 #include "backends/cuda/variants/moe_down.h"
 #include "backends/cuda/variants/prefill_shapes.h"
 #include "backends/common/abi_checks.h"
+#include "core/exec/step_workspaces.h"
 #include "core/interfaces/adapter_sizing.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/op_sizing.h"
@@ -61,6 +63,8 @@
 #include "models/drafters/drafter_tree.h"
 #include "models/model.h"
 #include "models/qwen4exp/qwen4exp.h"
+#include "tests/backends/cuda/expert_destinations.h"
+#include "tests/backends/cuda/moe_calls.h"
 #include "tests/common/latent_experts.h"
 #include "tests/common/one_block.h"
 
@@ -68,6 +72,12 @@ extern "C" const flyx_backend_api* flyx_backend_get_api(void);
 
 namespace flyx::cuda {
 namespace {
+// What one allocation keeps free covers what the driver was measured to need for its size (device_stats.cpp).
+static_assert(allocation_floor(2ull << 20) > 73ull << 20 && allocation_floor(8ull << 20) > 137ull << 20 &&
+              allocation_floor(32ull << 20) > 270ull << 20 && allocation_floor(256ull << 20) > 633ull << 20);
+static_assert(allocation_floor(0) == kPiecesFloor && allocation_floor(255ull << 20) <= kPagedFloor &&
+              allocation_floor(256ull << 20) == kPagedFloor && allocation_floor(SIZE_MAX) == kPagedFloor);
+
 bool refuse_room = false;
 bool room_error = false;  // the room check fails otherwise than for want of memory
 size_t room_calls = 0;    // device_room's checks: device memory asked of the driver
@@ -274,8 +284,8 @@ void prefill_rows_after_failed_resize() {
   require(lower(&m, &wide, &plan) == 0 && plan && m.prefill_rows == kRows, "shared prefill buffers of 1,024 rows");
   plan_free(plan);
   plan = nullptr;
-  const void* const base = m.prefill_vmm->data();
-  const size_t mapped = m.prefill_vmm->mapped_bytes();
+  const void* const base = m.prefill_mem.data();
+  const size_t mapped = m.prefill_mem.bytes();
   require(prefill_carried_bytes(&m, kFewer, LayerMajor{}, nullptr) + vmm_granularity() <= mapped,
           "32 rows take fewer granules than 1,024");
 
@@ -291,9 +301,8 @@ void prefill_rows_after_failed_resize() {
   reset_resource_faults();
   require(rc == FLYX_ERR_OOM && !plan && !device_lost() && waits == 2 && room_calls == rooms + 1,
           "a narrower plan refused at its resize's last wait, the rows the buffers had refused their room");
-  require(m.prefill_rows == kRows && m.prefill_vmm->data() == base && m.prefill_vmm->mapped_bytes() == mapped &&
-              m.prefill_vmm_ptr == base && m.prefill_bytes == mapped &&
-              m.prefill_vmm_bytes.load(std::memory_order_relaxed) == mapped,
+  require(m.prefill_rows == kRows && m.prefill_mem.data() == base && m.prefill_mem.bytes() == mapped &&
+              m.external_pool_bytes.load(std::memory_order_relaxed) == mapped,
           "the buffers of 1,024 rows stay where they were mapped, and their record with them");
 
   require(lower(&m, &wide, &plan) == 0 && plan && sync_calls == 0, "a plan of the rows recorded lowers with no resize");
@@ -480,7 +489,7 @@ void arena_packing() {
   require(!counted || held_now() <= before + int64_t(2 * kMiB), "arena: the memory back when the model closes");
 }
 
-// Single-row banked moe_bank_gate_up and moe_bank_down across packed GGML Q8_0, BF16, and NVFP4 (both fused stacked
+// Single-row banks of moe_gate_up and moe_down across packed GGML Q8_0, BF16, and NVFP4 (both fused stacked
 // gate|up and unfused separate projections): splitting routed experts across two banks reproduces the unbanked R==1
 // output bit-for-bit (Gate 4).
 void single_row_bank_and_gather() {
@@ -535,18 +544,20 @@ void single_row_bank_and_gather() {
     CK(cudaMemset(ref_gu, 0xcd, size_t(top_k) * ld * sizeof(float)));
     CK(cudaMemset(bank_gu, 0xcd, size_t(top_k) * ld * sizeof(float)));
     moe_gate_up(x_d, K, full, ids_d, 1, top_k, I, K, MoeAct{}, fuse_act, ref_gu, ld, &sc, L);
-    moe_bank_gate_up(x_d, K, lo_m, ids_d, 1, top_k, I, K, MoeAct{}, fuse_act, bank_gu, ld, &sc, L, false, nullptr, lo);
-    moe_bank_gate_up(x_d, K, hi_m, ids_d, 1, top_k, I, K, MoeAct{}, fuse_act, bank_gu, ld, &sc, L, false, nullptr, hi);
+    moe_gate_up(x_d, K, lo_m, ids_d, 1, top_k, I, K, MoeAct{}, fuse_act, bank_gu, ld, &sc, L,
+                [&](MoeGateUp& p) { p.bank = lo; });
+    moe_gate_up(x_d, K, hi_m, ids_d, 1, top_k, I, K, MoeAct{}, fuse_act, bank_gu, ld, &sc, L,
+                [&](MoeGateUp& p) { p.bank = hi; });
     check_equal(ref_gu, bank_gu, size_t(top_k) * ld, label);
 
     CK(cudaMemset(ref_down, 0, K * sizeof(float)));
     CK(cudaMemset(bank_down, 0, K * sizeof(float)));
     moe_down(act_in_d, I, down_full, ids_d, w_d, 1, top_k, K, I, ref_down, K, false, &sc, L);
     CK(cudaMemset(sc.down_buf, 0xcd, size_t(top_k) * K * sizeof(float)));
-    moe_bank_down(act_in_d, I, down_lo, ids_d, w_d, 1, top_k, K, I, bank_down, K, false, &sc, L, nullptr, 0,
-                  {lo, true});
-    moe_bank_down(act_in_d, I, down_hi, ids_d, w_d, 1, top_k, K, I, bank_down, K, false, &sc, L, nullptr, 0,
-                  {hi, true});
+    moe_down(act_in_d, I, down_lo, ids_d, w_d, 1, top_k, K, I, bank_down, K, false, &sc, L,
+             [&](MoeDown& p) { p.bank = lo; p.defer_reduce = true; });
+    moe_down(act_in_d, I, down_hi, ids_d, w_d, 1, top_k, K, I, bank_down, K, false, &sc, L,
+             [&](MoeDown& p) { p.bank = hi; p.defer_reduce = true; });
     moe_sum_slots(sc.down_buf, w_d, 1, top_k, K, bank_down, false, L.st);
     check_equal(ref_down, bank_down, K, label);
   };
@@ -654,47 +665,52 @@ void single_row_bank_and_gather() {
   }
 }
 
-// PoolVmmBuf borrows granules from a single PagePool: shrinking returns excess granules to pool.free_bytes() without
-// cuMemRelease, growing within va_reserve_hint reuses them in place preserving existing contents, growing past
-// va_reserve_hint relocates cleanly, and release returns every granule to the pool.
-void pool_vmm_buf_lifecycle() {
+// PoolBuf borrows granules from a single PagePool: shrinking returns excess granules to pool.free_bytes() without
+// cuMemRelease, growing within the addresses reserved reuses them in place preserving existing contents, growing past
+// them relocates cleanly, and release returns every granule to the pool.  What it keeps it says, and its counter
+// follows.
+void pool_buf_lifecycle() {
   if (!vmm_supported()) {
-    std::printf("  skip pool_vmm_buf_lifecycle: the driver maps no memory\n");
+    std::printf("  skip pool_buf_lifecycle: the driver maps no memory\n");
     return;
   }
   paged::PagePool pool(/*host=*/false, /*device=*/0);
   const size_t gran = pool.granule();
   require(gran > 0, "PagePool reports positive VMM granule");
   {
-    paged::PoolVmmBuf buf;
-    buf.allocate(&pool, 2 * gran, /*check_wddm_room=*/true, 4 * gran);
+    std::atomic<size_t> lent{0};
+    paged::PoolBuf buf(&lent);
+    require(buf.hold(&pool, 2 * gran - 1, 4 * gran) == 0 && lent == 2 * gran && buf.asked_bytes() == 2 * gran - 1,
+            "a new buffer keeps nothing and is counted in whole granules");
     void* const base = buf.data();
-    require(base != nullptr && buf.mapped_bytes() == 2 * gran && pool.lent_bytes() == 2 * gran &&
+    require(base != nullptr && buf.bytes() == 2 * gran && pool.lent_bytes() == 2 * gran &&
                 pool.free_bytes() == 0,
-            "PoolVmmBuf maps 2 granules from PagePool");
+            "PoolBuf maps 2 granules from PagePool");
     // Stamp first granule so in-place grow/shrink/relocate preserve live bytes.
     std::vector<uint8_t> pat(4096, 0x5Au), got(4096, 0);
     CK(cudaMemcpy(base, pat.data(), pat.size(), cudaMemcpyHostToDevice));
     CK(cudaDeviceSynchronize());
 
     // Grow in place within 4*gran VA reservation: pointer stays fixed, contents preserved.
-    buf.allocate(&pool, 4 * gran, /*check_wddm_room=*/true, 4 * gran);
-    require(buf.data() == base && buf.mapped_bytes() == 4 * gran && pool.lent_bytes() == 4 * gran,
-            "PoolVmmBuf grows in place within reserved VA");
+    require(!buf.unmaps(4 * gran) && buf.hold(&pool, 4 * gran, 4 * gran) == 2 * gran && lent == 4 * gran,
+            "growing within the addresses keeps both granules");
+    require(buf.data() == base && buf.bytes() == 4 * gran && pool.lent_bytes() == 4 * gran,
+            "PoolBuf grows in place within reserved VA");
     CK(cudaMemcpy(got.data(), buf.data(), got.size(), cudaMemcpyDeviceToHost));
     require(got == pat, "in-place grow preserves existing bytes");
 
     // Shrink to 1 granule: 3 granules return to PagePool's free list without driver release.
     CK(cudaDeviceSynchronize());
-    buf.allocate(&pool, gran, /*check_wddm_room=*/true, 4 * gran);
-    require(buf.data() == base && buf.mapped_bytes() == gran && pool.lent_bytes() == gran &&
+    require(buf.unmaps(gran) && buf.hold(&pool, gran, 4 * gran) == gran && lent == gran, "a shrink keeps one granule");
+    require(buf.data() == base && buf.bytes() == gran && pool.lent_bytes() == gran &&
                 pool.free_bytes() == 3 * gran && pool.created_bytes() == 4 * gran,
             "shrink returns excess granules to PagePool free list");
 
     // Grow past 4*gran reservation: relocates VA, reuses 3 free granules + creates 1 new, preserves granule 0.
     CK(cudaDeviceSynchronize());
-    buf.allocate(&pool, 5 * gran, /*check_wddm_room=*/true, 5 * gran);
-    require(buf.data() != nullptr && buf.mapped_bytes() == 5 * gran && pool.lent_bytes() == 5 * gran &&
+    require(buf.unmaps(5 * gran) && buf.hold(&pool, 5 * gran, 5 * gran) == gran && lent == 5 * gran,
+            "a move keeps the granule held");
+    require(buf.data() != nullptr && buf.bytes() == 5 * gran && pool.lent_bytes() == 5 * gran &&
                 pool.free_bytes() == 0 && pool.created_bytes() == 5 * gran,
             "grow past reservation relocates cleanly and reuses free pool granules");
     CK(cudaMemcpy(got.data(), buf.data(), got.size(), cudaMemcpyDeviceToHost));
@@ -703,8 +719,14 @@ void pool_vmm_buf_lifecycle() {
     // Release returns all 5 granules to pool.free_bytes().
     CK(cudaDeviceSynchronize());
     buf.release();
-    require(buf.empty() && buf.data() == nullptr && pool.lent_bytes() == 0 && pool.free_bytes() == 5 * gran,
+    require(buf.empty() && lent == 0 && buf.data() == nullptr && pool.lent_bytes() == 0 &&
+                pool.free_bytes() == 5 * gran,
             "release returns all granules to PagePool");
+    // Without a pool: one allocation of its own, not counted as lent.
+    require(buf.hold(nullptr, 1000) == 0 && buf.data() && buf.bytes() == 1000 && lent == 0 && !buf.unmaps(1000) &&
+                buf.hold(nullptr, 1000) == 1000 && buf.unmaps(2000),
+            "a buffer without a pool is an allocation of its own");
+    require(buf.hold(&pool, gran) == 0 && buf.bytes() == gran && lent == gran, "and moves to a pool's granules");
   }
   pool.trim(0);
   require(pool.created_bytes() == 0 && pool.free_bytes() == 0, "pool.trim(0) releases idle granules cleanly");
@@ -904,6 +926,21 @@ void scratch_group_room() {
     }
 }
 
+// A round's scratch holds the partial sums and counters of the model's widest layer in one launch
+// (ScratchRoom::columns).
+void scratch_round_columns() {
+  for (int k_max : {4608, 17408})
+    for (int columns : {0, 34816, 39936, 53250}) {
+      ScratchRoom room;
+      room.columns = columns;
+      const size_t bytes = scratch_bytes(16, k_max, true, false, false, false, kPlanesStaged, room);
+      unsigned char* base = reinterpret_cast<unsigned char*>(uintptr_t(1) << 40);
+      const Scratch s = scratch_carve(base, bytes, 16, k_max, true, false, false, false, kPlanesStaged, room);
+      require(s.round_count_cap * 8 >= size_t(columns) && s.round_parts_cap == 4 * 16 * 8 * s.round_count_cap,
+              "a split launch takes the widest layer's columns at once");
+    }
+}
+
 // The table a launch asks a table's own counts by (own_table) on a GPU that runs `tuning` as the table of compute
 // capability arch_cc (0: its own table, or the one the options name).
 int own_table_of(int tuning, int arch_cc) {
@@ -1018,7 +1055,7 @@ void tuning_ahead_blocks() {
           "the RTX PRO 6000 Blackwell Server Edition runs its own table");
 }
 
-// A session's round set starts its device arena and its scratch starts the round set (build_seq, alloc_rows): its
+// A session's round set starts its device arena and its scratch starts the round set (build_seq, take_round_rows): its
 // planes at the arena's start (for an NVFP4 stack its table's offset on), plane_gap(K) apart, whatever the context, the
 // prefill passes and the rest the arena holds (a K/V cache as long as the context, 8-bit staging, a wide round set's
 // rows); the arena from a boundary of the mapping's granularity where the driver maps memory in pieces; what the
@@ -1563,7 +1600,7 @@ void fp8_cache_shapes() {
 
 // A target attention block of 5 query heads a KV head at head dim 128 (Qwen3-14B's), which the FP8 kernels lack: open
 // refuses its cache in FP8 (kv_fp8=1: an explicit --kv fp8), naming the shape, and opens it in binary16 (kv_fp8=0:
-// what the default K/V takes there, core/exec/engine.cpp load_unified).
+// what the default K/V takes there, core/exec/engine_load.cpp load_unified).
 void target_kv_fp8_unsupported_shape() {
   const flyx_backend_api* api = flyx_backend_get_api();
   constexpr int H = 64, HD = 128, NH = 40, NKV = 8;
@@ -1901,9 +1938,9 @@ bool left_out(const std::string& error) {
   return *more_shapes() && error.find(more_shapes()) != std::string::npos;
 }
 
-// one_block.h's RuleCases held to the rules both backends share (keeps_mode_rules) and to open: a refusal in the
-// rules' words is open's too, before any device work; a case cpu_ref opens, or refuses in words of its own (rules
-// false), the rules take, and open opens it where `opens` (WideResidual and DsaModel, which this backend runs whole).
+// one_block.h's RuleCases held to the rules both backends share (keeps_mode_rules) and to open: a refusal is open's
+// too, before any device work; a case cpu_ref opens, the rules take, and open opens it where `opens` (WideResidual and
+// DsaModel, which this backend runs whole).
 template <class Model>
 void expect_refusals(const std::vector<::flyx::test::RuleCase<Model>>& cases, bool opens) {
   for (const ::flyx::test::RuleCase<Model>& c : cases) {
@@ -1911,12 +1948,12 @@ void expect_refusals(const std::vector<::flyx::test::RuleCase<Model>>& cases, bo
     c.set(model);
     std::string why = "unset";
     const bool passes = keeps_mode_rules(model.desc, &why);
-    const bool refused = c.rules && !c.refusal.empty();
+    const bool refused = !c.refusal.empty();
     if (refused) {
       require(!passes && why == c.refusal, (std::string(c.what) + ": the rules refuse it (" + why + ")").c_str());
     } else {
       require(passes && why.empty(), (std::string(c.what) + ": the rules take it (" + why + ")").c_str());
-      if (!opens || !c.refusal.empty()) continue;
+      if (!opens) continue;
     }
     const std::string error = open_refusal(model.desc);
     if (!refused && left_out(error)) continue;
@@ -1925,8 +1962,8 @@ void expect_refusals(const std::vector<::flyx::test::RuleCase<Model>>& cases, bo
   }
 }
 
-// NemoChonk's modes and fields (backends/common/abi_checks.h).  Their rules take blocks built zeroed of each kind
-// they extend (HC, GDN, attention, MLP, MoE and MTP: tests/common/one_block.h ExtendedKinds, which
+// The rules both backends share (backends/common/description_rules.h).  They take blocks built zeroed of each kind
+// that NemoChonk's fields extend (HC, GDN, attention, MLP, MoE and MTP: tests/common/one_block.h ExtendedKinds, which
 // cpu_ref opens), and open refuses a description that breaks one before any device work, in the words cpu_ref refuses
 // it with (tests/backends/cpu_ref/open_test.cpp; below, wide_residual_rules, gated_delta_product_open, dsa_rules), and
 // one of this backend's alone (latent squared-ReLU experts in GGML blocks on 8-bit inputs) in its own.
@@ -1948,9 +1985,10 @@ void mode_rules_refused() {
   // Two rules broken together, refused for the first in cpu_ref's order (one_block.h rule_order_cases); an MTP layer's
   // MoE without hyper-connections and its side rows (abi_checks.h mtp_rule, mtp_cases); NemoChonk's FFN rules on
   // cpu_ref's description of its FFN blocks (FLYX_ACT_F32's, a squared-ReLU MLP's and experts', latent experts', side
-  // rows' and the bias on the logits': tests/common/latent_experts.h), each broken alone.  An MLP beside experts on the
-  // hidden rows without its norm after down, which cpu_ref words its own way, is bind's moe(), past the rules.
+  // rows' and the bias on the logits': tests/common/latent_experts.h), and the parts of every kind of block that
+  // exclude or need one another (parts_cases), each broken alone.
   expect_refusals(::flyx::test::rule_order_cases(), false);
+  expect_refusals(::flyx::test::parts_cases(), false);
   expect_refusals(::flyx::test::mtp_cases(), false);
   expect_refusals(::flyx::test::latent_experts_cases(), false);
   // This backend's own rule past them (bind.cpp relu2_block_inputs_rule; cpu_ref takes every input): latent
@@ -2120,8 +2158,7 @@ void sparse_attention_head_dim() {
   require(supported(&m, a, &why), "a sparse attention block of head dim 256");
 }
 
-// An attention block with a norm after o (Gemma's / Muse Glimmer's) takes adapters (applied to h before norm_add),
-// while a body (body_only: its normed output is added to the residual, which a body writes) is still refused at load.
+// An attention block with a norm after o (Gemma's / Muse Glimmer's) takes adapters (applied to h before norm_add).
 void post_norm_adapters() {
   flyx_bmodel m;
   m.states.kv = {KvSpec{}};
@@ -2136,60 +2173,44 @@ void post_norm_adapters() {
   require(supported(&m, a, &why), "adapters on an attention block with a norm after o are accepted");
   a.lora = {};
   require(supported(&m, a, &why), "a norm after o without adapters");
-  a.body_only = true;
-  require(!supported(&m, a, &why) && why.find("an attention body (body_only)") != std::string::npos,
-          "an attention body with a norm after o is refused");
-  a.post_norm.w = nullptr;
-  require(supported(&m, a, &why), "an attention body without a norm after o");
 }
 
-// Per-linear variable-rank LoRA metadata (shape_adapters) and CUDA row_needs sizing parity with core/interfaces
-// (adapter_sizing + op_sizing): mixed ranks, non-multiples of 8, rank-0 skipped linears, output-only blocks, and
-// negative-rank refusal — all on the host without a GPU.
+// Per-linear variable-rank LoRA metadata (shape_adapters), and CUDA row_needs beside core's op_sizing: mixed ranks,
+// non-multiples of 8, rank-0 skipped linears and output-only blocks, all on the host without a GPU.
 void variable_rank_adapters_sizing() {
-  namespace as = flyx::interfaces::adapter_sizing;
-  auto as_sized = [](const Adapters& a, const flyx_lora* l, int n) {
-    as::BlockLinears x;
-    for (int i = 0; i < n; ++i) x.add(l[i], 0, 0);
-    const as::UploadedRanks r = as::uploaded_ranks(flyx_model_desc{}, x);
-    return a.in_rank == r.in && a.out_rank == r.out && a.max_rank == r.max;
-  };
-  using flyx::interfaces::op_sizing::lora_down_part_floats;
-
+  const flyx_model_desc none{};  // no weights: every adapter a dense one
   auto mk = [](int r, float s) { return flyx_lora{r > 0 ? 1 : -1, r > 0 ? 2 : -1, r, s, -1, -1, 0, 0}; };
 
   // Attention with q=3 (pad 8), k=0 (skipped), v=16 (pad 16), o=9 (pad 16) and distinct per-linear scales.
   const flyx_lora attn_l[4] = {mk(3, 2.f), mk(0, 0.f), mk(16, 0.5f), mk(9, 1.5f)};
-  const Adapters attn_a = shape_adapters(attn_l, 4);
+  const Adapters attn_a = shape_adapters(none, attn_l, 4);
   require(bool(attn_a) && attn_a.n_in == 3 && attn_a.in_rank == 24 && attn_a.out_rank == 16 && attn_a.max_rank == 16,
           "shape_adapters(attn): in_rank=24, out_rank=16, max_rank=16");
   require(attn_a.rank[0] == 8 && attn_a.rank[1] == 0 && attn_a.rank[2] == 16 && attn_a.rank[3] == 16 &&
               attn_a.u_off[0] == 0 && attn_a.u_off[1] == 8 && attn_a.u_off[2] == 8 &&
               attn_a.scale[0] == 2.f && attn_a.scale[2] == 0.5f && attn_a.scale[3] == 1.5f,
           "shape_adapters(attn): per-linear padded rank, u_off across rank-0 k, and scales");
-  require(as_sized(attn_a, attn_l, 4), "shape_adapters(attn) matches adapter_sizing");
 
   // Separate-gate attention (FLYX_GATE_SEPARATE, 5 linears: q, k, v, gate, o) with mixed ranks and rank-0 k.
   const flyx_lora sep_l[5] = {mk(3, 2.f), mk(0, 0.f), mk(16, 0.5f), mk(5, 1.25f), mk(9, 1.5f)};
-  const Adapters sep_a = shape_adapters(sep_l, 5);
+  const Adapters sep_a = shape_adapters(none, sep_l, 5);
   require(bool(sep_a) && sep_a.n_in == 4 && sep_a.in_rank == 32 && sep_a.out_rank == 16 && sep_a.max_rank == 16,
           "shape_adapters(sep_gate attn): n_in=4, in_rank=32, out_rank=16, max_rank=16");
   require(sep_a.rank[0] == 8 && sep_a.rank[1] == 0 && sep_a.rank[2] == 16 && sep_a.rank[3] == 8 && sep_a.rank[4] == 16 &&
               sep_a.u_off[0] == 0 && sep_a.u_off[1] == 8 && sep_a.u_off[2] == 8 && sep_a.u_off[3] == 24 &&
               sep_a.scale[0] == 2.f && sep_a.scale[2] == 0.5f && sep_a.scale[3] == 1.25f && sep_a.scale[4] == 1.5f,
           "shape_adapters(sep_gate attn): per-linear padded rank, u_off across rank-0 k, and scales");
-  require(as_sized(sep_a, sep_l, 5), "shape_adapters(sep_gate attn) matches adapter_sizing");
 
   // Output-only MLP (gate=0, up=0, down=5 -> pad 8): in_rank==0, out_rank==8, u_off=={0,0}.
   const flyx_lora mlp_l[3] = {mk(0, 0.f), mk(0, 0.f), mk(5, 3.f)};
-  const Adapters mlp_a = shape_adapters(mlp_l, 3);
+  const Adapters mlp_a = shape_adapters(none, mlp_l, 3);
   require(bool(mlp_a) && mlp_a.n_in == 2 && mlp_a.in_rank == 0 && mlp_a.out_rank == 8 && mlp_a.max_rank == 8 &&
               mlp_a.u_off[0] == 0 && mlp_a.u_off[1] == 0 && mlp_a.scale[2] == 3.f,
           "shape_adapters(down-only mlp): in_rank=0, out_rank=8");
 
   // RelAttn with q=0, gate=8, rel=16, k=0, v=24, o=8 -> u_off[0]=0 even when rank[0]==0, u_off[3]=24, u_off[4]=24.
   const flyx_lora rel_l[6] = {mk(0, 0.f), mk(8, 1.f), mk(16, 0.5f), mk(0, 0.f), mk(24, 0.25f), mk(8, 2.f)};
-  const Adapters rel_a = shape_adapters(rel_l, 6);
+  const Adapters rel_a = shape_adapters(none, rel_l, 6);
   require(rel_a.n_in == 5 && rel_a.in_rank == 48 && rel_a.out_rank == 8 && rel_a.max_rank == 24 &&
               rel_a.u_off[0] == 0 && rel_a.u_off[1] == 0 && rel_a.u_off[2] == 8 && rel_a.u_off[3] == 24 &&
               rel_a.u_off[4] == 24,
@@ -2197,28 +2218,20 @@ void variable_rank_adapters_sizing() {
 
   // MoE with gate=0, up=5 (pad 8), down=16 (pad 16).
   const flyx_lora moe_l[3] = {mk(0, 0.f), mk(5, 1.25f), mk(16, 0.75f)};
-  const Adapters moe_a = shape_adapters(moe_l, 3);
+  const Adapters moe_a = shape_adapters(none, moe_l, 3);
   require(bool(moe_a) && moe_a.in_rank == 8 && moe_a.out_rank == 16 && moe_a.max_rank == 16 &&
               moe_a.rank[0] == 0 && moe_a.rank[1] == 8 && moe_a.rank[2] == 16 && moe_a.u_off[1] == 0,
           "shape_adapters(moe): gate-skipped up-only + down");
 
   // Head adapter (n=1): n_in=0, in_rank=0, out_rank=8.
   const flyx_lora head_l = mk(6, 2.f);
-  const Adapters head_a = shape_adapters(&head_l, 1);
+  const Adapters head_a = shape_adapters(none, &head_l, 1);
   require(bool(head_a) && head_a.n_in == 0 && head_a.in_rank == 0 && head_a.out_rank == 8 && head_a.max_rank == 8 &&
               head_a.rank[0] == 8 && head_a.scale[0] == 2.f,
           "shape_adapters(head): n=1 lands in out_rank");
 
-  // Negative rank rejected.
-  bool neg_threw = false;
-  try {
-    const flyx_lora bad[3] = {mk(8, 1.f), flyx_lora{-1, -1, -2, 1.f, -1, -1, 0, 0}, mk(0, 0.f)};
-    (void)shape_adapters(bad, 3);
-  } catch (const std::exception&) { neg_threw = true; }
-  require(neg_threw, "shape_adapters rejects negative rank");
-
   // Packed 4-bit + 8-bit anchor shape_adapters(d, ...) (ABI 146): exact unpadded ranks, 8-bit-only, mixed r4+r8,
-  // head n=1, align4 row_needs, and validation refusals.
+  // head n=1 and align4 row_needs.
   {
     std::deque<flyx_tensor_view> tvs;
     std::vector<flyx_weight> ws;
@@ -2249,7 +2262,6 @@ void variable_rank_adapters_sizing() {
         mk_p(256, 256, 7, 1, 1.5f),   // o: r4=7, r8=1
     };
     const flyx_lora phead = mk_p(256, 1024, 3, 1, 1.0f);
-    const flyx_lora dense_w = {add_w(FLYX_DT_BF16, 4, 256), add_w(FLYX_DT_BF16, 256, 4), 4, 1.0f, -1, -1, 0, 0};
     flyx_model_desc pd{};
     pd.n_weights = int32_t(ws.size());
     pd.weights = ws.data();
@@ -2284,20 +2296,6 @@ void variable_rank_adapters_sizing() {
       require(n.lora == 8 && n.lora_part == want_part,
               "row_needs(packed mlp): n.lora aligned to 4 floats (5->8), lora_part exact");
     }
-
-    // Refusals: mixed dense + packed, rank==0 && rank8>0, rank8>0 on Q8_64 primary.
-    auto throws_sa = [&](const flyx_lora* arr, int n) {
-      try {
-        (void)shape_adapters(pd, arr, n);
-        return false;
-      } catch (const std::exception&) { return true; }
-    };
-    const flyx_lora mix_bad[2] = {pl[0], dense_w};
-    const flyx_lora r8_only_bad[1] = {{-1, -1, 0, 1.0f, pl[0].a8, pl[0].b8, 1, 0}};
-    const flyx_lora q8_plus_r8_bad[1] = {{pl[2].a, pl[2].b, 2, 1.0f, pl[0].a8, pl[0].b8, 1, 0}};
-    require(throws_sa(mix_bad, 2), "shape_adapters refuses mixing dense and packed LoRA in one block");
-    require(throws_sa(r8_only_bad, 1), "shape_adapters refuses rank=0 with rank8>0");
-    require(throws_sa(q8_plus_r8_bad, 1), "shape_adapters refuses rank8>0 on Q8_64 primary");
   }
 
   // The bf16 layers of Gemma 4's MTP drafter leave a target of NVFP4 planes one (RowNeeds::fp4: its wide rounds and its
@@ -2531,9 +2529,9 @@ void drafters_beside_scaled_embedding() {
 }
 
 // The MLP beside an MTP layer's MoE (has_mlp) runs in the MTP's draft step with the experts: a block of the drafter's,
-// as the layer's attention and MoE are.  Its 8-bit inputs are the drafter's (RowNeeds::q8_drafter), the target's NVFP4
-// stack (RowNeeds::fp4) leaves it out, and a load binds it paged at the MTP's precision in the MTP's layer part, the
-// part models/drafters/drafter_tree.h (drafter_weight_parts) names it in.
+// as the layer's attention and MoE are.  The target's NVFP4 stack (RowNeeds::fp4) leaves it out, and a load binds it
+// paged at the MTP's precision in the MTP's layer part, the part models/drafters/drafter_tree.h (drafter_weight_parts)
+// names it in.
 void mtp_moe_beside_mlp_is_drafter() {
   {  // row_needs, from the blocks as bind leaves them: the target's attention NVFP4, the beside MLP's inputs 8 bits
     enum { kEmbed, kAttn, kHead, kMtpAttn, kMtpMoe, kBeside, kMtp };
@@ -2569,9 +2567,7 @@ void mtp_moe_beside_mlp_is_drafter() {
     m.blocks = {e, target, h, a, x, f, t};
     m.drafter_blocks = {0, 0, 0, 1, 1, 1, 1};
     const RowNeeds n = row_needs(&m);
-    require(n.q8_drafter && !n.q8_target && n.load_q8,
-            "the 8-bit inputs of the MLP beside an MTP layer's experts are the drafter's, not the target's");
-    require(n.fp4, "the target's NVFP4 stack leaves out the MLP beside an MTP layer's experts");
+    require(n.q8 && n.fp4, "the NVFP4 stack leaves out the MLP beside an MTP layer's experts");
   }
   // A load: the skeleton holds the MLP with the MTP layer's blocks, in the part the model names it in.  The MTP's
   // routed experts as Q5_K blocks are the part's too; as MXFP4 blocks they are the drafter's expert layer, the
@@ -2813,7 +2809,7 @@ void batched_attention() {
 
     // Paged experts: batched wherever the GPU reads them.
     MoeBlock paged_moe = e;
-    paged_moe.paged_groups.resize(1);
+    paged_moe.paged_group_experts = 1;
     paged_moe.paged_all_resident = true;
     blk = paged_moe;
     require(batch_takes(&p), "an all-resident paged MoeBlock is batched");
@@ -2843,7 +2839,7 @@ void batched_attention() {
   require(batch_takes(&p), "a plain tap node is batched");
 }
 
-// A staging slot's chunk of GGML-block rows (pack_rows, expert_mat) is at most the slot in the file too, so the core's
+// A staging slot's chunk of GGML-block rows (RowFormat::slot_rows) is at most the slot in the file too, so the core's
 // reads take every range the loader asks for (flyx_file_reads declines one past FLYX_FILE_READS_MAX_BYTES).
 void staging_file_ranges() {
   int types = 0;
@@ -2903,7 +2899,7 @@ void strata_scratch_rows() {
     s.dry = true;
     s.cap = 1 << 20;
     s.strata.how = {16, 32, 0, 256};
-    strata_scratch(&m, &s, s.strata, rows, 24, 8, 128);
+    strata_scratch(&m, &s, s.strata, {24, 8, 128}, rows);
     return s.strata_lse_bytes;
   };
   require(lse(16) == size_t(16) * 24 * 524288 * 2 && lse(8) * 2 == lse(16),
@@ -3731,35 +3727,6 @@ void new_kinds_in_descriptor_checks() {
           "layer-major passes are refused beside a gate_lora-only attention block");
 }
 
-// An MLP body (body_only: a hyper-connection's) is a plain MLP.  Its paths run SwiGLU and write down's rows, so one of
-// another activation, with a norm after down, an out scale or a per-layer stage is refused at load (bind's mlp() and
-// supported(), under one text), not run as a plain one.
-void mlp_body_stages() {
-  flyx_bmodel m;
-  MlpBlock f;
-  f.hidden = f.inter = 64;
-  f.body_only = true;
-  std::string why;
-  require(supported(&m, f, &why), "a plain MLP body");
-  auto refused = [&](const MlpBlock& body, const char* what) {
-    require(!supported(&m, body, &why) && why.find("an MLP body (body_only)") != std::string::npos, what);
-  };
-  static float one = 1.f;  // only the pointers' presence is read
-  MlpBlock g = f;
-  g.act = FLYX_MOE_GELU_TANH;
-  refused(g, "a GELU MLP body is refused");
-  g = f;
-  g.post_norm.w = &one;
-  refused(g, "an MLP body with a norm after down is refused");
-  g.out_scale = &one;
-  refused(g, "an MLP body with an out scale is refused");
-  g = f;
-  g.per_layer = 0;
-  refused(g, "an MLP body with a per-layer stage is refused");
-  g.body_only = false;
-  require(supported(&m, g, &why), "the same stage on an MLP that adds to the residual");
-}
-
 // A core reader of the model file for the loader's copies (flyx_file_reads): each range served from a copy of its
 // bytes, and what it was asked kept.
 struct FakeFileReads {
@@ -3790,6 +3757,74 @@ struct FakeFileReads {
     };
   }
 };
+
+// The rows of an upload as RowSource gives them, a chunk and a part of a chunk at a time: one weight's, one's in
+// another order, and several stacked a turn at a time; through the mapping and through the core's reads, which are
+// asked for ahead as they are taken and bring every byte once.
+void row_sources() {
+  constexpr size_t kRow = 24;
+  uint32_t h = 2166136261u;
+  const auto pick = [&h](size_t n) { return size_t((h = h * 1664525u + 1013904223u) >> 8) % n; };
+  for (int round = 0; round < 200; ++round) {
+    const size_t weights = 1 + pick(3), turns = 1 + pick(5);
+    const bool ordered = weights == 1 && pick(3) == 0;
+    std::vector<std::vector<uint8_t>> files(weights);
+    std::vector<size_t> each(weights);  // a turn's rows of each weight
+    RowSource source;
+    std::vector<const uint8_t*> want;  // where each row of the upload is in the file
+    for (size_t w = 0; w < weights; ++w) {
+      each[w] = 1 + pick(7);
+      files[w].resize(turns * each[w] * kRow);
+      for (uint8_t& b : files[w]) b = uint8_t(pick(256));
+      source.parts.push_back({files[w].data(), each[w]});
+      source.rows += turns * each[w];
+    }
+    for (size_t t = 0; t < turns; ++t)
+      for (size_t w = 0; w < weights; ++w)
+        for (size_t r = 0; r < each[w]; ++r) want.push_back(files[w].data() + (t * each[w] + r) * kRow);
+    if (ordered) {
+      source.order = [n = source.rows](size_t r) { return n - 1 - r; };
+      std::reverse(want.begin(), want.end());
+    }
+    RowFormat format = plain_rows(kRow);
+    FakeFileReads fake;
+    FileReads reads;
+    if (round % 2) reads.reset(&fake.abi);
+    require(format.slot_rows() == kLoadSlotBytes / kRow, "a slot of whole rows");
+    const bool ahead = round % 4 < 2;
+    if (ahead) source.read_ahead(reads, format);
+    const size_t asked = fake.begun.size(), chunk = ahead ? format.slot_rows() : 1 + pick(source.rows);
+    std::vector<uint8_t> got;
+    for (size_t first = 0; first < source.rows; first += chunk) {
+      const RowChunk rows(reads, source, kRow, first, std::min(chunk, source.rows - first));
+      for (size_t from = 0, to; from < rows.rows(); from = to) {
+        to = std::min(rows.rows(), from + 1 + pick(9));
+        size_t next = from;
+        rows.each_run(from, to, [&](size_t row, size_t n, const uint8_t* in) {
+          require(row == next && n > 0, "runs one after the other");
+          got.insert(got.end(), in, in + n * kRow);
+          next += n;
+        });
+        require(next == to, "every row asked for");
+      }
+    }
+    bool same = got.size() == want.size() * kRow;
+    for (size_t r = 0; same && r < want.size(); ++r) same = !std::memcmp(&got[r * kRow], want[r], kRow);
+    require(same, "the upload's rows, in its order");
+    uint64_t read = 0;
+    for (const auto& range : fake.begun) read += range.second;
+    const uint64_t bytes = round % 2 && !ordered ? want.size() * kRow : 0;
+    require((!ahead || fake.begun.size() == asked) && read == bytes && fake.live.empty(),
+            "every byte read once, as it was asked for ahead, and given back");
+  }
+  // Parts of a source that does not begin at a turn's first row.
+  const std::vector<uint8_t> a(10 * kRow), b(4 * kRow);
+  const RowSource two{{{a.data(), 5}, {b.data(), 2}}, 14};
+  const size_t before[][3] = {{0, 0, 0}, {3, 3, 0}, {5, 5, 0},  {6, 5, 1},
+                              {7, 5, 2}, {9, 7, 2}, {13, 10, 3}, {14, 10, 4}};
+  for (const auto& [r, of_a, of_b] : before)
+    require(two.rows_before(0, r) == of_a && two.rows_before(1, r) == of_b, "each part's rows among the first");
+}
 
 // The planes WeightLoader::expert_mat stages for MXFP4 experts with MXFP8 or 8-bit inputs, as the host packs them:
 // gpt-oss's gate and up stacked expert by expert, random blocks (every exponent), K 2880 (90 units: E8M0 rows of 96
@@ -3838,7 +3873,7 @@ void expert_staging() {
       };
       std::vector<std::pair<const uint8_t*, uint64_t>> ahead;  // the ranges begun before the copy
       if (core_reads) {
-        loader.expert_ahead(std::vector<int>{0, 1}, int(E), false);
+        loader.expert_ahead({0, 1});
         ahead = fake.begun;
         invert();
       }
@@ -4443,13 +4478,10 @@ void expert_format_without_address() {
       }
 }
 
-// NemoChonk's MoE layer, Nano's and Flash's shapes (512 latent squared-ReLU experts in MXFP4, top 10), each mapping
-// from its own description: the manifest's workspace of a prompt pass (models' target_workspace, op_sizing's sizing)
-// bounds what the backend carves for it (row_needs, prefill_max_workspace_bytes).  Its experts are no
-// whole-pass MXFP4 experts (mxfp4_pass_block takes gpt-oss's gated ones alone; gateless ones run the 8-bit pass kernel
-// in the GGML blocks' workspace): their stage keeps a bf16 view of up to 256 rows, which
-// the manifest counts too.
-void latent_mxfp4_stage_bounded() {
+// NemoChonk's MoE layer, Nano's and Flash's shapes (512 latent squared-ReLU experts in MXFP4, top 10).  The 8-bit pass
+// kernel stages their activations, so a pass past a round's rows writes no raw up row; under the options, formats and
+// neighbours whose passes write them the carve holds them at every width.
+void latent_mxfp4_pairs() {
   static const uint8_t payload[16] = {};
   struct Shape {
     const char* name;
@@ -4479,133 +4511,37 @@ void latent_mxfp4_stage_bounded() {
     m.hidden = s.hidden;
     m.blocks = {f};
     m.need = row_needs(&m);
-
-    std::deque<flyx_tensor_view> tensors;
-    std::vector<flyx_weight> weights;
-    auto weight = [&](int32_t dtype, std::initializer_list<int64_t> shape, uint64_t bytes) {
-      flyx_tensor_view t{};
-      t.dtype = dtype;
-      for (int64_t n : shape) t.shape[t.ndim++] = n;
-      t.nbytes = bytes;
-      tensors.push_back(t);
-      weights.push_back({&tensors.back(), nullptr, nullptr,
-                         dtype == FLYX_DT_GGML_MXFP4 ? FLYX_ACT_Q8 : FLYX_ACT_FORMAT, 0});
-      return int(weights.size()) - 1;
-    };
-    const uint64_t bank = uint64_t(kExperts) * s.inter * s.latent / 32 * 17;
-    flyx_block b{};
-    b.kind = FLYX_BLOCK_MOE;
-    flyx_moe_block& e = b.moe;
-    e.hidden = s.hidden, e.inter = s.inter, e.n_experts = kExperts, e.top_k = kTopK;
-    e.act = FLYX_MOE_RELU2, e.act_limit = 8.f;
-    e.norm = {weight(FLYX_DT_BF16, {s.hidden}, 2 * uint64_t(s.hidden)), 0, 0.0, 1e-6};
-    e.router = weight(FLYX_DT_BF16, {kExperts, s.hidden}, 2 * uint64_t(kExperts) * s.hidden);
-    e.router_bias = weight(FLYX_DT_F32, {kExperts}, 4 * uint64_t(kExperts));
-    e.gate = e.up = -1;  // up alone in gate_up: squared-ReLU experts have no gate
-    e.gate_up = weight(FLYX_DT_GGML_MXFP4, {kExperts, s.inter, s.latent}, bank);
-    e.down = weight(FLYX_DT_GGML_MXFP4, {kExperts, s.latent, s.inter}, bank);
-    e.post_conv = e.res_query = e.sconv = e.gate_b = e.up_b = e.down_b = e.router_logit_b = -1;
-    e.loop_ctrl_down = e.loop_ctrl_gain = e.loop_ctrl_forget = -1;
-    e.shared_gate = e.shared_up = e.shared_down = e.shared_router = -1;
-    e.router_in = e.expert_scale = e.out_scale = e.mlp = -1;
-    e.latent = s.latent;
-    e.latent_down = weight(FLYX_DT_BF16, {s.latent, s.hidden}, 2 * uint64_t(s.latent) * s.hidden);
-    e.latent_up = weight(FLYX_DT_BF16, {s.hidden, s.latent}, 2 * uint64_t(s.hidden) * s.latent);
-    e.latent_norm = {weight(FLYX_DT_BF16, {s.latent}, 2 * uint64_t(s.latent)), 0, 0.0, 1e-6};
-    flyx_model_desc d{};
-    d.hidden = s.hidden;
-    d.n_weights = int(weights.size());
-    d.weights = weights.data();
-    d.n_blocks = 1;
-    d.blocks = &b;
-    const interfaces::op_sizing::GenericWorkspaceDims dims = models::common::target_workspace(d);
-
-    for (const int rows : {40, 195, 256, 372}) {
-      const uint64_t manifest = interfaces::op_sizing::generic_workspace_bytes(rows, dims, /*prefill=*/true);
-      const size_t carve = prefill_max_workspace_bytes(&m, rows, 0);
-      if (manifest < carve)
-        std::fprintf(stderr, "%s, %d rows: the manifest's %llu B, the carve's %zu B\n", s.name, rows,
-                     static_cast<unsigned long long>(manifest), carve);
-      require(manifest >= carve, (std::string(s.name) + "'s MoE layer, a pass of " + std::to_string(rows) +
-                                  " rows: the manifest's workspace bounds the carve")
-                                     .c_str());
-    }
-
-    // The pairs' buffer: the 8-bit pass kernel stages the activations, so a pass past a round's rows writes no raw up
-    // row; under options, formats and neighbours whose passes write them the carve holds them.  The manifest quotes
-    // them for the formats and the neighbours, and prefill_workspace_minimum names the carve for the options alone.
-    require(m.need.moe_pair.pass_up == 0 && !m.need.moe_raw_up && m.need.moe_pair.up == s.inter &&
+    require(m.need.moe_pair.pass_up == 0 && m.need.moe_pair.up == s.inter &&
                 m.need.moe_pair.out == s.latent,
             "gateless MXFP4 experts: staged passes, up alone, latent output rows");
-    const auto pair_floats = [&](const flyx_bmodel& bm, int rows) {
-      RowBufs b{};
-      carve_prefill_workspace(&bm, rows, 0, WorkspaceOpKind::generic, true, false, kExperts, nullptr, &b);
-      return b.moe_gu_floats;
-    };
-    const auto floor_of = [](flyx_bmodel& bm, int rows) {
-      uint64_t bytes = 12345;
-      require(prefill_workspace_minimum(&bm, rows, 0, FLYX_RES_STEP_LAYER, &bytes) == 0, "the floor is quoted");
-      return bytes;
-    };
-    require(floor_of(m, 372) == 0, "staged passes: the manifest stands");
-    BackendOptions unfused, no_mmq, no_tables, decoded;
+    BackendOptions unfused, no_mmq, decoded;
     unfused.fusion = false;
     no_mmq.kernels.moe_mmq = 0;
-    no_tables.kernels.moe_tables = 0;
     decoded.packed_blocks = false;
-    MoeBlock paged = f, bf16_in = f, q8_down = f, gated = f, bf16_rows = f;
-    paged.paged_groups.resize(1);
+    MoeBlock bf16_in = f, q8_down = f, gated = f, bf16_rows = f;
     bf16_in.gate_up.blk.bf16 = bf16_in.down.blk.bf16 = true;
     q8_down.down.blk.dtype = FLYX_DT_GGML_Q8_0;
     gated.act.kind = FLYX_MOE_SITU;
     gated.gate_up.N = 2 * s.inter;
     bf16_rows.gate_up.blk = bf16_rows.down.blk = {};
-    const auto raw_case = [&](const char* what, const BackendOptions& o, std::vector<Block> blocks, int cols,
-                              const flyx_model_desc* quoted) {
-      const interfaces::op_sizing::GenericWorkspaceDims raw_dims =
-          quoted ? models::common::target_workspace(*quoted) : dims;
+    const auto raw_case = [&](const char* what, const BackendOptions& o, std::vector<Block> blocks, int cols) {
       flyx_bmodel r(o);
       r.hidden = s.hidden;
       r.blocks = std::move(blocks);
       r.need = row_needs(&r);
       for (const int rows : {16, 40, 372}) {
-        const size_t carve = prefill_max_workspace_bytes(&r, rows, 0);
-        const uint64_t manifest = interfaces::op_sizing::generic_workspace_bytes(rows, raw_dims, /*prefill=*/true);
-        require(pair_floats(r, rows) >= size_t(rows) * kTopK * size_t(cols),
+        RowBufs b{};
+        carve_prefill_workspace(&r, rows, 0, WorkspaceOpKind::generic, true, false, kExperts, nullptr, &b);
+        require(b.moe_gu_floats >= size_t(rows) * kTopK * size_t(cols),
                 (std::string(s.name) + ", " + what + ": the carve holds the raw up rows").c_str());
-        const bool floored = !quoted && rows > FLYX_MAX_ROWS;
-        require(floor_of(r, rows) == (floored ? carve : 0),
-                (std::string(s.name) + ", " + what + ": a floor past a round's rows for an option alone").c_str());
-        require(floored || manifest >= carve,
-                (std::string(s.name) + ", " + what + ": the manifest holds the raw rows").c_str());
       }
     };
-    raw_case("fusion=0", unfused, {f}, s.inter, nullptr);
-    raw_case("moe_mmq=0", no_mmq, {f}, s.inter, nullptr);
-    raw_case("blocks=bf16", decoded, {bf16_rows}, s.inter, nullptr);
-    const flyx_block two[] = {b, [&] {
-                                flyx_block g = b;
-                                g.moe.act = FLYX_MOE_SITU;
-                                g.moe.gate_up =
-                                    weight(FLYX_DT_GGML_MXFP4, {kExperts, 2 * s.inter, s.latent}, 2 * bank);
-                                return g;
-                              }()};
-    d.n_weights = int(weights.size());
-    d.weights = weights.data();
-    d.n_blocks = 2;
-    d.blocks = two;
-    raw_case("beside gated MXFP4 experts", BackendOptions{}, {f, gated}, 2 * s.inter, &d);
-    d.n_blocks = 1;
-    weights[size_t(e.gate_up)].activations = weights[size_t(e.down)].activations = FLYX_ACT_BF16;
-    raw_case("bf16 inputs", BackendOptions{}, {bf16_in}, s.inter, &d);
-    weights[size_t(e.gate_up)].activations = FLYX_ACT_Q8;
-    weights[size_t(e.down)].activations = FLYX_ACT_FORMAT;
-    tensors[size_t(e.down)].dtype = FLYX_DT_GGML_Q8_0;
-    raw_case("a Q8_0 down", BackendOptions{}, {q8_down}, s.inter, &d);
-    flyx_bmodel banks(no_tables);
-    banks.hidden = s.hidden;
-    banks.blocks = {paged};
-    require(row_needs(&banks).moe_pair.pass_up == 0, "paged groups without their tables stage their passes");
+    raw_case("fusion=0", unfused, {f}, s.inter);
+    raw_case("moe_mmq=0", no_mmq, {f}, s.inter);
+    raw_case("blocks=bf16", decoded, {bf16_rows}, s.inter);
+    raw_case("beside gated MXFP4 experts", BackendOptions{}, {f, gated}, 2 * s.inter);
+    raw_case("bf16 inputs", BackendOptions{}, {bf16_in}, s.inter);
+    raw_case("a Q8_0 down", BackendOptions{}, {q8_down}, s.inter);
   }
 }
 
@@ -4914,7 +4850,7 @@ void generic_prefill_hc_ple_slots() {
 }
 
 // Layer-major carried prefill buffers sized by enclosing_rows (not lm.slots * sub_rows) with first_row indexing, plus
-// GdnBufs::o_v() BF16 T/A sizing matching op_sizing::gdn_prefill_floats.  Host-only.
+// GdnBufs::o_v() BF16 T/A sizing and a gated delta product's packed set.  Host-only.
 void layer_major_carried_enclosing_rows() {
   auto align256 = [](size_t x) { return (x + 255) / 256 * 256; };
   constexpr int H = 2048, C = 4, sub_rows = 8192;
@@ -4965,7 +4901,7 @@ void layer_major_carried_enclosing_rows() {
     base.loop_msg = reinterpret_cast<float*>(uintptr_t(0x800000));
     base.side = reinterpret_cast<float*>(uintptr_t(0x900000));
     for (int j = 0; j < subs; ++j) {
-      const RowBufs v = layer_major_slot(&m, lm, base, j, first[size_t(j)]);
+      const RowBufs v = layer_major_slot(&m, base, first[size_t(j)]);
       const ptrdiff_t off = ptrdiff_t(first[size_t(j)]);
       require(v.side == base.side && first[size_t(j) + 1] - first[size_t(j)] <= sub_rows,
               "each sub-pass reuses the same sub_rows of HC side storage");
@@ -5008,7 +4944,7 @@ void layer_major_carried_enclosing_rows() {
     require(refused, "layer-major MoE cannot reuse a previous step's HC side rows");
   }
 
-  // GdnBufs::o_v() BF16 T/A sizing matches gdn_chunk.cu and op_sizing::gdn_prefill_floats.
+  // GdnBufs::o_v() is the BF16 T/A scratch gdn_chunk.cu writes.
   const GdnDims gd{16, 32, 128, 128, 4};
   for (const int rows : {1, 64, 8192, 16384}) {
     const int rg = std::max(rows, gdn_chunk_rows());
@@ -5018,9 +4954,8 @@ void layer_major_carried_enclosing_rows() {
                 (pre.o_v() & 3u) == 0 &&
                 pre.o_v() * sizeof(float) ==
                     max_chunks * size_t(gd.nv) *
-                        (2 * kGdnChunkSize * kGdnChunkSize * sizeof(bf16) + 2 * kGdnChunkSize * sizeof(float)) &&
-                pre.floats() == interfaces::op_sizing::gdn_prefill_floats(rows, gd.nk, gd.nv, gd.dk, gd.dv),
-            "GdnBufs::o_v() matches BF16 T/A chunk scratch and op_sizing::gdn_prefill_floats");
+                        (2 * kGdnChunkSize * kGdnChunkSize * sizeof(bf16) + 2 * kGdnChunkSize * sizeof(float)),
+            "GdnBufs::o_v() matches BF16 T/A chunk scratch");
   }
   // A gated delta product's prefill (3 updates per token) uses the pseudo set in slot a and gdn_o in slot b.
   GdnDims gd3{24, 24, 128, 64, 4};
@@ -5028,11 +4963,12 @@ void layer_major_carried_enclosing_rows() {
   for (const int rows : {1, 64, 8192, 16384}) {
     const GdnBufs ps = GdnBufs::pseudo(std::max(rows, gdn_chunk_rows()), gd3);
     const int rg = std::max(rows, gdn_chunk_rows());
-    const auto packed = interfaces::op_sizing::gdp_packed_layout(rg, gd3.nk, gd3.nv, gd3.dk, gd3.dv, gd3.updates);
-    require(ps.d.updates == 1 && ps.rows_cap == 3 * rg && ps.o_v() == packed.v && packed.floats < ps.floats() &&
-                packed.floats ==
-                    interfaces::op_sizing::gdn_prefill_floats(rows, gd3.nk, gd3.nv, gd3.dk, gd3.dv, 3),
-            "the quote matches the packed scan at three updates");
+    const GdpPackedLayout packed = gdp_packed_rows(ps);
+    const size_t kd = size_t(gd3.nk) * gd3.dk;
+    require(packed.k - packed.q == rg * kd / 2 && packed.beta - packed.k == 3 * rg * kd / 2,
+            "the packed scan holds one bf16 query and three bf16 keys a token");
+    require(ps.d.updates == 1 && ps.rows_cap == 3 * rg && ps.o_v() == packed.v && packed.floats < ps.floats(),
+            "the packed scan at three updates takes less than its float32 pseudo-rows");
   }
 }
 
@@ -5149,8 +5085,7 @@ void decode_once_quote_dry_sizing() {
 
 // The layers whose prompt passes copy their experts (paged_pass_gather_layer) are the ones the planner prices as copies
 // (cold_layer_caps' FLYX_COLD_CAP_PASS_GATHER), a sequence reserves the ring for whatever layout is bound as it is
-// built (paged_pass_gathers' sizing), and moe_layer gathers: not a layer with adapters, whose GEMMs run without the
-// group tables.
+// built (paged_pass_gathers' sizing), and moe_layer gathers: not a layer with adapters.
 void pass_gather_layer_rule() {
   flyx_bmodel m;
   m.paged_weights.reset(new paged::PagedWeightsState());
@@ -5175,17 +5110,14 @@ void pass_gather_layer_rule() {
   require(!paged_pass_gather_layer(&m, f), "with adapters its passes read the experts in place, and are priced so");
   require(!paged_pass_gathers(&m, f, FLYX_MAX_ROWS + 1, /*sizing=*/true), "and no ring is reserved for them");
   f.lora = {};
-  // Rows of bf16, in one projection or both: read through the tables, which is all a pass with experts in pageable
-  // memory asks, and never copied (a bank of copies would run the rounds' kernels).
+  // Rows of bf16, in one projection or both (a bank of copies would run the rounds' kernels), a gate and an up matrix
+  // of their own, and NVFP4 experts: read where they are.
   static const bf16 rows[1] = {};
   for (ExpertMat* w : {&f.down, &f.gate_up}) {
     w->blk = {};
     w->w = rows;
-    require(paged_pass_reads_tables(&m, f) && !paged_pass_gather_layer(&m, f),
-            "a paged layer with bf16 experts: its prompt passes read the tables and copy none");
+    require(!paged_pass_gather_layer(&m, f), "a paged layer with bf16 experts: its prompt passes copy none");
   }
-  // What else reads the tables and copies nothing: a gate and an up matrix of their own, and NVFP4 experts.
-  const MoeBlock rows_bf16 = f;
   for (ExpertMat* w : {&f.gate_up, &f.up, &f.down}) {
     *w = {};
     w->blk.data = payload;
@@ -5193,29 +5125,15 @@ void pass_gather_layer_rule() {
     w->blk.q8 = true;
   }
   f.separate_gate_up = true;
-  require(paged_pass_reads_tables(&m, f) && !paged_pass_gather_layer(&m, f),
-          "a paged layer with separate gate and up matrices: its prompt passes read the tables and copy none");
-  static const float bias[1] = {};
-  f.act.bias = bias;
-  require(!paged_pass_reads_tables(&m, f), "not with biased activations, whose GEMMs run an expert at a time");
-  f.act.bias = nullptr;
+  require(!paged_pass_gather_layer(&m, f),
+          "a paged layer with separate gate and up matrices: its prompt passes copy none");
   f.separate_gate_up = false;
   f.up = {};
   for (ExpertMat* w : {&f.gate_up, &f.down}) {
     *w = {};
     w->q = payload;
   }
-  require(paged_pass_reads_tables(&m, f) && !paged_pass_gather_layer(&m, f),
-          "a paged layer of NVFP4 experts: its prompt passes read the tables and copy none");
-  f.inter = 200;
-  require(!paged_pass_reads_tables(&m, f), "not where a matrix's inputs are no multiple of the grouped kernel's 64");
-  f = rows_bf16;
-  BackendOptions no_tables;
-  no_tables.kernels.moe_tables = 0;
-  flyx_bmodel apart(no_tables);
-  apart.paged_weights.reset(new paged::PagedWeightsState());
-  apart.paged_weights->migrated = true;
-  require(!paged_pass_reads_tables(&apart, f), "without the tables no pass reads them");
+  require(!paged_pass_gather_layer(&m, f), "a paged layer of NVFP4 experts: its prompt passes copy none");
 }
 
 // A gathered slice's host waits for its count of copies (paged_pass_gather.h) only where no other stream waits for
@@ -5230,181 +5148,154 @@ void pass_count_wait_rule() {
   m.paged_weights->expert_cache.live_layers = 0;
 }
 
-// prefill_workspace_minimum's floors for the staging the backend adds past what the file's activations declare, on
-// models described on the host (no device memory, no kernel): decode-once weight staging from the width the
-// tuning table first takes it, and 8-bit inputs a drafter's linears were given at load beside a target without any.
-// Each floor is the real carve at the step's rows (prefill_max_workspace_bytes, carve_prefill_workspace), and
-// every case the generic sizing already covers names 0: another GPU's table, tuning=defaults, a width below the
-// crossover, a target with 8-bit inputs of its own, a drafter kept in float.
-void prefill_floor_staging() {
+// The steps a prompt pass opens and the workspace each carves (prefill_step_workspaces), on models described on the
+// host (no device memory, no kernel): a step for the embedding, each layer, a drafter's context and the head, in the
+// program's order, each at the carve of its own blocks on its rows of its pass.  What the backend stages there by its
+// own choice is in it: weights decoded once from the width the tuning table first takes them, a drafter's 8-bit inputs
+// made at load, a delta product's token set outside the chunked scan, NVFP4 experts' inputs over the whole pass.
+void prefill_steps_state_their_carves() {
   const int target = gemm_tuning_named("rtx5070ti");
   require(target >= 0, "the tuning tables name the RTX 5070 Ti");
-  auto floor_of = [](flyx_bmodel& m, int rows, int kind, int enclosing = 0) {
-    uint64_t bytes = 12345;
-    require(prefill_workspace_minimum(&m, rows, enclosing, kind, &bytes) == 0, "the floor is quoted");
-    return bytes;
+  DSparkBlock ds;
+  ds.hidden = 1024;
+  ds.nh = 8;
+  ds.nkv = 2;
+  ds.hd = 128;
+  ds.inter = 3072;
+  ds.block = 8;
+  ds.n_taps = 3;
+  ds.first_layer = 3;
+  ds.n_layers = 1;
+  enum { kEmbed, kMlp, kDrafter, kDrafterLayer, kHead };
+  const flyx_node nodes[] = {{FLYX_NODE_RUN, kEmbed, 0, 0},
+                             {FLYX_NODE_RUN, kMlp, 0, 0},
+                             {FLYX_NODE_CONTEXT, kDrafter, 0, 0},
+                             {FLYX_NODE_RUN, kHead, 1, 0}};
+  const auto stated = [&](flyx_bmodel& m, int rows, int pass_rows) {
+    std::array<flyx_step_workspace, std::size(nodes)> steps{};
+    int32_t n = 0;
+    require(prefill_step_workspaces(&m, nodes, int32_t(std::size(nodes)), rows, pass_rows, steps.data(), &n) == 0 &&
+                n == int32_t(steps.size()),
+            "a step for the embedding, the layer, the drafter's context and the head");
+    return steps;
   };
-  const int non_layer[] = {FLYX_RES_STEP_EMBED, FLYX_RES_STEP_HEAD, FLYX_RES_STEP_DRAFTER_CONTEXT};
-
-  // A multi-update layer outside the chunked scan takes float32 token rows even with fusion enabled.
-  // The smaller ordinary GDN layer uses the same slot independently.
+  const auto carve = [](const flyx_bmodel& m, WorkspaceOpKind kind, int rows, int pass_rows) {
+    return carve_prefill_workspace(&m, rows, pass_rows, kind, true, false, 0, nullptr, nullptr);
+  };
   {
-    BackendOptions opt;
-    opt.fusion = true;
-    flyx_bmodel m(opt);
+    BackendOptions tuned;
+    tuned.kernels.tuning = target;  // gate|up decoded once from 385 rows, down from 513
+    tuned.kernels.i8_block = false;
+    flyx_bmodel m(tuned);
+    describe_decode_once_mlp(m);
+    EmbedBlock embed;
+    embed.hidden = m.hidden;
+    HeadBlock head;
+    head.hidden = m.hidden;
+    m.blocks = {embed, m.blocks[0], ds, DSparkLayer{}, head};
+    m.drafter_blocks = {0, 0, 1, 1, 0};
+    m.need = row_needs(&m);
+    const int32_t kinds[] = {FLYX_RES_STEP_EMBED, FLYX_RES_STEP_LAYER, FLYX_RES_STEP_DRAFTER_CONTEXT,
+                             FLYX_RES_STEP_HEAD};
+    for (const auto& [rows, pass_rows] : {std::pair(1, 1), std::pair(17, 17), std::pair(384, 384), std::pair(385, 385),
+                                          std::pair(1024, 1024), std::pair(1024, 4096)}) {
+      const auto steps = stated(m, rows, pass_rows);
+      for (size_t i = 0; i < steps.size(); ++i)
+        require(steps[i].kind == kinds[i] && steps[i].visit == (kinds[i] == FLYX_RES_STEP_LAYER ? 0 : -1),
+                "the steps in the program's order, a layer's with its visit");
+      require(steps[0].bytes == carve(m, WorkspaceOpKind::embed, rows, pass_rows) &&
+                  steps[1].bytes == carve(m, WorkspaceOpKind::generic, rows, pass_rows) &&
+                  steps[2].bytes == carve(m, WorkspaceOpKind::drafter_context, rows, pass_rows) &&
+                  steps[3].bytes == carve(m, WorkspaceOpKind::head, 1, pass_rows),
+              "each step at its own blocks' carve, the head's on the last row");
+    }
+    const size_t stage = gemm_blocks_decode_once_codes_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120) +
+                         gemm_blocks_decode_once_scales_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120);
+    const auto below = stated(m, 384, 384), from = stated(m, 385, 385);
+    require(below[1].bytes < stage && from[1].bytes >= stage && from[3].bytes == below[3].bytes,
+            "the staging of weights decoded once is the layer's from its crossover on, never the one-row head's");
+
+    std::array<flyx_step_workspace, std::size(nodes)> out{};
+    int32_t n = -1;
+    const int count = int(std::size(nodes));
+    const flyx_node unknown{FLYX_NODE_RUN, 99, 0, 0};
+    require(prefill_step_workspaces(nullptr, nodes, count, 1, 1, out.data(), &n) < 0 &&
+                prefill_step_workspaces(&m, nullptr, count, 1, 1, out.data(), &n) < 0 &&
+                prefill_step_workspaces(&m, nodes, 0, 1, 1, out.data(), &n) < 0 &&
+                prefill_step_workspaces(&m, nodes, count, 0, 1, out.data(), &n) < 0 &&
+                prefill_step_workspaces(&m, nodes, count, 2, 1, out.data(), &n) < 0 &&
+                prefill_step_workspaces(&m, nodes, count, 1, 1, nullptr, &n) < 0 &&
+                prefill_step_workspaces(&m, nodes, count, 1, 1, out.data(), nullptr) < 0 &&
+                prefill_step_workspaces(&m, &unknown, 1, 1, 1, out.data(), &n) < 0 && n == -1,
+            "missing arguments, no rows, a pass narrower than its step and an unknown block are refused");
+  }
+  {  // A float target MLP beside a drafter whose linears are Q8_0 blocks with 8-bit inputs.
+    const auto q8_lin = [](int rows) {
+      Lin l;
+      l.blk.push_back(BlockMat{reinterpret_cast<const uint8_t*>(0x1000), nullptr, FLYX_DT_GGML_Q8_0, rows, true});
+      return l;
+    };
+    const auto describe = [&](flyx_bmodel& m, bool q8) {
+      m.hidden = 1024;
+      MlpBlock mlp;
+      mlp.hidden = 1024;
+      mlp.inter = 4096;
+      DSparkLayer layer;
+      if (q8) {
+        layer.w_qkv = q8_lin(1024 + 2 * 256);
+        layer.w_o = q8_lin(1024);
+        layer.w_gu = q8_lin(2 * 3072);
+        layer.w_down = q8_lin(1024);
+      }
+      m.blocks = {mlp, ds, layer};
+      m.drafter_blocks = {0, 1, 1};
+      m.need = row_needs(&m);
+    };
+    flyx_bmodel staged, kept;
+    describe(staged, true);
+    describe(kept, false);
+    require(staged.need.q8 && !kept.need.q8, "the 8-bit inputs are the drafter's");
+    for (const int rows : {17, 65, 512})
+      require(prefill_max_workspace_bytes(&staged, rows, 0) > prefill_max_workspace_bytes(&kept, rows, 0),
+              "the carve holds the 8-bit staging of a drafter beside a float target");
+  }
+  {  // A delta product of several updates outside the chunked scan takes float32 token rows.
+    flyx_bmodel m;
     m.hidden = 256;
     m.need.gdp = true;
     m.need.gdn_o = 256;
     GdnDims gd{4, 4, 64, 64, 4};
     gd.updates = 3;
     m.states.gdn = {GdnDims{1, 1, 128, 64, 4}, gd};
-    for (int rows : {17, 256, 1024}) {
-      const auto token = GdnBufs::prefill(std::max(rows, gdn_chunk_rows()), gd);
-      const uint64_t layer = floor_of(m, rows, FLYX_RES_STEP_LAYER);
-      require(layer >= token.floats() * sizeof(float) && layer == prefill_max_workspace_bytes(&m, rows, 0),
-              "a non-chunked delta product's layer floor includes its float32 token set");
-    }
+    for (const int rows : {17, 256, 1024})
+      require(prefill_max_workspace_bytes(&m, rows, 0) >=
+                  GdnBufs::prefill(std::max(rows, gdn_chunk_rows()), gd).floats() * sizeof(float),
+              "a non-chunked delta product's carve holds its float32 token set");
   }
-
-  // Decode-once: the IQ3_XXS MLP layer of decode_once_quote_dry_sizing (5070 Ti crossovers: gate|up 385, down 513).
-  // Its 8-bit inputs are the file's (FLYX_ACT_Q8), so the generic sizing has q8 and load_q8 stays off; the staging
-  // is the backend's alone.
-  {
-    BackendOptions tuned, untuned, other;
-    tuned.kernels.i8_block = untuned.kernels.i8_block = other.kernels.i8_block = false;
-    tuned.kernels.tuning = target;
-    untuned.kernels.tuning = -1;
-    other.kernels.tuning = gemm_tuning_named("rtx5090");
-    require(other.kernels.tuning >= 0, "the tuning tables name the RTX 5090");
-    flyx_bmodel m(tuned), defaults(untuned), no_rule(other);
-    describe_decode_once_mlp(m);
-    describe_decode_once_mlp(defaults);
-    describe_decode_once_mlp(no_rule);
-    require(m.need.decode_once_from == 385 && defaults.need.decode_once_from == INT_MAX &&
-                no_rule.need.decode_once_from == INT_MAX,
-            "decode_once_from: the least crossover of the model's matrices, none without a rule for them");
-    require(m.need.q8_target && !m.need.q8_drafter && !m.need.load_q8,
-            "a target's own 8-bit inputs: q8 the file declares, no load-made staging");
-    const size_t stage_gu = gemm_blocks_decode_once_codes_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120) +
-                            gemm_blocks_decode_once_scales_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120);
-    for (const int w : {1, 16, 17, 256, 384}) {
-      require(floor_of(m, w, FLYX_RES_STEP_LAYER) == 0 && floor_of(m, w, -1) == 0,
-              "below gate|up's crossover the generic sizing stands: no floor");
-    }
-    for (const int w : {385, 512, 513, 1024, 4096}) {
-      const uint64_t layer = floor_of(m, w, FLYX_RES_STEP_LAYER);
-      require(layer == prefill_max_workspace_bytes(&m, w, 0) &&
-                  layer >= prefill_max_workspace_bytes(&defaults, w, 0) + stage_gu,
-              "from the crossover a layer step's floor is the real carve, its decode-once staging in it");
-      require(floor_of(m, w, -1) == layer, "any-kind names the layer floor");
-      require(floor_of(m, w, FLYX_RES_STEP_LAYER, 2 * w) == prefill_max_workspace_bytes(&m, w, 2 * w),
-              "a layer-major slice's floor is carved at its own rows inside its pass");
-      for (const int kind : non_layer)
-        require(floor_of(m, w, kind) == 0,
-                "no hyper-connections, no drafter context: the other step kinds name no floor");
-      require(floor_of(defaults, w, FLYX_RES_STEP_LAYER) == 0 && floor_of(no_rule, w, FLYX_RES_STEP_LAYER) == 0,
-              "tuning=defaults and a GPU without the rule name no floor");
-    }
-    // A DSpark drafter's paged context carves the same scratch (carve_scratch_k): its step names its context carve
-    // from the crossover, nothing below it.
-    flyx_bmodel with_context(tuned);
-    describe_decode_once_mlp(with_context);
-    DSparkBlock ds;
-    ds.hidden = 1024;
-    ds.nh = 8;
-    ds.nkv = 2;
-    ds.hd = 128;
-    ds.inter = 3072;
-    ds.block = 8;
-    ds.n_taps = 3;
-    with_context.blocks.push_back(ds);
-    with_context.need = row_needs(&with_context);
-    require(with_context.need.q8 && with_context.need.decode_once_from == 385 && !with_context.need.load_q8,
-            "the drafter block adds no 8-bit inputs of its own");
-    require(floor_of(with_context, 384, FLYX_RES_STEP_DRAFTER_CONTEXT) == 0,
-            "a drafter context below the crossover names no floor");
-    require(floor_of(with_context, 385, FLYX_RES_STEP_DRAFTER_CONTEXT) ==
-                carve_prefill_workspace(&with_context, 385, 0, WorkspaceOpKind::drafter_context, false, false, 0,
-                                        nullptr, nullptr),
-            "a drafter context from the crossover names its own carve");
-    require(floor_of(with_context, 385, FLYX_RES_STEP_HEAD) == 0,
-            "the head's one-row GEMM never takes decode-once: no head floor");
-  }
-
-  // Load-made 8-bit inputs of a drafter: a float target MLP beside a DSpark drafter whose layer's linears are Q8_0
-  // blocks with 8-bit inputs (draft_weights=q8, auto beside GGML blocks, or packed blocks kept as stored).
-  auto q8_lin = [](int rows) {
-    Lin l;
-    l.blk.push_back(BlockMat{reinterpret_cast<const uint8_t*>(0x1000), nullptr, FLYX_DT_GGML_Q8_0, rows, true});
-    return l;
-  };
-  auto describe = [&](flyx_bmodel& m, bool drafter_q8, bool target_q8, bool file_q8_only = false) {
-    m.hidden = 1024;
-    m.max_ctx = 4096;
-    MlpBlock mlp;
-    mlp.hidden = 1024;
-    mlp.inter = 4096;
-    if (target_q8) {
-      mlp.w_gu = q8_lin(2 * 4096);
-      mlp.w_down = q8_lin(1024);
-    }
-    DSparkBlock ds;
-    ds.hidden = 1024;
-    ds.nh = 8;
-    ds.nkv = 2;
-    ds.hd = 128;
-    ds.inter = 3072;
-    ds.block = 8;
-    ds.n_taps = 3;
-    ds.first_layer = 2;
-    ds.n_layers = 1;
-    DSparkLayer layer;
-    if (drafter_q8) {
-      layer.w_qkv = q8_lin(1024 + 2 * 256);
-      layer.w_o = q8_lin(1024);
-      layer.w_gu = q8_lin(2 * 3072);
-      layer.w_down = q8_lin(1024);
-    }
-    m.blocks = {mlp, ds, layer};
-    m.drafter_blocks = {0, 1, 1};
+  {  // NVFP4 experts under moe_nvfp4=1: a pass past a round's rows stages all its inputs as bf16 rows.
+    static const uint8_t planes[16] = {};
+    const auto experts = [](int N) {
+      ExpertMat w;
+      w.n_experts = 8;
+      w.N = N;
+      w.q = planes;
+      return w;
+    };
+    MoeBlock f;
+    f.hidden = 64;
+    f.inter = 256;
+    f.n_experts = f.top_k = 8;
+    f.gate_up = experts(2 * f.inter);
+    f.down = experts(f.hidden);
+    BackendOptions whole;
+    whole.kernels.moe_nvfp4 = 1;
+    flyx_bmodel m(whole);
+    m.hidden = 64;
+    m.blocks = {f};
     m.need = row_needs(&m);
-    if (file_q8_only) m.need.q8 = false;  // what the generic sizing of a float target sees
-  };
-  {
-    flyx_bmodel m, blind, kept, both;
-    describe(m, true, false);
-    describe(blind, true, false, true);
-    describe(kept, false, false);
-    describe(both, true, true);
-    require(m.need.q8 && m.need.q8_drafter && !m.need.q8_target && m.need.load_q8,
-            "a drafter's 8-bit inputs beside a float target: load-made staging");
-    require(!kept.need.q8 && !kept.need.load_q8 && both.need.q8_target && both.need.q8_drafter &&
-                !both.need.load_q8,
-            "a float drafter, or a target with 8-bit inputs of its own: none the generic sizing misses");
-    for (const int w : {1, 16, 17, 65, 512, 4096}) {
-      const uint64_t layer = floor_of(m, w, FLYX_RES_STEP_LAYER);
-      require(layer == prefill_max_workspace_bytes(&m, w, 0) && layer > 0,
-              "load-made 8-bit staging: a layer step's floor is the real carve");
-      // The scratch's 8-bit branch (q8 rows, 24 MiB of partial sums) against its bf16 one (rows x K twice beside a
-      // float target's GLU): past 16 rows and up to some hundreds of rows the 8-bit one is the wider; at 4,096 rows
-      // the bf16 branch covers it (launch.cu lay_out), so the floor is then the carve the generic sizing gives.
-      if (w > 16 && w <= 512)
-        require(layer > prefill_max_workspace_bytes(&blind, w, 0),
-                "past 16 rows the 8-bit parts outgrow what a float target's sizing carves");
-      require(floor_of(m, w, FLYX_RES_STEP_HEAD) ==
-                  carve_prefill_workspace(&m, 1, 0, WorkspaceOpKind::head, true, false, 0, nullptr, nullptr),
-              "the head step names its one-row GEMM's carve with the 8-bit staging");
-      require(floor_of(m, w, FLYX_RES_STEP_DRAFTER_CONTEXT) ==
-                  carve_prefill_workspace(&m, w, 0, WorkspaceOpKind::drafter_context, false, false, 0, nullptr,
-                                          nullptr),
-              "the drafter's paged context names its context carve");
-      require(floor_of(m, w, FLYX_RES_STEP_EMBED) == 0, "no hyper-connections: the embedding step names none");
-      for (flyx_bmodel* none : {&kept, &both})
-        for (const int kind : {-1, int(FLYX_RES_STEP_LAYER), int(FLYX_RES_STEP_EMBED), int(FLYX_RES_STEP_HEAD),
-                               int(FLYX_RES_STEP_DRAFTER_CONTEXT)})
-          require(floor_of(*none, w, kind) == 0,
-                  "a float drafter or a target's own 8-bit inputs name no floor");
-    }
+    for (const int rows : {17, 256, 1024, 4096})
+      require(prefill_max_workspace_bytes(&m, rows, 0) >= size_t(rows) * f.top_k * f.inter * sizeof(bf16),
+              "the carve holds the pass's top-k inputs in bf16");
   }
 }
 
@@ -5461,66 +5352,6 @@ void bound_pass_workspace() {
   require(bound_pass_rows(&sized, 1024, 4096) == 1024 && bound_pass_rows(&sized, 1024, 300) == 300 &&
               bound_pass_rows(&sized, 0, 4096) == 0,
           "the layout's rows, no wider than a pass of the sequence, none where it asks none");
-}
-
-// prefill_workspace_minimum's floor for NVFP4 experts whose inputs a prompt pass stages as bf16 rows of the whole pass
-// (moe_nvfp4=1, or the default 2 where moe_w4a4 does not run: every GPU but sm_120a), which the models' sizing does
-// not see: it quotes sm_120a's FP4 planes beside 256-row chunks (op_sizing::moe_stage_bytes).  Without it Inkling-2-Mini
-// prompts of 6K tokens and more were refused at the pass on an RTX 3090, 4090 and 4070 Ti ("carves ... of workspace,
-// past the ... its plan packed in the arena"), 5,760 bytes a row short.  A host-described layer of NVFP4 experts (no
-// device memory, no kernel) names its real carve past 16 rows under mode 1, none under mode 0, and under mode 2 none
-// exactly where moe_w4a4 runs.
-void prefill_floor_nvfp4_pass_stage() {
-  static const uint8_t planes[16] = {};
-  auto describe = [](flyx_bmodel& m) {
-    auto experts = [](int N) {
-      ExpertMat w;
-      w.n_experts = 8;
-      w.N = N;
-      w.q = planes;  // NVFP4 planes (row_needs: moe_nvfp4)
-      return w;
-    };
-    MoeBlock f;
-    f.hidden = 64;
-    f.inter = 256;
-    f.n_experts = 8;
-    f.top_k = 8;
-    f.gate_up = experts(2 * f.inter);
-    f.down = experts(f.hidden);
-    m.hidden = 64;
-    m.blocks = {f};
-    m.need = row_needs(&m);
-  };
-  auto floor_of = [](flyx_bmodel& m, int rows, int kind) {
-    uint64_t bytes = 12345;
-    require(prefill_workspace_minimum(&m, rows, 0, kind, &bytes) == 0, "the floor is quoted");
-    return bytes;
-  };
-  BackendOptions o0, o1, o2;
-  o0.kernels.moe_nvfp4 = 0;
-  o1.kernels.moe_nvfp4 = 1;
-  o2.kernels.moe_nvfp4 = 2;
-  flyx_bmodel chunks(o0), whole(o1), fp4(o2);
-  describe(chunks);
-  describe(whole);
-  describe(fp4);
-  require(whole.need.moe_nvfp4 && !whole.need.load_q8, "NVFP4 experts, no load-made staging");
-  for (const int w : {1, 16}) {
-    for (flyx_bmodel* m : {&chunks, &whole, &fp4})
-      require(floor_of(*m, w, FLYX_RES_STEP_LAYER) == 0, "16 rows or fewer are a round's: no floor");
-  }
-  for (const int w : {17, 256, 1024, 4096}) {
-    const uint64_t layer = floor_of(whole, w, FLYX_RES_STEP_LAYER);
-    require(layer == prefill_max_workspace_bytes(&whole, w, 0) && floor_of(whole, w, -1) == layer,
-            "moe_nvfp4=1: a layer step's floor is the real carve, any-kind the same");
-    require(layer >= uint64_t(w) * 8 * 256 * sizeof(bf16), "the carve holds the pass's top-k inputs in bf16");
-    for (const int kind : {FLYX_RES_STEP_EMBED, FLYX_RES_STEP_HEAD, FLYX_RES_STEP_DRAFTER_CONTEXT})
-      require(floor_of(whole, w, kind) == 0, "no hyper-connections, no drafter: the other step kinds name none");
-    require(floor_of(chunks, w, FLYX_RES_STEP_LAYER) == 0, "moe_nvfp4=0 keeps 256-row chunks: no floor");
-    require(floor_of(fp4, w, FLYX_RES_STEP_LAYER) ==
-                (moe_w4a4_supported() ? 0 : prefill_max_workspace_bytes(&fp4, w, 0)),
-            "moe_nvfp4=2: FP4 planes where moe_w4a4 runs (no floor), else mode 1's whole-pass bf16 (its carve)");
-  }
 }
 
 // stack_run_end: the matrices lin_stack packs from a stack's members.
@@ -5871,7 +5702,7 @@ BackendOptions resolved(const char* text, std::vector<std::pair<const char*, con
 // tuning candidates, refused in another, saying what gives them.
 void candidate_values() {
   for (const char* text : {"rows_attention=cores", "rows_attention_parts=1", "rows_attention_parts=3",
-                           "rows_attention_q=fp8", "sc_cluster=4", "attn_full_tiles=0", "qsa_union=f16",
+                           "rows_attention_q=fp8", "sc_cluster=4", "attn_full_tiles=0",
                            "index_prec=fp32", "index_prec=fp16"}) {
     BackendOptions o;
     std::string err;
@@ -5947,7 +5778,7 @@ void env_aliases() {
   for (const auto& [text, want] : {std::pair{"expert_path=auto", true}, std::pair{"expert_path=mapped", false},
                                    std::pair{"expert_path=hybrid", false}, std::pair{"expert_cache_cpu_share=0", false},
                                    std::pair{"expert_cache_cpu_share=500", false},
-                                   std::pair{"expert_cache=0", false}, std::pair{"moe_tables=0", false}}) {
+                                   std::pair{"expert_cache=0", false}}) {
     BackendOptions o;
     std::string err;
     require(parse_options(text, &o, &err), text);
@@ -5962,6 +5793,19 @@ void env_aliases() {
     std::string err;
     require(parse_options(text, &o, &err) == (want >= 0) && (want < 0 || o.expert_cache_cpu_share == want), text);
   }
+  // A value an option does not take is refused with those it does; a name of the same value reads back as the first
+  // one, and an option a load may set is described wherever it was given.
+  for (const auto& [text, why] :
+       {std::pair{"embed=disk", "embed takes auto, host or gpu, not \"disk\""},
+        std::pair{"graphs=2", "graphs takes 0 or 1, not \"2\""},
+        std::pair{"stage_blocks=0", "stage_blocks takes 1 or more"}, std::pair{"guess=16", "guess takes 0 to 15"}}) {
+    BackendOptions o;
+    std::string err;
+    require(!parse_options(text, &o, &err) && err == why, err.c_str());
+  }
+  require(describe(resolved("vision=cpu,qsa_host_store=0,pdl=0,moe_pairs_f16=0", {})) ==
+              "pdl=0,vision=host,moe_pairs_f16=0,qsa_host_store=exact",
+          "options are described by one name a value, and those given at their default too");
   // ple_unpinned names what a PLE table placed in host memory becomes where it finds no page-locked room; unset, the
   // open's placement decides (bind.cpp: read from its file under FLYX_PLE_AUTO, a copy under FLYX_PLE_HOST).
   require(BackendOptions{}.ple_unpinned == -1, "ple_unpinned left to the open's placement by default");
@@ -6104,12 +5948,13 @@ void env_aliases() {
       blocks[1].moe = kept;
       return exact;
     };
-    require(one([](auto& f) { f.act = FLYX_MOE_SITU; }) &&
+    require(one([](auto& f) { f.act = FLYX_MOE_SITU; }) && one([](auto& f) { f.act = FLYX_MOE_GELU_TANH; }) &&
                 one([](auto& f) { f.gate = f.up = f.gate_up, f.gate_up = -1; }),
-            "NVFP4 decode: bf16 rows of SiTU, and a gate and an up stored apart, take the exact SiTU");
-    require(!one([](auto& f) { f.act = FLYX_MOE_GELU_TANH; }) && !one([](auto& f) { f.down_b = 0; }) &&
+            "NVFP4 decode: bf16 rows of SiTU or GELU, and a gate and an up stored apart, take the exact activation");
+    require(!one([](auto& f) { f.act = FLYX_MOE_SWIGLU_OAI; }) && !one([](auto& f) { f.down_b = 0; }) &&
                 !one([](auto& f) { f.latent = 32; }),
-            "NVFP4 decode: bf16 rows the CPU does not compute (GELU, biases, latent experts) keep the fast one");
+            "NVFP4 decode: bf16 rows the CPU does not compute (the clamped SwiGLU, biases, latent experts) keep the "
+            "fast one");
     // Separate gate/up NVFP4 blocks (separate_gate_up = 1) resolve to the q8exact bundle and moe_pairs_f16=1 too.
     flyx_tensor_view sep_views[3] = {};
     flyx_weight sep_weights[3] = {};
@@ -6803,6 +6648,10 @@ void host_arena_hosted(const char* path) {
       const auto gm = model->generate_tree_manifest(mreq);
       auto man = gm.manifest;
       require(!man.objects.empty(), (label + ": non-empty manifest").c_str());
+      flyx::exec::StepWorkspaces workspaces;
+      workspaces.open(flyx::exec::StepWorkspaces::of_backend(api, m, model->prefill_program()));
+      std::string why;
+      require(workspaces.state(&man, &why), (label + ": " + why).c_str());
       auto wp = flyx::plan::floor_plan(man);
       wp.keep.assign(man.objects.size(), flyx::plan::Keep::resident);
       const auto wr = flyx::plan::walk(man, wp);
@@ -6933,6 +6782,7 @@ void host_arena_hosted(const char* path) {
   }
 }
 
+// The rates of the machine and of its CPU's kernels are kept under keys no live budget moves.
 void plan_facts_static_key_and_cache() {
   volatile int32_t live_cap = 8;
   BackendOptions o;
@@ -6941,18 +6791,15 @@ void plan_facts_static_key_and_cache() {
   o.cpu_brand = "test-cpu";
   const auto k_before = expert_path_machine(o);
   live_cap = 1;  // simulate live CoreLedger leases reducing *cpu_cap
-  const auto k_after = expert_path_machine(o);
-  require(k_before == k_after && !k_before.empty(),
+  require(!k_before.empty() && expert_path_machine(o) == k_before,
           "expert_path_machine must stay invariant when live *cpu_cap changes");
-  o.cpu_quota_milli = 1000;
-  const auto k_quota = expert_path_machine(o);
-  require(cpu_static_threads(8000) == 1 || k_quota != k_before,
-          "expert_path_machine tracks static cpu_quota_milli");
+  o.cpu_brand = "another-cpu";
+  require(expert_path_machine(o) != k_before, "expert_path_machine tells one CPU from another");
 }
 
 // An NVFP4 expert file's decode resolution (resolve_nvfp4_decode) beside a draft-only MTP MoE block of other blocks,
-// the NVFP4 expert repack (pack_expert_nvfp4), and the expert-path rates' machine keys under explicit thread counts.
-void nvfp4_experts_and_rates_keys() {
+// and the NVFP4 expert repack (pack_expert_nvfp4).
+void nvfp4_experts_and_repack() {
   constexpr int hidden = 256, inter = 256, e = 32;
   const size_t gu_bytes = size_t(e) * (2 * inter) * (hidden / 2 + hidden / 16);
   const size_t dn_bytes = size_t(e) * hidden * (inter / 2 + inter / 16);
@@ -7039,17 +6886,10 @@ void nvfp4_experts_and_rates_keys() {
     resolve_nvfp4_decode(gateless_desc, &gateless_bo);
     require(nvfp4_expert_file(gateless_desc) && gateless_bo.kernels.moe_nvfp4_rounds == kNvfp4RoundsQ8,
             "NVFP4 experts with no gate (relu^2) take the 8-bit rounds");
-    require(gateless_bo.kernels.moe_a4_half && !mtp_bo.kernels.moe_a4_half,
-            "FP4 inputs of half a stage: gateless experts' alone");
-    flyx_block gmblocks[3] = {gateless, mblocks[1], mblocks[2]};
-    flyx_model_desc gateless_mtp_desc = mtp_desc;
-    gateless_mtp_desc.blocks = gmblocks;
-    BackendOptions gateless_mtp_bo = resolved("", {});
-    resolve_nvfp4_decode(gateless_mtp_desc, &gateless_mtp_bo);
-    require(gateless_mtp_bo.kernels.moe_a4_half,
-            "gateless NVFP4 target + gated MTP MoE drafter keeps moe_a4_half (Gate 4)");
     gateless.moe.act = FLYX_MOE_GELU_TANH;
-    require(!nvfp4_expert_file(gateless_desc), "NVFP4 experts of another activation keep the tensor-core rounds");
+    require(nvfp4_expert_file(gateless_desc), "NVFP4 experts of GELU take the 8-bit rounds");
+    gateless.moe.down_b = 0;
+    require(!nvfp4_expert_file(gateless_desc), "NVFP4 experts with biases keep the tensor-core rounds");
   }
   // pack_expert_nvfp4's AVX2/SWAR path matches the scalar definition bit for bit, 0x7F -> 0 and 0xFF throwing.
   {
@@ -7087,22 +6927,6 @@ void nvfp4_experts_and_rates_keys() {
       threw = true;
     }
     require(threw, "pack_expert_nvfp4 throws on 0xFF scale");
-  }
-  // B3 / R2-L1: v4 rate probes and cache keys bound expert_threads to ColdPool's 64-thread cap, while the legacy v3
-  // machine identity preserves unclamped explicit counts so existing v3 plan calibrations remain matched.
-  {
-    const BackendOptions pool64 = resolved("expert_threads=64", {});
-    const BackendOptions pool128 = resolved("expert_threads=128", {});
-    const BackendOptions pool_huge = resolved("expert_threads=1000000", {});
-    require(expert_path_rates_key_for_test(pool64) == expert_path_rates_key_for_test(pool_huge),
-            "expert_threads is capped to ColdPool's 64-thread limit in rate probes");
-    require(expert_path_machine(pool64) == expert_path_machine(pool128),
-            "rate measurements share one identity at the worker limit");
-    const auto mx = expert_path_rates_key_for_test(pool64, 256, 512);
-    require(mx && mx != expert_path_rates_key_for_test(pool64, 256) &&
-                mx != expert_path_rates_key_for_test(pool64, 256, 768) &&
-                mx != expert_path_rates_key_for_test(pool64, 512, 256),
-            "MXFP4 cache worker rates are separate from NVFP4 and keyed on both projections");
   }
 }
 
@@ -7837,79 +7661,6 @@ void ddr_mapped_read_smoke() {
   cudaStreamDestroy(st);
 }
 
-// Worker-thread exceptions in expert_path_rates (best_pass) must be caught without calling std::terminate, leave the
-// failed rate zero, refrain from caching the incomplete probe, and allow a subsequent retry on the same machine key to
-// succeed.
-void probe_worker_exception_handling() {
-  int dev = 0;
-  cudaDeviceProp prop{};
-  if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return;
-
-  struct HookGuard {
-    ~HookGuard() { expert_path_probe_worker_hook_for_test(nullptr, nullptr); }
-  } hook_guard;
-
-  const auto tmp_dir = std::filesystem::temp_directory_path() / "flyx_probe_worker_exc_test";
-  std::error_code ec;
-  std::filesystem::remove_all(tmp_dir, ec);
-  std::filesystem::create_directories(tmp_dir, ec);
-  struct DirGuard {
-    std::filesystem::path p;
-    ~DirGuard() {
-      std::error_code e;
-      std::filesystem::remove_all(p, e);
-    }
-  } dir_guard{tmp_dir};
-
-  BackendOptions o;
-  o.expert_path_cache = tmp_dir.string();
-  o.expert_threads = 3;
-  o.expert_cpu_kernels = true;
-
-  // Fail on the first timed pass only if it runs on a worker that did the warmup. A fresh
-  // thread per pass would start with an empty packing buffer and never reach this fault.
-  std::atomic<bool> thrown{false};
-  auto hook_fn = [](int stage, int worker, void* ctx) {
-    if (stage != 0 || worker != 1) return;
-    thread_local int passes = 0;
-    if (++passes != 2) return;
-    static_cast<std::atomic<bool>*>(ctx)->store(true);
-    throw std::bad_alloc();
-  };
-  auto dir_empty = [&]() {
-    std::error_code e;
-    return std::filesystem::directory_iterator(tmp_dir, e) == std::filesystem::directory_iterator();
-  };
-
-  // Stage 0: best_pass worker 1 throws std::bad_alloc.
-  {
-    expert_path_probe_worker_hook_for_test(hook_fn, &thrown);
-    const char* src = nullptr;
-    const PathRates r = expert_path_rates(o, &src);
-    require(thrown.load(), "the timed pass reuses the warmup worker and propagates its failure");
-    require(src && std::string(src) == "measured", "stage 0 failure reports measured (not kept/cached)");
-    require(r.cpu_ggml == 0.0, "stage 0 worker exception zeros cpu_ggml");
-    require(dir_empty(), "stage 0 incomplete probe is not persisted to disk");
-  }
-
-  // Retry after clearing hook must re-probe cleanly and populate cache + kept map.
-  expert_path_probe_worker_hook_for_test(nullptr, nullptr);
-  {
-    const char* src = nullptr;
-    const PathRates r = expert_path_rates(o, &src);
-    require(src && std::string(src) == "measured", "retry after failed worker probes re-measures");
-    require(r.cpu_ggml > 0.0 && r.exact_q8 > 0.0 && r.exact_q8_gflops > 0.0,
-            "retry produces positive CPU, exact, and GFLOP/s rates");
-    if (prop.canMapHostMemory) {
-      require(r.link_mapped > 0.0, "retry produces positive mapped link rate");
-    }
-    require(!dir_empty(), "complete retry writes cache file to disk");
-    const char* src2 = nullptr;
-    (void)expert_path_rates(o, &src2);
-    require(src2 && std::string(src2) == "kept", "subsequent call hits kept cache after complete retry");
-  }
-}
-
 // fail_exception's probe hearing out of memory from both its waits for the device (WDDM answers it to every wait while
 // the machine's memory is short): no failed context, nothing latched, -1.  An error the context keeps (an illegal
 // address) still latches FLYX_ERR_DEVICE.  Before, a page copy refused while another process pinned 13 GiB latched the
@@ -7971,7 +7722,7 @@ void probe_fatal_cuda_error_routing() {
   for (int code : {int(cudaErrorInvalidAddressSpace), int(cudaErrorInvalidPc)}) {
     BackendOptions o;
     o.expert_path_cache = "none";
-    o.expert_threads = code == int(cudaErrorInvalidAddressSpace) ? 5 : 6;
+    o.cpu_brand = "probe_fatal_" + std::to_string(code);  // no rates kept of this machine
     expert_path_probe_cuda_error_for_test(code);
     bool caught_fatal = false;
     try {
@@ -8030,7 +7781,8 @@ void probe_fatal_cuda_error_routing() {
 
   const flyx_backend_api* api = flyx_backend_get_api();
   flyx_open_options opts{};
-  opts.options = "expert_path_cache=none,expert_threads=7";
+  opts.options = "expert_path_cache=none";
+  opts.cpu_brand = "probe_fatal_plan_facts";  // no rates kept of this machine
   flyx_bmodel* m = nullptr;
   require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open tiny skeleton model for plan_facts fatal test");
   struct CloseGuard {
@@ -8082,33 +7834,37 @@ void probe_capability_failure_is_not_kept() {
   const char* src1 = "";
   const PathRates r1 = expert_path_rates(o_cap, &src1);
   expert_path_probe_cap_error_for_test(0);
-  require(std::string(src1) == "measured" && r1.link > 0 && r1.cpu_ggml > 0,
+  require(std::string(src1) == "measured" && r1.link > 0 && r1.link_mapped > 0,
           "R2-M4: transient capability error still returns measured partial rates for the current decision");
   require(kept_files() == 0,
           "R2-M4: transient capability error must not persist rates to disk");
 
   const char* src2 = "";
   const PathRates r2 = expert_path_rates(o_cap, &src2);
-  require(std::string(src2) == "measured" && r2.link > 0 && r2.exact_q8 > 0 && r2.exact_q8_gflops > 0 &&
-              kept_files() == 1,
+  require(std::string(src2) == "measured" && r2.link > 0 && r2.link_mapped > 0 && kept_files() == 1,
           "R2-M4: retry after capability error remeasures (not kept) and persists the complete rates");
   const char* src3 = "";
   (void)expert_path_rates(o_cap, &src3);
   require(std::string(src3) == "kept", "R2-M4: complete measurement is kept in process cache");
 
   {
-    // The rates measured and the ones kept are identical.
+    // The rates measured and the ones kept are identical: the link's, and each CPU kernel's under a name of its own.
     BackendOptions o_rates{};
     o_rates.expert_path_cache = dir.string();
     o_rates.cpu_brand = "pr3_rates_consistency_unique";
-    const char* s_cold = "";
+    const char *s_cold = "", *s_warm = "";
     const PathRates cold = expert_path_rates(o_rates, &s_cold);
-    const char* s_warm = "";
     const PathRates warm = expert_path_rates(o_rates, &s_warm);
-    require(std::string(s_cold) == "measured" && std::string(s_warm) == "kept" && cold.exact_q8 > 0 &&
-                warm.exact_q8 == cold.exact_q8 && warm.link_mapped == cold.link_mapped &&
-                warm.exact_q8_gflops == cold.exact_q8_gflops,
+    require(std::string(s_cold) == "measured" && std::string(s_warm) == "kept" && cold.link > 0 &&
+                warm.link == cold.link && warm.link_mapped == cold.link_mapped,
             "the process's kept rates are the ones it measured");
+    for (const int dtype : {int(FLYX_DT_GGML_Q8_0), int(FLYX_DT_GGML_IQ3_XXS)}) {
+      const Q4KPanelRates first = cached_cold_rates(o_rates, dtype, &s_cold);
+      const Q4KPanelRates again = cached_cold_rates(o_rates, dtype, &s_warm);
+      require(std::string(s_cold) == "measured" && std::string(s_warm) == "kept" && first.bw_gbs > 0 &&
+                  first.gflops > 0 && again.bw_gbs == first.bw_gbs && again.gflops == first.gflops,
+              "each expert format's CPU kernel is timed once, on its own");
+    }
   }
 }
 
@@ -8212,7 +7968,7 @@ void explicit_program_order_overrides_option() {
   layered.order = FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
   layered.sub_rows = 48;
   uint64_t workspace = 0, carried = 0;
-  require(api->prefill_workspace(m, &layered, &workspace, &carried) == 0 &&
+  require(api->prefill_carried_workspace(m, &layered, &workspace, &carried) == 0 &&
               carried == sizeof(int) + H * sizeof(float),
           "the exact quote includes all carried row fields");
   for (int temporary : {0, 1}) {
@@ -8220,14 +7976,13 @@ void explicit_program_order_overrides_option() {
     flyx_plan* other = nullptr;
     require(api->lower(m, &layered, &other) == 0 && other != nullptr,
             "lower the requested layer-major layout on an all-resident model");
-    // Class 1 split: owned layer-major buffers hold only the carried rows (granule-rounded); per-step
-    // temporaries map on demand from the PagedRuntime workspace pool, so owned < the full workspace quote.
+    // The plan's own buffers are the carried rows (granule-rounded), as quoted; its steps' temporaries map on demand.
     const size_t carried_owned = prefill_carried_bytes(m, 128, other->owned_layer_major, nullptr);
     const size_t held_expected =
         (carried_owned + vmm_granularity() - 1) / vmm_granularity() * vmm_granularity();
     require(other->owned_layer_major.sub_rows == 48 && other->owned_layer_major.params &&
-                other->owned_prefill_bytes == held_expected && held_expected < workspace,
-            "both owned and temporary layer-major buffers match their exact quote (owned = carried only)");
+                other->owned_prefill_bytes == held_expected && held_expected == workspace,
+            "both owned and temporary layer-major buffers are the quoted carried bytes");
     require(!m->prefill_lm_active, "lowering an independent plan leaves the shared pass-by-pass layout alone");
     api->plan_free(other);
   }
@@ -8395,6 +8150,9 @@ void capture_only_seq_not_in_active_seqs() {
 // expert_into allocates no plane (the model's device and host bytes stay 0); it refuses MXFP4 with MXFP8 inputs, a
 // destination of other strides, and weights expert_mat uploaded already.
 void expert_group_delivery() {
+  using test::expert_destinations;
+  using test::ExpertDestinations;
+  using test::ExpertGroupBase;
   struct WeightSpec {
     const char* name;
     int dtype;
@@ -8403,7 +8161,7 @@ void expert_group_delivery() {
   };
   struct ProjSpec {
     std::vector<int> ws;
-    GroupProjection role;
+    ExpertDestination ExpertDestinations::*role;
   };
   uint32_t h = 2166136261u;
   auto next = [&] { return h = h * 1664525u + 1013904223u; };
@@ -8480,7 +8238,9 @@ void expert_group_delivery() {
     const Planes* up = nullptr;
     const Planes* dn = nullptr;
     for (size_t j = 0; j < projs.size(); ++j)
-      (projs[j].role == GroupProjection::gate_up ? gu : projs[j].role == GroupProjection::up ? up : dn) = &ref[j];
+      (projs[j].role == &ExpertDestinations::gate_up ? gu
+       : projs[j].role == &ExpertDestinations::up    ? up
+                                                     : dn) = &ref[j];
     require(gu && dn, "a layer of gate|up (or gate) and down");
     const PagedProjectionBytes* up_bytes = up ? &up->bytes : nullptr;
     // The group objects: expected bytes as copy_group_to_host lays them, and the objects expert_into fills (odd groups
@@ -8493,18 +8253,18 @@ void expert_group_delivery() {
       const int first = int(g * G), count = int(std::min(G, E - g * G));
       const PagedGroupOffsets o = paged_group_offsets(count, gu->bytes, up_bytes, dn->bytes);
       expected[g].assign(o.bytes, 0xA5);
-      auto lay = [&](const Planes& p, size_t data_off, size_t scales_off, size_t rs_off) {
-        std::memcpy(expected[g].data() + data_off, p.data.data() + size_t(first) * p.bytes.data,
+      auto lay = [&](const Planes& p, const PagedPlaneOffsets& at) {
+        std::memcpy(expected[g].data() + at.data, p.data.data() + size_t(first) * p.bytes.data,
                     size_t(count) * p.bytes.data);
         if (p.bytes.scales)
-          std::memcpy(expected[g].data() + scales_off, p.scales.data() + size_t(first) * p.bytes.scales,
+          std::memcpy(expected[g].data() + at.scales, p.scales.data() + size_t(first) * p.bytes.scales,
                       size_t(count) * p.bytes.scales);
         if (o.has_rs && p.bytes.rs)
-          std::memcpy(expected[g].data() + rs_off, p.rs.data() + first, size_t(count) * sizeof(float));
+          std::memcpy(expected[g].data() + at.rs, p.rs.data() + first, size_t(count) * sizeof(float));
       };
-      lay(*gu, o.gu_data, o.gu_scales, o.gu_rs);
-      if (up) lay(*up, o.up_data, o.up_scales, o.up_rs);
-      lay(*dn, o.dn_data, o.dn_scales, o.dn_rs);
+      lay(*gu, o.gu);
+      if (up) lay(*up, o.up);
+      lay(*dn, o.dn);
       if (g % 2) {
         CK(cudaMalloc(&device[g], o.bytes));
         CK(cudaMemset(device[g], 0xA5, o.bytes));
@@ -8520,11 +8280,11 @@ void expert_group_delivery() {
     WeightLoader loader(&m, d);
     std::vector<std::pair<const uint8_t*, uint64_t>> ahead;
     if (core_reads) {
-      for (const ProjSpec& p : projs) loader.expert_ahead(p.ws, int(E), false);
+      for (const ProjSpec& p : projs) loader.expert_ahead(p.ws);
       ahead = fake.begun;
     }
-    for (const ProjSpec& p : projs)
-      loader.expert_into(p.ws, expert_group_destination(int(E), int(G), bases, gu->bytes, up_bytes, dn->bytes, p.role));
+    const ExpertDestinations dest = expert_destinations(int(E), int(G), bases, gu->bytes, up_bytes, dn->bytes);
+    for (const ProjSpec& p : projs) loader.expert_into(p.ws, dest.*p.role);
     require(m.bytes == 0 && m.host_bytes == 0, (std::string(what) + ": expert_into allocates no plane").c_str());
     loader.finish();
     bool same = true;
@@ -8557,45 +8317,45 @@ void expert_group_delivery() {
 
   run("Q4_K experts with a scale an expert, 6 in groups of 4", 6, 4,
       {{"gate_up", FLYX_DT_GGML_Q4_K, 40, 512, true}, {"down", FLYX_DT_GGML_Q4_K, 24, 256, true}},
-      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, false);
+      {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::down}}, false);
   run("IQ4_XS experts, 5 in groups of 2", 5, 2,
       {{"gate_up", FLYX_DT_GGML_IQ4_XS, 24, 256, false}, {"down", FLYX_DT_GGML_IQ4_XS, 16, 512, false}},
-      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, true);
+      {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::down}}, true);
   run("GGML NVFP4 experts, 7 in groups of 3 (down without a scale tensor)", 7, 3,
       {{"gate_up", FLYX_DT_GGML_NVFP4, 32, 128, true}, {"down", FLYX_DT_GGML_NVFP4, 16, 192, false}},
-      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, true);
+      {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::down}}, true);
   run("Q4_K gate and up stacked expert by expert, 5 in groups of 2", 5, 2,
       {{"gate", FLYX_DT_GGML_Q4_K, 16, 256, false},
        {"up", FLYX_DT_GGML_Q4_K, 16, 256, false},
        {"down", FLYX_DT_GGML_Q4_K, 24, 256, false}},
-      {{{0, 1}, GroupProjection::gate_up}, {{2}, GroupProjection::down}}, true);
+      {{{0, 1}, &ExpertDestinations::gate_up}, {{2}, &ExpertDestinations::down}}, true);
   run("NVFP4 gate, up and down stored apart, 9 in groups of 4", 9, 4,
       {{"gate", FLYX_DT_GGML_NVFP4, 24, 128, true},
        {"up", FLYX_DT_GGML_NVFP4, 24, 128, true},
        {"down", FLYX_DT_GGML_NVFP4, 16, 256, true}},
-      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::up}, {{2}, GroupProjection::down}}, true);
+      {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::up}, {{2}, &ExpertDestinations::down}}, true);
   // 16 x 2048 rows of 2304 payload and 192 scale bytes: about 2.3 staging slots, chunks ending inside groups.
   run("Q4_K experts over two staging slots, 16 in groups of 6", 16, 6,
       {{"gate_up", FLYX_DT_GGML_Q4_K, 2048, 4096, true}, {"down", FLYX_DT_GGML_Q4_K, 64, 256, false}},
-      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, true);
+      {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::down}}, true);
   run("BF16 experts with a scale an expert, 6 in groups of 4", 6, 4,
       {{"gate_up", FLYX_DT_BF16, 40, 136, true}, {"down", FLYX_DT_BF16, 24, 72, false}},
-      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, true);
+      {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::down}}, true);
   run("F32 gate|up beside an F16 down, one a group", 5, 1,
       {{"gate_up", FLYX_DT_F32, 24, 128, false}, {"down", FLYX_DT_F16, 16, 96, true}},
-      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, true);
+      {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::down}}, true);
   run("BF16 gate and up stacked expert by expert beside an NVFP4 down, 7 in groups of 3", 7, 3,
       {{"gate", FLYX_DT_BF16, 16, 128, false},
        {"up", FLYX_DT_BF16, 16, 128, false},
        {"down", FLYX_DT_GGML_NVFP4, 24, 128, false}},
-      {{{0, 1}, GroupProjection::gate_up}, {{2}, GroupProjection::down}}, true);
+      {{{0, 1}, &ExpertDestinations::gate_up}, {{2}, &ExpertDestinations::down}}, true);
   run("F32 gate, up and down stored apart, 9 in groups of 4", 9, 4,
       {{"gate", FLYX_DT_F32, 24, 64, true}, {"up", FLYX_DT_F32, 24, 64, true}, {"down", FLYX_DT_F32, 16, 96, true}},
-      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::up}, {{2}, GroupProjection::down}}, false);
+      {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::up}, {{2}, &ExpertDestinations::down}}, false);
   // 16 x 512 rows of 8,192 payload bytes, of 16,384 in the file: a chunk is as many rows as one read holds.
   run("F32 experts over staging slots, 16 in groups of 6", 16, 6,
       {{"gate_up", FLYX_DT_F32, 512, 4096, true}, {"down", FLYX_DT_BF16, 64, 256, false}},
-      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, true);
+      {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::down}}, true);
 
   // Refusals: MXFP4 with MXFP8 inputs, other strides (of blocks and of bf16 rows), weights expert_mat uploaded.
   {
@@ -8676,9 +8436,8 @@ int main(int argc, char** argv) {
       decode_once_quote_dry_sizing();
       pass_gather_layer_rule();
       pass_count_wait_rule();
-      prefill_floor_staging();
+      prefill_steps_state_their_carves();
       bound_pass_workspace();
-      prefill_floor_nvfp4_pass_stage();
       stack_runs();
       generic_prefill_moe_overlay();
       generic_prefill_hc_ple_slots();
@@ -8707,8 +8466,7 @@ int main(int argc, char** argv) {
     copy_layout();
     experts_without_cpu_path();
     new_kinds_in_descriptor_checks();
-    mlp_body_stages();
-    pool_vmm_buf_lifecycle();
+    pool_buf_lifecycle();
     expert_staging();
     expert_group_delivery();
     mxfp4_pass_limits();
@@ -8718,13 +8476,14 @@ int main(int argc, char** argv) {
     mxfp4_pass_needs();
     expert_format_without_address();
     moe_stage_views();
-    latent_mxfp4_stage_bounded();
+    latent_mxfp4_pairs();
     generic_prefill_moe_overlay();
     generic_prefill_hc_ple_slots();
     layer_major_carried_enclosing_rows();
     residual_query_extent();
     scratch_planes();
     scratch_group_room();
+    scratch_round_columns();
     tuning_ahead_blocks();
     tuning_resolved();
     tuning_attn_far();
@@ -8757,13 +8516,13 @@ int main(int argc, char** argv) {
     batched_attention();
     staging_width();
     staging_file_ranges();
+    row_sources();
     decode_once_workspace_conditional();
     decode_once_quote_dry_sizing();
     pass_gather_layer_rule();
     pass_count_wait_rule();
-    prefill_floor_staging();
+    prefill_steps_state_their_carves();
     bound_pass_workspace();
-    prefill_floor_nvfp4_pass_stage();
     stack_runs();
     memory_granularity();
     strata_scratch_rows();
@@ -8795,9 +8554,8 @@ int main(int argc, char** argv) {
     candidate_values();
     env_aliases();
     plan_facts_static_key_and_cache();
-    nvfp4_experts_and_rates_keys();
+    nvfp4_experts_and_repack();
     ddr_mapped_read_smoke();
-    probe_worker_exception_handling();
     probe_fatal_cuda_error_routing();
     probe_out_of_memory();
     probe_device_state_lost();

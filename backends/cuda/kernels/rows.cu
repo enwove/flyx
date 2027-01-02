@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Row-wise kernels: RMS norm, embedding, round rows, SwiGLU, residual add.
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -601,29 +602,20 @@ __device__ __forceinline__ void reduce_sm_packed(const float (&sm)[RT][8][64], i
   }
 }
 
-// One row's pair i, i + 1 (plain SwiGLU / GeGLU / RELU2 without adapters).
-__device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const Out& o, int ld_out, int row, int i,
-                                           int act, bool exact, float limit) {
-  const float* r = gu + size_t(row) * ld;
-  const bool gated = act != FLYX_MOE_RELU2;  // RELU2: rows of I values, no second half to read
-  if (i + 1 >= I) {
-    const float g = r[i], u = gated ? r[I + i] : 0.f;
-    put<true>(o, size_t(row) * ld_out + i, size_t(row) * I + i,
-              gated ? eval_glu_act(act, exact, g, u) : relu2(g, limit));
-    return;
-  }
-  float g0, g1, u0, u1;
-  if (!gated) {
-    g0 = r[i], g1 = r[i + 1], u0 = u1 = 0.f;
-  } else if (((reinterpret_cast<uintptr_t>(r + i) | reinterpret_cast<uintptr_t>(r + I + i)) & 7) == 0) {
+// Gate's and up's values i, i + 1 of the row r (gate's I values, then up's).
+__device__ __forceinline__ void glu_pair(const float* r, int I, int i, float& g0, float& g1, float& u0, float& u1) {
+  if (((reinterpret_cast<uintptr_t>(r + i) | reinterpret_cast<uintptr_t>(r + I + i)) & 7) == 0) {
     const float2 gv = *reinterpret_cast<const float2*>(r + i);
     const float2 uv = *reinterpret_cast<const float2*>(r + I + i);
     g0 = gv.x, g1 = gv.y, u0 = uv.x, u1 = uv.y;
   } else {
     g0 = r[i], g1 = r[i + 1], u0 = r[I + i], u1 = r[I + i + 1];
   }
-  const float a = gated ? eval_glu_act(act, exact, g0, u0) : relu2(g0, limit);
-  const float b = gated ? eval_glu_act(act, exact, g1, u1) : relu2(g1, limit);
+}
+
+// Values i, i + 1 of a row of I, in the form o asks for.  8-bit rows (I % 64 == 0): every lane of the warp calls it,
+// with 64 consecutive values.
+__device__ __forceinline__ void put_pair(const Out& o, int row, int I, int ld_out, int i, float a, float b) {
   if (o.also && !o.q8) {  // (put_q8_pairs writes its own)
     o.also[size_t(row) * I + i] = a;
     o.also[size_t(row) * I + i + 1] = b;
@@ -644,6 +636,28 @@ __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const
     o.y[size_t(row) * ld_out + i] = a;
     o.y[size_t(row) * ld_out + i + 1] = b;
   }
+}
+
+// One row's pair i, i + 1 (plain SwiGLU / GeGLU / RELU2 without adapters).
+__device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const Out& o, int ld_out, int row, int i,
+                                           int act, bool exact, float limit) {
+  const float* r = gu + size_t(row) * ld;
+  const bool gated = act != FLYX_MOE_RELU2;  // RELU2: rows of I values, no second half to read
+  if (i + 1 >= I) {
+    const float g = r[i], u = gated ? r[I + i] : 0.f;
+    put<true>(o, size_t(row) * ld_out + i, size_t(row) * I + i,
+              gated ? eval_glu_act(act, exact, g, u) : relu2(g, limit));
+    return;
+  }
+  float g0, g1, u0, u1;
+  if (!gated) {
+    g0 = r[i], g1 = r[i + 1], u0 = u1 = 0.f;
+  } else {
+    glu_pair(r, I, i, g0, g1, u0, u1);
+  }
+  const float a = gated ? eval_glu_act(act, exact, g0, u0) : relu2(g0, limit);
+  const float b = gated ? eval_glu_act(act, exact, g1, u1) : relu2(g1, limit);
+  put_pair(o, row, I, ld_out, i, a, b);
 }
 
 // grid (rows, pairs / 256); block 256: plain SwiGLU / GeGLU / RELU2 fallback (unaligned or I % 4 != 0).
@@ -710,18 +724,8 @@ __global__ void __launch_bounds__(128)
       u0[r] = rr[I + i];
       g1[r] = 0.f;
       u1[r] = 0.f;
-    } else if (((reinterpret_cast<uintptr_t>(rr + i) | reinterpret_cast<uintptr_t>(rr + I + i)) & 7) == 0) {
-      const float2 gv = *reinterpret_cast<const float2*>(rr + i);
-      const float2 uv = *reinterpret_cast<const float2*>(rr + I + i);
-      g0[r] = gv.x;
-      g1[r] = gv.y;
-      u0[r] = uv.x;
-      u1[r] = uv.y;
     } else {
-      g0[r] = rr[i];
-      g1[r] = rr[i + 1];
-      u0[r] = rr[I + i];
-      u1[r] = rr[I + i + 1];
+      glu_pair(rr, I, i, g0[r], g1[r], u0[r], u1[r]);
     }
   }
   adapt_pair<MAX_G, RT>(lg, g_gate, g_up, r0, nr, i, two, g0, g1, u0, u1);
@@ -735,26 +739,7 @@ __global__ void __launch_bounds__(128)
     }
     const float a = eval_glu_act(act, exact, g0[r], u0[r]);
     const float b = eval_glu_act(act, exact, g1[r], u1[r]);
-    if (o.also && !o.q8) {
-      o.also[size_t(row) * I + i] = a;
-      o.also[size_t(row) * I + i + 1] = b;
-    }
-    if (o.q8) {
-      put_q8_pairs<true>(o, row, i >> 6, a, b);
-    } else if (o.mid) {
-      uint32_t h, m, l;
-      split3(a, b, &h, &m, &l);
-      *reinterpret_cast<uint32_t*>(o.hi + size_t(row) * I + i) = h;
-      *reinterpret_cast<uint32_t*>(o.mid + size_t(row) * I + i) = m;
-      *reinterpret_cast<uint32_t*>(o.lo + size_t(row) * I + i) = l;
-    } else if (o.f32) {
-      *reinterpret_cast<float2*>(o.f32 + size_t(row) * I + i) = make_float2(a, b);
-    } else if (o.hi) {
-      *reinterpret_cast<uint32_t*>(o.hi + size_t(row) * I + i) = pack_bf16(a, b);
-    } else {
-      o.y[size_t(row) * ld_out + i] = a;
-      o.y[size_t(row) * ld_out + i + 1] = b;
-    }
+    put_pair(o, row, I, ld_out, i, a, b);
   }
 }
 
@@ -813,18 +798,8 @@ __global__ void __launch_bounds__(256)
     u0 = rr[I + i];
     g1 = 0.f;
     u1 = 0.f;
-  } else if (((reinterpret_cast<uintptr_t>(rr + i) | reinterpret_cast<uintptr_t>(rr + I + i)) & 7) == 0) {
-    const float2 gv = *reinterpret_cast<const float2*>(rr + i);
-    const float2 uv = *reinterpret_cast<const float2*>(rr + I + i);
-    g0 = gv.x;
-    g1 = gv.y;
-    u0 = uv.x;
-    u1 = uv.y;
   } else {
-    g0 = rr[i];
-    g1 = rr[i + 1];
-    u0 = rr[I + i];
-    u1 = rr[I + i + 1];
+    glu_pair(rr, I, i, g0, g1, u0, u1);
   }
   if (has_gate) {
     g0 = __fadd_rn(g0, dg0);
@@ -840,26 +815,7 @@ __global__ void __launch_bounds__(256)
   }
   const float a = eval_glu_act(act, exact, g0, u0);
   const float b = eval_glu_act(act, exact, g1, u1);
-  if (o.also && !o.q8) {
-    o.also[size_t(row) * I + i] = a;
-    o.also[size_t(row) * I + i + 1] = b;
-  }
-  if (o.q8) {
-    put_q8_pairs<true>(o, row, blk, a, b);
-  } else if (o.mid) {
-    uint32_t h, m, l;
-    split3(a, b, &h, &m, &l);
-    *reinterpret_cast<uint32_t*>(o.hi + size_t(row) * I + i) = h;
-    *reinterpret_cast<uint32_t*>(o.mid + size_t(row) * I + i) = m;
-    *reinterpret_cast<uint32_t*>(o.lo + size_t(row) * I + i) = l;
-  } else if (o.f32) {
-    *reinterpret_cast<float2*>(o.f32 + size_t(row) * I + i) = make_float2(a, b);
-  } else if (o.hi) {
-    *reinterpret_cast<uint32_t*>(o.hi + size_t(row) * I + i) = pack_bf16(a, b);
-  } else {
-    o.y[size_t(row) * ld_out + i] = a;
-    o.y[size_t(row) * ld_out + i + 1] = b;
-  }
+  put_pair(o, row, I, ld_out, i, a, b);
 }
 
 // swiglu_row's RELU2 values and rows (the same bits) for I % 4 == 0 and rows aligned in fours: up's rows of I values
@@ -2037,13 +1993,15 @@ void kv_drain_pageable(const PageDrainLayer* layers, int n_layers, const DevPara
 
 namespace {
 constexpr int kRingEntryWords = int(sizeof(flyx_round_result) / sizeof(uint32_t));
-static_assert(sizeof(flyx_round_result) % sizeof(uint32_t) == 0, "a ring entry is copied in 32-bit words");
+constexpr int kPayloadWords = int(offsetof(flyx_round_result, completed_ns) / sizeof(uint32_t));
+static_assert(kPayloadWords * sizeof(uint32_t) + sizeof(uint64_t) == sizeof(flyx_round_result));
 
 // The pass's own entry only (new_entry wrote it at P->seq_no): the one before it, which the host may be reading while
 // this pass runs (two in flight), is left alone.
 __global__ void k_ring_publish(const DevParams* P, const uint32_t* __restrict__ ring, uint32_t* host) {
   const size_t at = size_t(P->seq_no % kRing) * kRingEntryWords;
-  for (int i = threadIdx.x; i < kRingEntryWords; i += blockDim.x) host[at + i] = ring[at + i];
+  for (int i = threadIdx.x; i < kPayloadWords; i += blockDim.x) host[at + i] = ring[at + i];
+  if (threadIdx.x == 0) reinterpret_cast<flyx_round_result*>(host + at)->completed_ns = global_ns();
   __threadfence_system();  // the host reads the mirror once the pass's event has fired
 }
 }  // namespace

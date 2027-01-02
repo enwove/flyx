@@ -21,22 +21,13 @@ namespace {
 void upload_expert_bases_async(ExpertLayer& el, const std::vector<const uint8_t*>& bases, cudaStream_t stream) {
   const int n_groups = int(el.groups.size());
   if (n_groups <= 0 || !el.dev_bases) return;
-  write_paged_ptr_table(el.dev_bases, bases.data(), n_groups, stream);
+  write_paged_ptr_table(el.dev_bases.get(), bases.data(), n_groups, stream);
 }
 
 void apply_expert_bases(flyx_bmodel* m, ExpertLayer& el, const std::vector<const uint8_t*>& bases,
                         cudaStream_t stream) {
-  const int n_groups = int(el.groups.size());
-  for (int blk : el.moe_blocks) {
-    auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
-    for (int gi = 0; gi < n_groups && gi < int(moe.paged_groups.size()); ++gi) {
-      const auto& ge = el.groups[size_t(gi)];
-      auto& pg = moe.paged_groups[size_t(gi)];
-      uint8_t* base = const_cast<uint8_t*>(bases[size_t(gi)]);
-      bind_paged_group_mats(pg, ge.layout, base, ge.count);
-    }
-    bind_paged_layer_mats(moe, el.n_experts);
-  }
+  for (int blk : el.moe_blocks)
+    el.layout.bind(std::get<MoeBlock>(m->blocks[size_t(blk)]), const_cast<uint8_t*>(bases.front()), el.n_experts);
   upload_expert_bases_async(el, bases, stream);
   el.last_bases = bases;
 }
@@ -47,7 +38,7 @@ uint8_t* resolve_step_weight_base(const PagedRuntime& rt, const ObjectTable& tbl
   if (rec.is_arena_bound()) {
     return tbl.current_device_ptr(tid, 0, packed_bytes);
   }
-  if (is_object_resident(rt, tid) || rec.mapped_bytes > 0) {
+  if (is_object_resident(rt, tid) || rec.mapped_bytes() > 0) {
     return tbl.current_device_base_ptr(tid);
   }
   return host_gpu_accessible ? rec.host_ptr() : rec.fixed_device_ptr();
@@ -70,7 +61,7 @@ void bind_for_reader(DenseObject& obj, const PagedRuntime& rt, const ObjectTable
   const auto& rec = tbl.get(obj.tid);
   const bool gpu_acc = dense_gpu_accessible(obj, rec, from_test);
   const bool readable = rec.is_arena_bound() || is_object_resident(rt, obj.tid) ||
-                        rec.mapped_bytes >= obj.packed_bytes || (gpu_acc && rec.host_ptr() != nullptr);
+                        rec.mapped_bytes() >= obj.packed_bytes || (gpu_acc && rec.host_ptr() != nullptr);
   if (!readable) {
     throw std::logic_error("paged weights: " + std::string(reader) + " reads " + what + " '" + rec.name +
                            "' at a step where the plan neither holds it on the device nor in GPU-readable pinned "
@@ -223,33 +214,26 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
       ge.count = ed.group_counts[size_t(gi)];
       ge.packed_bytes = ed.group_packed_bytes[size_t(gi)];
       ge.slab_bytes = ge.packed_bytes;
-      ge.layout.gu_template.q = reinterpret_cast<uint8_t*>(1);  // legacy template binds its q plane
-      ge.layout.dn_template.q = reinterpret_cast<uint8_t*>(1);
-      ge.layout.gu_data_off = 0;
-      ge.layout.dn_data_off = ge.packed_bytes / 2;
-      if (ed.separate_up) {
-        ge.layout.separate = true;
-        ge.layout.up_template.q = reinterpret_cast<uint8_t*>(1);
-        ge.layout.up_data_off = ge.packed_bytes / 4;
-      }
       total_e += ge.count;
     }
     el.n_experts = total_e;
     el.group_experts = n_groups > 0 ? el.groups[0].count : 0;
+    PagedGroupLayout& lo = el.layout;
+    lo.bytes = n_groups > 0 ? el.groups[0].packed_bytes : 0;
+    lo.gate_up.format.planes.q = lo.down.format.planes.q = true;
+    lo.down.at.data_off = lo.bytes / 2;
+    lo.separate = lo.up.format.planes.q = ed.separate_up;
+    if (ed.separate_up) lo.up.at.data_off = lo.bytes / 4;
 
-    CK(cuda_alloc_device(&el.dev_bases, size_t(n_groups) * sizeof(const uint8_t*)));
+    el.dev_bases = device_table<const uint8_t*>(size_t(n_groups));
     el.baseline_bases.resize(size_t(n_groups), nullptr);
     for (int gi = 0; gi < n_groups; ++gi) {
       el.baseline_bases[size_t(gi)] = tbl.get(el.groups[size_t(gi)].tid).fixed_device_ptr();
     }
     if (ed.moe_block_index >= 0) {
       auto& moe = std::get<MoeBlock>(m->blocks[size_t(ed.moe_block_index)]);
-      moe.paged_group_bases_dev = el.dev_bases;
-      moe.paged_groups.resize(size_t(n_groups));
-      for (int gi = 0; gi < n_groups; ++gi) {
-        moe.paged_groups[size_t(gi)].first_expert = el.groups[size_t(gi)].first_expert;
-        moe.paged_groups[size_t(gi)].count = el.groups[size_t(gi)].count;
-      }
+      moe.paged_group_bases_dev = el.dev_bases.get();
+      moe.paged_group_experts = el.group_experts;
     }
     (void)lanes.h2d([&](cudaStream_t lane) { apply_expert_bases(m, el, el.baseline_bases, lane); });
     lanes.sync(FenceStream::kH2DCritical);
@@ -257,7 +241,6 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
     st.expert_layers.push_back(std::move(el));
   }
   st.migrated = true;
-  m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
 }
 
 }  // namespace flyx::cuda::paged

@@ -38,6 +38,7 @@
 #include <cstdint>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/int8_tile.cuh"
 #include "backends/cuda/kernels/gemm_internal.h"
 #include "backends/cuda/kernels/launchers/types.cuh"
 
@@ -61,6 +62,23 @@ constexpr size_t kSmemOfTwo = 49 * 1024;
 __device__ __forceinline__ uint32_t ld32(const uint8_t* p) { return *reinterpret_cast<const uint32_t*>(p); }
 __device__ __forceinline__ uint2 ld64(const uint8_t* p) { return *reinterpret_cast<const uint2*>(p); }
 __device__ __forceinline__ uint4 ld128(const uint8_t* p) { return *reinterpret_cast<const uint4*>(p); }
+// The same where a warp reads a few bytes of several columns at a time and the bytes beside them with its next loads
+// (a type's `load`): the first has the L2 fetch the whole line, one read of the GPU's memory instead of several.
+__device__ __forceinline__ uint32_t line32(const uint8_t* p) {
+  uint32_t v;
+  asm volatile("ld.global.L2::128B.u32 %0, [%1];" : "=r"(v) : "l"(p));
+  return v;
+}
+__device__ __forceinline__ uint2 line64(const uint8_t* p) {
+  uint2 v;
+  asm volatile("ld.global.L2::128B.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+  return v;
+}
+__device__ __forceinline__ uint4 line128(const uint8_t* p) {
+  uint4 v;
+  asm volatile("ld.global.L2::128B.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+  return v;
+}
 __device__ __forceinline__ void put(uint32_t* w, uint2 v) { w[0] = v.x, w[1] = v.y; }
 __device__ __forceinline__ void put(uint32_t* w, uint4 v) { w[0] = v.x, w[1] = v.y, w[2] = v.z, w[3] = v.w; }
 
@@ -127,20 +145,6 @@ __device__ __forceinline__ void mma_f16(float* c, const uint32_t* a, const uint3
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
-// D (+)= A B on mma.m16n8k32 and m16n8k16: int8 inputs, int32 sums (exact).
-__device__ __forceinline__ void mma_s8_k32(int* c, const uint32_t* a, const uint32_t* b) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-}
-// D = A B on mma.m16n8k32 from zero (the sums alone, no accumulator to set first): int8 inputs, int32 sums.
-__device__ __forceinline__ void mma_s8_k32_zero(int* d, const uint32_t* a, const uint32_t* b) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
-      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(0));
-}
 // Integer sums of 8-bit products start from the bits of 1.5 * 2^23: what is added to them is then a float32's
 // integer part (|sum| < 2^22), read back with one exact subtraction.  From sm_86 on a sum from zero is converted
 // instead (I2FP, at the FMA pipe's rate there; sm_80's I2F runs at a quarter): the same float, exactly, since
@@ -171,6 +175,17 @@ __device__ __forceinline__ void mma_s8_k16(int* c, uint32_t a0, uint32_t a1, uin
   asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
                : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                : "r"(a0), "r"(a1), "r"(b));
+}
+// mma_s8_k32_sums of one m16n8k16 product.
+__device__ __forceinline__ void mma_s8_k16_sums(int* d, const uint32_t* a, uint32_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
+               : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+               : "r"(a[0]), "r"(a[1]), "r"(b), "r"(0));
+#else
+  d[0] = d[1] = d[2] = d[3] = kMagicBits;
+  mma_s8_k16(d, a[0], a[1], b);
+#endif
 }
 
 // Empty placeholder for block types whose Q8 decode (codes / unit_codes) needs no shared-memory table.
@@ -380,7 +395,7 @@ struct Nibbles32 {
   int shift;
 };
 __device__ __forceinline__ Nibbles32 nibbles32(const uint8_t* qs, int t) {
-  const uint2 q = ld64(qs + 8 * (t & 1));
+  const uint2 q = line64(qs + 8 * (t & 1));
   return {{q.x, q.y}, 4 * (t >> 1)};
 }
 // Its 8 codes through a table of pairs (a byte of two codes -> their two values).
@@ -689,7 +704,7 @@ struct Fifths32 {
 };
 __device__ __forceinline__ Fifths32 fifths32(const uint8_t* p, int t) {  // the payload is 4-byte aligned: word loads
   const uint8_t* qs = p + 4 + 8 * (t & 1);
-  return {{ld32(qs), ld32(qs + 4)}, ld32(p), 8 * t, 4 * (t >> 1)};
+  return {{line32(qs), line32(qs + 4)}, line32(p), 8 * t, 4 * (t >> 1)};
 }
 // code + 16 fifth: c = 16.  With `clear`, 16 fifth - 16 instead: c = -16 where the bit is clear.
 __device__ __forceinline__ void words_of_fifths(const uint32_t* pairs, const Fifths32& n, bool clear, uint32_t c,
@@ -814,7 +829,7 @@ struct FQ8_0 {
   };
   using Raw = Lane;
   static __device__ __forceinline__ Raw load(const uint8_t* p, int t) {
-    const uint2 q = ld64(p + 8 * t);
+    const uint2 q = line64(p + 8 * t);
     return {{q.x, q.y}};
   }
   static __device__ __forceinline__ Lane build(const Raw& r, int) { return r; }
@@ -881,9 +896,9 @@ struct FQ2_K {
   };
   static __device__ __forceinline__ Raw load(const uint8_t* p, int t) {
     Raw r;
-    put(r.q, ld64(p + 16 + 8 * t));
-    put(r.q + 2, ld64(p + 48 + 8 * t));
-    put(r.scales, ld128(p));
+    put(r.q, line64(p + 16 + 8 * t));
+    put(r.q + 2, line64(p + 48 + 8 * t));
+    put(r.scales, line128(p));
     return r;
   }
   static __device__ __forceinline__ Lane build(const Raw& r, int t) {
@@ -963,11 +978,11 @@ struct FQ3_K {
   };
   static __device__ __forceinline__ Raw load(const uint8_t* p, int t) {
     Raw r;
-    put(r.q, ld64(p + 32 + 8 * t));
-    put(r.q + 2, ld64(p + 64 + 8 * t));
-    put(r.mask, ld64(p + 8 * t));
-    put(r.low, ld64(p + 96));
-    r.high = ld32(p + 104);
+    put(r.q, line64(p + 32 + 8 * t));
+    put(r.q + 2, line64(p + 64 + 8 * t));
+    put(r.mask, line64(p + 8 * t));
+    put(r.low, line64(p + 96));
+    r.high = line32(p + 104);
     return r;
   }
   static __device__ __forceinline__ Lane build(const Raw& r, int t) {
@@ -1076,8 +1091,8 @@ struct FQ4_K {
   static __device__ __forceinline__ Raw load(const uint8_t* p, int t) {
     Raw r;
 #pragma unroll
-    for (int c = 0; c < 4; ++c) put(r.q + 2 * c, ld64(p + 16 + 32 * c + 8 * t));
-    put(r.head, ld128(p));
+    for (int c = 0; c < 4; ++c) put(r.q + 2 * c, line64(p + 16 + 32 * c + 8 * t));
+    put(r.head, line128(p));
     return r;
   }
   static __device__ __forceinline__ Lane build(const Raw& r, int) {
@@ -1175,9 +1190,9 @@ struct FQ5_K {
   static __device__ __forceinline__ Raw load(const uint8_t* p, int t) {
     Raw r;
 #pragma unroll
-    for (int c = 0; c < 4; ++c) put(r.q + 2 * c, ld64(p + 48 + 32 * c + 8 * t));
-    put(r.high, ld64(p + 16 + 8 * t));
-    put(r.head, ld128(p));
+    for (int c = 0; c < 4; ++c) put(r.q + 2 * c, line64(p + 48 + 32 * c + 8 * t));
+    put(r.high, line64(p + 16 + 8 * t));
+    put(r.head, line128(p));
     return r;
   }
   static __device__ __forceinline__ Lane build(const Raw& r, int) {
@@ -1265,10 +1280,10 @@ struct FQ6_K {
   static __device__ __forceinline__ Raw load(const uint8_t* p, int t) {
     Raw r;
 #pragma unroll
-    for (int h = 0; h < 2; ++h) put(r.low + 4 * h, ld128(p + 64 * h + 16 * t));  // rows 2 h, 2 h + 1: pair-major
-    put(r.high, ld64(p + 128 + 8 * t));
-    put(r.high + 2, ld64(p + 160 + 8 * t));
-    put(r.scales, ld128(p + 192));
+    for (int h = 0; h < 2; ++h) put(r.low + 4 * h, line128(p + 64 * h + 16 * t));  // rows 2 h, 2 h + 1: pair-major
+    put(r.high, line64(p + 128 + 8 * t));
+    put(r.high + 2, line64(p + 160 + 8 * t));
+    put(r.scales, line128(p + 192));
     return r;
   }
   static __device__ __forceinline__ Lane build(const Raw& r, int t) {
@@ -1393,7 +1408,7 @@ struct FIQ2_XXS {
   };
   static __device__ __forceinline__ Raw load(const uint8_t* p, int t) {
     Raw r;
-    put(r.own, ld128(p + 16 * t));
+    put(r.own, line128(p + 16 * t));
     return r;
   }
   static __device__ __forceinline__ Lane build(const uint32_t* all, const Raw&, int t) {
@@ -1479,9 +1494,9 @@ struct FIQ2_XS {
   };
   static __device__ __forceinline__ Raw load(const uint8_t* p, int t) {  // the payload is 8-byte aligned
     Raw r;
-    put(r.own, ld64(p + 16 * t));
-    put(r.own + 2, ld64(p + 16 * t + 8));
-    put(r.scales, ld64(p + 64));
+    put(r.own, line64(p + 16 * t));
+    put(r.own + 2, line64(p + 16 * t + 8));
+    put(r.scales, line64(p + 64));
     return r;
   }
   static __device__ __forceinline__ Lane build(const uint32_t* all, const Raw& r, int t) {
@@ -1566,9 +1581,9 @@ struct FIQ2_S {
   };
   static __device__ __forceinline__ Raw load(const uint8_t* p, int t) {
     Raw r;
-    put(r.own, ld64(p + 8 * t));
-    put(r.own + 2, ld64(p + 32 + 8 * t));
-    put(r.tail, ld128(p + 64));
+    put(r.own, line64(p + 8 * t));
+    put(r.own + 2, line64(p + 32 + 8 * t));
+    put(r.tail, line128(p + 64));
     return r;
   }
   static __device__ __forceinline__ Lane build(const uint32_t* all, const Raw& r, int t) {
@@ -1692,8 +1707,8 @@ struct FIQ3_XXS {
   };
   static __device__ __forceinline__ Raw load(const uint8_t* p, int t) {
     Raw r;
-    put(r.own, ld128(p + 16 * t));
-    put(r.own + 4, ld64(p + 64 + 8 * t));
+    put(r.own, line128(p + 16 * t));
+    put(r.own + 4, line64(p + 64 + 8 * t));
     return r;
   }
   static __device__ __forceinline__ Lane build(const uint32_t* all, const Raw&, int t) {
@@ -1820,10 +1835,10 @@ struct FIQ3_S {
   };
   static __device__ __forceinline__ Raw load(const uint8_t* p, int t) {
     Raw r;
-    put(r.own, ld128(p + 16 * t));
-    put(r.own + 4, ld64(p + 72 + 8 * t));
-    put(r.ninth, ld64(p + 64));
-    r.scales = ld32(p + 104);
+    put(r.own, line128(p + 16 * t));
+    put(r.own + 4, line64(p + 72 + 8 * t));
+    put(r.ninth, line64(p + 64));
+    r.scales = line32(p + 104);
     return r;
   }
   static __device__ __forceinline__ Lane build(const uint32_t* all, const Raw& r, int t) {
@@ -1933,8 +1948,8 @@ struct FIQ1_S {
   };
   static __device__ __forceinline__ Raw load(const uint8_t* p, int t) {
     Raw r;
-    put(r.own, ld64(p + 8 * t));
-    r.own[2] = ld32(p + 32 + 4 * t);
+    put(r.own, line64(p + 8 * t));
+    r.own[2] = line32(p + 32 + 4 * t);
     return r;
   }
   static __device__ __forceinline__ Lane build(const uint32_t* all, const Raw&, int t) {
@@ -2015,9 +2030,9 @@ struct FIQ1_M {
   };
   static __device__ __forceinline__ Raw load(const uint8_t* p, int t) {  // the payload is 8-byte aligned
     Raw r;
-    put(r.own, ld64(p + 8 * t));
-    r.own[2] = ld32(p + 32 + 4 * t);
-    put(r.scales, ld64(p + 48));
+    put(r.own, line64(p + 8 * t));
+    r.own[2] = line32(p + 32 + 4 * t);
+    put(r.scales, line64(p + 48));
     return r;
   }
   static __device__ __forceinline__ Lane build(const uint32_t* all, const Raw& r, int t) {
@@ -2117,10 +2132,10 @@ struct FIQ4_XS {
     Raw r;
     const uint8_t* c = p + 64 * (t & 1);
     uint32_t lo[8], hi[8];
-    put(lo, ld128(c));
-    put(lo + 4, ld128(c + 16));
-    put(hi, ld128(c + 32));
-    put(hi + 4, ld128(c + 48));
+    put(lo, line128(c));
+    put(lo + 4, line128(c + 16));
+    put(hi, line128(c + 32));
+    put(hi + 4, line128(c + 48));
 #pragma unroll
     for (int G = 0; G < 8; ++G) r.q[2 * G] = lo[G], r.q[2 * G + 1] = hi[G];
     put(r.head, *reinterpret_cast<const uint2*>(h));

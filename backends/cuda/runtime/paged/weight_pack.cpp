@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The load of a model's weights into the paged runtime's objects (weight_load.h), from first to last.
 #include "backends/cuda/runtime/paged/weight_load.h"
+#include "backends/cuda/runtime/paged/vmm.h"
 
 #include <cstdio>
 #include <stdexcept>
@@ -11,9 +12,9 @@ namespace {
 
 // Locks what the working set may hold of the weights in pageable memory, and starts what copies them; the bytes locked.
 size_t lock_pageable_weights(WeightLoad& load) {
-  const size_t pageable = load.tbl.weight_pageable_host_bytes();
+  const size_t pageable = load.tbl.weight_host_bytes(HostTier::pageable);
   if (pageable == 0) return 0;
-  const size_t pinned = load.tbl.weight_pinned_host_bytes(), peak = load.rt.plan_pinned_peak_bytes();
+  const size_t pinned = load.tbl.weight_host_bytes(HostTier::pinned), peak = load.rt.plan_pinned_peak_bytes();
   const size_t budget =
       pageable_ws_lock_budget(pageable, sample_process_memory(), peak > pinned ? peak - pinned : 0);
   WorkingSetFloorResult floor{};
@@ -38,8 +39,8 @@ void report(const WeightLoad& load, const LoadTimes& file, bool core_reads, size
                static_cast<unsigned long long>(vmm.create_calls), vmm.create_ms / 1000.0,
                static_cast<unsigned long long>(vmm.map_calls), vmm.map_ms / 1000.0,
                static_cast<unsigned long long>(vmm.access_calls), static_cast<unsigned long long>(vmm.access_granules),
-               vmm.access_ms / 1000.0, load.tables_s, load.sync_s, mib(load.tbl.weight_pinned_host_bytes()),
-               mib(load.tbl.weight_pageable_host_bytes()), mib(locked));
+               vmm.access_ms / 1000.0, load.tables_s, load.sync_s, mib(load.tbl.weight_host_bytes(HostTier::pinned)),
+               mib(load.tbl.weight_host_bytes(HostTier::pageable)), mib(locked));
 }
 
 }  // namespace
@@ -66,7 +67,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   {
     PinnedOpener opener(
         pieces_in_packing_order(load), [device = rt.host_pool().device()] { CK(cudaSetDevice(device)); },
-        [&load](const GranuleRange& piece) { load.tbl.apply_pinned_arena_access(piece, &load.opened_vmm); });
+        [&load](const GranuleRange& piece) { load.tbl.host_arena(HostTier::pinned).open(piece, &load.opened_vmm); });
     pack_dense(load, opener);
     pack_experts(load, opener);
     alloc_expert_cache(m, st);
@@ -89,7 +90,6 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   pack_sign_heads(load);
 
   st.migrated = true;
-  m->pinned_weight_bytes.store(load.tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
   if (m->release_draft_blocks) {
     m->release_draft_blocks();
     m->release_draft_blocks = nullptr;

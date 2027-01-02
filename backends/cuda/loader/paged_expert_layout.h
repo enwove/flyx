@@ -3,7 +3,7 @@
 
 // A mapped MoE layer's paged expert_group geometry from the model description alone, before any open: the projection
 // matrices WeightLoader::expert_mat lays out for a mapped layer (expert_layout over flyx_weight, packed_blocks) and the
-// groups ExpertAddressSpace::describe_paged_group makes of them (paged_group_geometry, shared by both).  A packer that
+// groups made of them (paged_group_geometry).  A packer that
 // writes experts straight into expert_group objects takes its strides and offsets from here.
 
 #include <climits>
@@ -29,7 +29,7 @@ struct PagedExpertProjection {
   PagedProjectionShape shape;
 };
 
-// A mapped MoE layer: gate|up (or the gate where `separate`), a separately run up, and down, as bind.cpp's moe()
+// A mapped MoE layer: gate|up (or the gate where `separate`), a separately run up, and down, as bind_moe
 // chooses them.
 struct PagedExpertLayer {
   bool separate = false;  // gate and up run apart (flyx_moe_block::separate_gate_up)
@@ -37,8 +37,7 @@ struct PagedExpertLayer {
   bool biased = false;    // its experts have biases (MappedExpertPair::biased)
   PagedExpertProjection gate_up, up, down;  // up: `separate` only
 
-  // The expert_group object of `group_experts` experts (a layer's last group may hold fewer): the same strides, offsets
-  // and refusals as describe_paged_group on the opened layer.
+  // The expert_group object of `group_experts` experts.
   PagedGroupGeometry group(int group_experts) const {
     return paged_group_geometry(group_experts, gate_up.shape, separate, separate ? &up.shape : nullptr, down.shape,
                                 biased);

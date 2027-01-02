@@ -30,6 +30,8 @@
 // The tests live a family a file (op_test_*.cu); main() runs them in this order.
 #include "tests/backends/cuda/op_test.cuh"
 
+#include <exception>
+
 namespace flyx::optest {
 void test_attention_swa();
 void test_attention_rows_packed();
@@ -328,6 +330,7 @@ void run_shard_blocks() {
   test_blocks_round_side();
   test_blocks_round_group();
   test_blocks_round_group_long_k();
+  test_blocks_round_split_shares();
   test_blocks_round_wide();
   test_rmsnorm();
   test_rmsnorm_q8_inputs();
@@ -462,7 +465,7 @@ void run_shard_nemochonk() {
 }
 }  // namespace
 
-int main(int argc, char** argv) {
+static int run(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash keeps every line before it
   // --bits FILE (anywhere among the arguments): the hashes of every copy back from the device go to FILE.
   for (int i = 1; i + 1 < argc; ++i) {
@@ -609,4 +612,13 @@ int main(int argc, char** argv) {
     test_inkling2_rounds();  // the long families
   }
   return report_result();
+}
+
+int main(int argc, char** argv) {
+  try {
+    return run(argc, argv);
+  } catch (const std::exception& e) {  // a kernel's launcher refused what a test gave it
+    std::printf("FAIL uncaught: %s\n", e.what());
+    return 1;
+  }
 }

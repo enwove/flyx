@@ -39,11 +39,19 @@ struct StrataSel {
 // The correction's slices: a row's selected positions split among this many blocks a KV head, their changes summed in
 // order after ([rows][nkv][slices][G][2 hd + 1] floats in `delta`).  A round's caches take kStrataSlices.  The MTP
 // layer's copy, read by one row a draft step over few KV heads, takes kMtpStrataSlices, and kMtpStrataSplits key
-// splits for its scan (regions/layers.cpp mtp_draft_attention), so that the step keeps the GPU busy.  A cache's
+// splits for its scan (regions/drafters.cpp mtp_draft_attention), so that the step keeps the GPU busy.  A cache's
 // slices and splits never change with the rows, so a row's result does not (rule 4).
 constexpr int kStrataSlices = 16;
 constexpr int kMtpStrataSlices = 128;
 constexpr int kMtpStrataSplits = 128;
+// The attention blocks that read low-bit copies, the most of each: what their scratch is sized for.
+struct StrataShape {
+  int nh = 0;    // query heads; 0: no such block
+  int nkv = 0;   // K/V heads
+  int hd = 0;    // head dim
+  int g_hd = 0;  // query heads a K/V head, times the head dim (0: nh / nkv * hd)
+  void take(int block_nh, int block_nkv, int block_hd);
+};
 struct StrataScratch {
   __half* lse = nullptr;  // null for recent_only(): the selected pairs need no scores or candidate lists
   int* sel = nullptr;
@@ -90,7 +98,7 @@ constexpr int kRoundSplits = 64;
 constexpr int kRoundSplitsWide = 128;
 int round_splits(const KernelOptions& o, int nh, int nkv, int hd);
 // The head dims every attention kernel takes (split, grouped, flash; binary16 or FP8 caches): 32, 64, 128 and 256.
-// The backend refuses blocks with others at load (regions/plan.cpp), an attention block's 512 excepted.
+// The backend refuses blocks with others at load (regions/supported.cpp), an attention block's 512 excepted.
 bool attention_head_dim(int hd);
 // The head dims an attention block (FLYX_BLOCK_ATTN) may have: attention_head_dim's, and 512 (Gemma 4's global
 // layers) on binary16 caches, which no float32 grouped kernel takes: a prefill pass on the tensor-core kernel

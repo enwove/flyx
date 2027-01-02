@@ -16,11 +16,10 @@
 //                T_cpu(R) = max(mlp_bytes / cpu_bw, flops(R) / cpu_flops) + handoff(R) + wake + T_gpu(rest),
 //                its copy rest / h2d_bw
 //   where T_gpu(R) = max(bytes / hbm_bw, flops(R) / gpu_flops(R)) on the measured GEMM curve.
-// The ring has two device slots, each the size of the largest object it carries (a streamed object, else a rest): the
-// copy of its next object starts as its current one does (the last reader of that slot, the object before, is done),
-// runs beside whatever runs until the next one starts, and the next one waits for it.  A round is priced as the ring
-// runs it (dense_ring_round_ms): a copy only shows where it outlasts what runs beside it, and the ring's slots take
-// device room from the residents.
+// The ring holds the room of one layer in two device slots (RingSlots): a layer's lead (its attention) is copied into
+// the one, the rest (its MLP) into the other, each once what the slot held is read, and whatever runs until the layer
+// starts hides the copies.  A round is priced as the ring runs it (dense_ring_round): a copy only shows where it
+// outlasts what runs beside it, and the ring's slots take device room from the residents.
 // No row count is a threshold anywhere: which path wins at which R follows from the measured rates alone (a slow link
 // and a wide CPU can keep the CPU ahead at 8 rows; a fast link and a slow CPU keep the GPU ahead at 1).
 //
@@ -32,6 +31,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 #include "core/interfaces/resource_manifest.h"
@@ -56,6 +56,7 @@ struct DenseCpuFit {
 struct DenseOffloadObject {
   int id = -1;                       // manifest object id
   uint64_t bytes = 0;                // the whole object
+  uint64_t lead_bytes = 0;           // its first part (ResourceObject::lead_bytes)
   int visits = 1;                    // steps of one round that read it whole
   double flops_per_row = 0.0;        // the GEMM FLOPs one row of its matrices costs (MLP and the rest together)
   bool pageable = false;             // its host copy sits in pageable memory (host_read and cpu are then refused)
@@ -81,6 +82,7 @@ struct DensePathPrice {
   double gpu_ms = 0.0;        // T_gpu(R): its GEMMs reading it from device memory (resident or streamed)
   double host_read_ms = 0.0;  // T_host_read(R), serial
   double cpu_ms = 0.0;        // T_cpu(R), serial: the MLP on the CPU, the rest from the ring
+  double cpu_mlp_ms = 0.0;    // ... of it, the MLP and its handoffs
   double dma_ms = 0.0;        // streamed: bytes / h2d_bw
   double stage_ms = 0.0;      // streamed from pageable memory: bytes / stage_bw, the staging the copy waits for
   double rest_dma_ms = 0.0;   // cpu: the rest's copy, rest / h2d_bw
@@ -93,25 +95,58 @@ DensePathPrice price_dense_paths(const DenseOffloadObject& o, int rows, const Ha
 // with the global Gate 4 evidence).
 bool dense_cpu_allowed(const DenseOffloadObject& o, const HardwareSpeeds& speeds, bool allow_auto, bool force);
 
-// A decode round as the backend's decode dense ring runs it: its serial pieces in order, some of them the first piece of
-// an object the ring carries (a streamed object, or a CPU object's rest), which waits for the copy that lands it.  The
-// first such copy starts with the round, every later one as the ring's object before it starts; a copy advances beside
-// the pieces that follow, except those that read host memory in place over the link.  With no copy the round is
-// exactly the sum of the pieces' serial times, in their order.
+// The two device slots of the backend's decode dense ring (backends/cuda/runtime/paged/decode_dense_ring.cpp) and what
+// it copies of each layer into them: its lead into slot 0, the rest into slot 1.  A layer of one part lies whole in the
+// slot that the layer before it does not end in, so that the two are never copied into one another's place.
+class RingSlots {
+ public:
+  struct Parts {
+    uint64_t bytes[2] = {0, 0};  // by slot
+    uint64_t total() const { return bytes[0] + bytes[1]; }
+  };
+  // The next layer the ring carries, in the layers' order: `carried` bytes, the first `lead` of them its lead.
+  Parts take(uint64_t carried, uint64_t lead);
+  // The room of both slots, each the largest part it takes, in 256-byte strides.
+  uint64_t bytes() const;
+
+ private:
+  uint64_t largest_[2] = {0, 0};
+  int last_ = 1;  // the slot the last layer ends in
+};
+
+// A decode round as that ring runs it: its serial pieces in order, some of them reading a part the ring carries.  Such
+// a piece waits for the copy that lands its part.  A slot's first copy is queued on the link as the round starts, each
+// later one once the slot's part before is read, and the link works through the queue beside the pieces, except those
+// that read host memory in place over it.  With no copy the round is exactly the sum of the pieces' serial times, in
+// their order.
 struct DenseRingPiece {
   double serial_ms = 0.0;
-  double copy_ms = -1.0;    // >= 0: the piece starts an object the ring carries, landed by a copy this long
+  double copy_ms = -1.0;    // >= 0: it reads a part the ring carries, landed by a copy this long
+  int slot = 0;             // that part's
   bool holds_link = false;  // it reads host memory in place over the link: no copy advances beside it
+  bool on_cpu = false;      // an MLP the CPU computes: no launch of the GPU's
 };
-double dense_ring_round_ms(const std::vector<DenseRingPiece>& pieces);
+struct DenseRingRound {
+  double ms = 0.0;
+  int cuts = 0;  // the launches past the first the round's work parts into: where a part begins, where one ends whose
+                 // slot takes a later part, and after an MLP on the CPU
+};
+DenseRingRound dense_ring_round(const std::vector<DenseRingPiece>& pieces);
+// Appends the pieces of `serial_ms` of work that reads a layer the ring carries as `parts`, copied in copy_ms (0: the
+// slots hold it still): the lead's, then the rest's, its time shared out by their bytes, or, with cpu_mlp_ms > 0 of it
+// the CPU's, the GPU's time and then the CPU's.
+void add_ring_layer(std::vector<DenseRingPiece>* pieces, const RingSlots::Parts& parts, double copy_ms,
+                    double serial_ms, double cpu_mlp_ms, bool holds_link);
 
-// What the decode dense ring (backends/cuda/runtime/paged/decode_dense_ring.cpp) carries of object `o` under decode walk
-// plan `wp`: a streamed dense object whole, one whose MLP the CPU computes less the MLP's bytes (`fits`, its layer's:
-// the packing's own split once placed), any other object nothing.
+// What the ring carries of object `o` under decode walk plan `wp`: a streamed dense object whole, one whose MLP the CPU
+// computes less the MLP's bytes (`fits`, its layer's: the packing's own split once placed), any other object nothing.
 uint64_t decode_ring_carried_bytes(const interfaces::ResourceObject& o, const WalkPlan& wp,
                                    const std::vector<DenseCpuFit>& fits);
-// The ring's two slots under `wp`, the bytes its stream arena spans: each the largest it carries, in 256-byte strides.
-// 0: the plan streams no dense object and runs no MLP on the CPU.
+// The parts of every object the ring carries under `wp`, by its id.
+std::unordered_map<int, RingSlots::Parts> decode_ring_parts(const interfaces::ResourceManifest& m, const WalkPlan& wp,
+                                                            const std::vector<DenseCpuFit>& fits);
+// The ring's room under `wp` (RingSlots::bytes), the bytes its stream arena spans.  0: the plan streams no dense object
+// and runs no MLP on the CPU.
 uint64_t decode_ring_bytes(const interfaces::ResourceManifest& m, const WalkPlan& wp,
                            const std::vector<DenseCpuFit>& fits);
 // The device decode walk `r` of `wp` holds with the ring in place of its arena share: a decode plan streams no other
@@ -137,15 +172,14 @@ struct DenseChoiceRequest {
   bool streaming_allowed = false;  // the backend runs decode rounds with streamed weights
   bool arena_held = false;         // the ring's room is already held: no cost to add it
   // What the ring's room costs a round (the residents it displaces, at their densities), charged once unless
-  // arena_held: arena_cost_ms, two slots of the largest object, when the choice streams anything; else
-  // rest_ring_cost_ms, two slots of the largest CPU object's rest, when it runs an MLP on the CPU.
+  // arena_held: arena_cost_ms, the slots every object streamed takes, when the choice streams anything; else
+  // rest_ring_cost_ms, those of the CPU objects' rests, when it runs an MLP on the CPU.
   double arena_cost_ms = 0.0;
   double rest_ring_cost_ms = 0.0;
   // Per-round graph launch overhead whenever a choice streams dense weights or runs dense MLPs on the CPU:
   // - graph_loss_ms: flat ungraphed launch penalty when round graphs are disabled (e.g., pageable expert staging
   //   active, or a backend without segmented round graphs); 0 when segmented round graphs are active or on CPU.
-  // - segment_launch_ms: per-extra-segment launch overhead under segmented CUDA graphs (1 extra segment per streamed
-  //   ring entry, plus 2 per CPU-MLP cut: its attention segment and trailing resume after eager CPU MLP).
+  // - segment_launch_ms: per-extra-segment launch overhead under segmented CUDA graphs (DenseRingRound::cuts).
   double graph_loss_ms = 0.0;
   double segment_launch_ms = 0.0;
   bool allow_auto_cpu = false;     // WorkBatch::allow_host_compute

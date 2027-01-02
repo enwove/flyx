@@ -32,7 +32,7 @@ void gdn_seqs(const Pass& ps, const GdnBlock& g, bool fused) {
     gdn_seq(bp, i, g, rounds, own, fused);
   });
   if (rounds) gemm_presplit(g.w_out, H, vd, v.b.x, H, R, !g.body_only, v.L);
-  else gdn_out_project(v, g, R, fused, false);
+  else gdn_out_project(v, g, R, fused);
 }
 
 namespace {
@@ -57,20 +57,15 @@ void attn_seq(const BatchPass& bp, size_t i, const AttnBlock& a, const Launch& L
 
 }  // namespace
 
-void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused, bool index_projected) {
+void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused) {
   const BatchPass& bp = *ps.batch;
-  const RowView& v = ps.v;
-  const int H = a.hidden, R = ps.rows;
-  const int width = (a.index_heads + 1) * a.index_dim;
-  if (a.index_state >= 0 && a.body_only && !index_projected)
-    gemm(v.b.x, H, a.index_in, width, H, v.b.index_proj, width, R, false, v.L);
   abreast(bp, bp.seq.size(), fused, [&](size_t i, cudaStream_t st) {
     flyx_seq* s = bp.seq[i].s;
     Launch own = rows_of(s).L;  // its attention's partials and counters, as in a round of its own
     own.st = st;
     attn_seq(bp, i, a, own);
   });
-  attn_out_project(v, a, R, bp.seq[0].s->m->need.lora, false);
+  attn_out_project(ps, a, ps.rows, false, false);
 }
 
 void ple_hash_seqs(const Pass& ps, const PleBlock& b, const Launch* L) {
@@ -80,11 +75,9 @@ void ple_hash_seqs(const Pass& ps, const PleBlock& b, const Launch* L) {
   const int heads = b.heads();
   for (size_t i = 0; i < bp.seq.size(); ++i) {
     const Pass& q = bp.seq[i];
-    const auto& sc = q.s->sconv.at(size_t(b.state));
-    const PleWindow window{sc.win, sc.replay, sc.w_stride, sc.r_stride};
     const size_t first = size_t(bp.first[i]);
-    ple_hash(b.dims, window, buf.tokens + first, buf.ple_ids + first * size_t(heads), q.rows, q.s->P, nullptr, on.st,
-             &on);
+    ple_hash(b.dims, ple_window(q.s, b), buf.tokens + first, buf.ple_ids + first * size_t(heads), q.rows, q.s->P,
+             nullptr, on);
   }
 }
 
@@ -94,13 +87,10 @@ void ple_convolve_seqs(const Pass& ps, const PleBlock& b) {
   const size_t W = size_t(b.dims.streams) * size_t(b.dims.hidden);
   for (size_t i = 0; i < bp.seq.size(); ++i) {
     const Pass& q = bp.seq[i];
-    const auto& sc = q.s->sconv.at(size_t(b.state));
-    const PleWindow window{sc.win, sc.replay, sc.w_stride, sc.r_stride};
     const size_t first = size_t(bp.first[i]);
     const int next = q.p->width == 0 ? kSlotNext : -1;  // plain decoding writes the next window in the pass
-    ple_convolve(b.dims, window, b.conv, buf.proj + first * W, buf.ple_input + first * (W + 1),
-                 buf.hc_wide + first * W, buf.tokens + first, q.rows, q.s->P, nullptr, true, next, -1, 0, ps.v.L.st,
-                 &ps.v.L);
+    ple_convolve(b.dims, ple_window(q.s, b), b.conv, buf.proj + first * W, buf.ple_input + first * (W + 1),
+                 buf.hc_wide + first * W, buf.tokens + first, q.rows, q.s->P, nullptr, true, next, -1, 0, ps.v.L);
   }
 }
 
@@ -129,10 +119,7 @@ void hc_draft(SharedRows& sr) {
 // A mix, scatter, expand or collapse, a PLE block, a gated delta net, an attention, a dense MLP or routed experts on
 // every row of the round (the embedding and the head: run_batch's own).
 bool hc_takes(const flyx_node& n, const Block* b) {
-  return n.kind == FLYX_NODE_RUN && b &&
-         (std::holds_alternative<HcBlock>(*b) || std::holds_alternative<PleBlock>(*b) ||
-          std::holds_alternative<GdnBlock>(*b) || std::holds_alternative<AttnBlock>(*b) ||
-          std::holds_alternative<MlpBlock>(*b) || std::holds_alternative<MoeBlock>(*b));
+  return n.kind == FLYX_NODE_RUN && is_a<HcBlock, PleBlock, GdnBlock, AttnBlock, MlpBlock, MoeBlock>(b);
 }
 
 // The MTP layer's context node: each sequence's own, on its rows of the round.
@@ -141,7 +128,7 @@ bool hc_context(SharedRows& sr, const flyx_node& n, const Block*, size_t at) {
   if (n.kind != FLYX_NODE_CONTEXT) return false;
   for (const Pass& q : bp.seq) {
     const Block* b = q.p->block[target_start(q.p) + at];
-    if (!b || !std::holds_alternative<MtpBlock>(*b)) return false;
+    if (!is_a<MtpBlock>(b)) return false;
   }
   // Each sequence's own node on its rows of the round: its hidden ring and the MTP layer's K/V at its positions.  The
   // pairs it gathers (the streams of each row: more rows than the sequence has) take the round's buffer from its
@@ -168,11 +155,9 @@ bool hc_round_target(const flyx_plan* p) {
 // head run once on every row, each sequence's gated delta nets, attention (QSA indexers and groups included: the
 // launches of a round of its own, attn_round_seq and qsa_round_seq) and PLE window on its own rows.  No adapters,
 // no block reading per-layer inputs, a PLE table the kernels read where it is (not one fetched through a sequence's
-// stage), no QSA layer with a norm after o (attn_seqs' out projection adds it, a round of its own of such a layer does
-// not: attn_layer) or with an output bias (both add that one, but no test checks a shared round of such a layer against
-// rounds of their own), no drafter but the stack's own MTP layer, and no static READs and WRITEs (hc_static, whose
-// sequences each run a round of their own).  Where its weights are is the live decode plan's, asked at each launch
-// (shares_round), not the open's.
+// stage), no QSA layer with an output bias (no test checks a shared round of such a layer against rounds of their own),
+// no drafter but the stack's own MTP layer, and no static READs and WRITEs (hc_static, whose sequences each run a round
+// of their own).  Where its weights are is the live decode plan's, asked at each launch (shares_round), not the open's.
 bool hc_model(const flyx_bmodel* m) {
   if (m->need.hc_streams == 0 || m->hc_static || m->need.lora > 0 || m->need.per_layer > 0) return false;
   for (const DrafterKind k : kAllDrafters)
@@ -180,7 +165,7 @@ bool hc_model(const flyx_bmodel* m) {
   for (const Block& b : m->blocks) {
     if (const auto* p = std::get_if<PleBlock>(&b); p && !p->table) return false;
     const auto* a = std::get_if<AttnBlock>(&b);
-    if (a && a->index_state >= 0 && (a->o_b || a->post_norm.w)) return false;
+    if (a && a->index_state >= 0 && a->o_b) return false;
   }
   return true;
 }

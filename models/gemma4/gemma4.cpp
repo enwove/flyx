@@ -181,15 +181,11 @@ Config read_gguf_config(const ModelFile& file) {
 
 // A tensor's GGUF name from the canonical name the Tables builders ask for ("target.L<i>.attn.post_norm").
 std::string gguf_name(const std::string& name) {
-  if (const char* top = gguf_top_name(name)) return top;
   // every layer's input of its own (E2B, E4B)
-  static const std::pair<std::string_view, const char*> kPerLayer[] = {
-      {"target.per_layer.table", "per_layer_token_embd.weight"},
-      {"target.per_layer.proj", "per_layer_model_proj.weight"},
-      {"target.per_layer.norm", "per_layer_proj_norm.weight"},
-  };
-  for (const auto& [c, f] : kPerLayer)
-    if (name == c) return f;
+  static constexpr TensorName kPerLayer[] = {{"target.per_layer.table", "per_layer_token_embd.weight"},
+                                             {"target.per_layer.proj", "per_layer_model_proj.weight"},
+                                             {"target.per_layer.norm", "per_layer_proj_norm.weight"}};
+  if (const char* top = file_name(kPerLayer, name)) return top;
   return gguf_layer_name(name, "target.L");
 }
 
@@ -199,12 +195,7 @@ class Gemma4 final : public common::DecoderTreeModel {
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
 
  private:
-  void add_layers(std::vector<flyx_node>* p, bool prefill) const override;
   int moe_block(const std::string& p, const Config& c, int mlp, const Tables::NameFn& n);
-
-  int per_layer_ = -1;       // every layer's input of its own (E2B, E4B)
-  std::vector<int> layers_;  // per layer: attention block, MLP block
-  std::vector<char> shared_;  // per block of layers_: its layer reads another's K/V
 };
 
 bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
@@ -214,12 +205,9 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
   // assistants, neither of which has scaled K/V kernels on CUDA yet.
   default_kv_format_ = kv_storage::KvFormat::binary16;
   verify_scales_with_width_ = c.n_experts > 0;  // with experts, every row reads its own
-  drafters::TargetSpec target{};
-  target.arch = file.arch();
-  target.hidden = c.hidden;
-  target.vocab = c.vocab;
-  target.layers = int(c.layers.size());
-  target.gguf = c.gguf;
+  drafters::TargetSpec target{
+      .arch = file.arch(), .hidden = c.hidden, .vocab = c.vocab, .layers = int(c.layers.size()), .gguf = c.gguf};
+  target.block_taps = false;  // its programs tap no layer: it drafts with its assistant or by lookup
   // Its assistant is its MTP drafter: a block of its own, built (below) once the layers whose K/V it reads are.
   AssistantTarget at;
   drafters::MtpHooks hooks{};
@@ -227,20 +215,9 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
   hooks.build = [this, &file, &target, &at](int companion) {
     return build_assistant(tables_, file, companion, target, at);
   };
-  std::vector<int> unclaimed;
-  drafters_reg_.scan(file, target, &hooks, &unclaimed);
-  if (!unclaimed.empty())
-    return *err = "companion file " + std::to_string(unclaimed.front() + 1) +
-                  ": holds no drafter a Gemma 4 model takes (its assistant, or none)",
-           false;
+  drafters_reg_.scan(file, target, &hooks, /*unclaimed=*/nullptr);
   std::vector<Drafter> drafters;
-  if (!choose_drafters(o, drafters_reg_.sources(), &drafters, err)) return false;
-  for (Drafter d : drafters)
-    if (d != Drafter::kMtp)
-      return *err = std::string("a Gemma 4 model drafts with its assistant (mtp) or prompt lookup, not ") +
-                    models::drafter_name(d),
-             false;
-  if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, err)) return false;
+  if (!choose(file, o, target, &drafters, err)) return false;
 
   Tables& T = tables_;
   const int H = c.hidden;
@@ -251,6 +228,7 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
   T.blocks[size_t(embed_)].embed.scale = round_bf16(std::sqrt(float(H)));
   head_ = T.head_block(H, c.vocab, embed_, 0.0, c.eps, n);
   T.blocks[size_t(head_)].head.softcap = c.softcap;
+  common::DecoderTreeSpec tree{.name = "gemma4"};
   const int L = int(c.layers.size()), P = c.per_layer_dim;
   if (P) {  // Hugging Face's get_per_layer_inputs and project_per_layer_inputs
     flyx_block b{};
@@ -266,7 +244,7 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
     q.table_scale = round_bf16(std::sqrt(float(P)));  // as the checkpoints' bf16 forward rounds it
     q.proj_scale = float(1.0 / std::sqrt(double(H)));
     q.mix = float(1.0 / std::sqrt(2.0));
-    per_layer_ = T.block(b);
+    tree.stem = {T.block(b)};
   }
   std::vector<int> attn_of(c.layers.size(), -1);  // each layer's attention block
   for (size_t i = 0; i < c.layers.size(); ++i) {
@@ -274,12 +252,11 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
     const std::string p = "target.L" + std::to_string(i) + ".";
     const int kv_from = l.kv_source < 0 ? -1 : T.at(attn_of[size_t(l.kv_source)]).attn.kv;
     attn_of[i] = attention_block(T, p, l, H, c.n_heads, c.window, c.eps, kv_from, n);
-    layers_.push_back(attn_of[i]);
     const int mlp = mlp_block(T, p, H, l.inter, c.eps, n);
     flyx_mlp_block& f = T.at(mlp).mlp;
     if (P) {  // Hugging Face's per_layer_input_gate, per_layer_projection and post_per_layer_input_norm
       f.has_per_layer = 1;
-      f.per_layer_input = per_layer_;
+      f.per_layer_input = tree.stem[0];
       f.per_layer_index = int(i);
       f.per_layer_gate = T.weight(n(p + "per_layer.gate"), {P, H});
       f.per_layer_proj = T.weight(n(p + "per_layer.proj"), {H, P});
@@ -287,25 +264,18 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
     }
     if (!l.moe) {
       end_dense_layer(T, mlp, p, H, c.eps, n);
-      layers_.push_back(mlp);
+      tree.layers.push_back({attn_of[i], mlp});
     } else {
       f.post_norm = T.norm(n(p + "mlp.post_norm_1"), H, 0.0, c.eps);
-      layers_.push_back(moe_block(p, c, mlp, n));
+      tree.layers.push_back({attn_of[i], moe_block(p, c, mlp, n)});
     }
-    shared_.resize(layers_.size(), l.kv_source >= 0);
     // its last layer of each kind's, by the end, is what its assistant reads
     (l.sliding ? at.sliding : at.full) = TargetKv{T.at(attn_of[i]).attn.kv, l.n_kv, l.head_dim, l.rot_dim, l.theta};
   }
   at.window = c.window;
-  target.embed = embed_;
-  target.head = head_;
-  for (Drafter kind : drafters) {
-    DrafterReach reach;
-    const int blk = drafters_reg_.attach(kind, file, T, target, &hooks, &reach);
-    add_drafter(kind, blk, reach);
-  }
+  attach(drafters, file, target, &hooks);
   finish(H, c.vocab);
-  init_decoder_tree_pairs("gemma4", layers_, /*paged_copy=*/false, /*require_kv_geometry=*/true);
+  init_decoder_tree(std::move(tree));
   return true;
 }
 
@@ -317,39 +287,24 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
 int Gemma4::moe_block(const std::string& p, const Config& c, int mlp, const Tables::NameFn& n) {
   Tables& T = tables_;
   const int H = c.hidden, E = c.n_experts, I = c.moe_inter;
-  flyx_block mb{};
-  mb.kind = FLYX_BLOCK_MOE;
+  flyx_block mb = Tables::moe_block(H, I, E, c.top_k);
   auto& m = mb.moe;
-  m.hidden = H;
-  m.inter = I;
-  m.n_experts = E;
-  m.top_k = c.top_k;
   m.gating = 0;
-  m.norm_weights = 1;
-  m.norm_eps = 0.f;
-  m.route_scale = 1.f;
   m.act = FLYX_MOE_GELU_TANH;
   m.norm = T.norm(n(p + "moe.norm"), H, 0.0, c.eps);
   m.router = T.weight(n(p + "moe.router"), {E, H});
-  m.router_bias = m.router_logit_b = -1;
   // An expert tensor in GGML's NVFP4 has its own [E] scales (`.scale` beside `.weight`), which Tables::weight binds.
   // Down's is not its own: it is expert_scale, as llama.cpp's converter folds the router's per_expert_scale into it,
   // and the block takes it once, there.
   if (T.has(n(p + "moe.gate_up"))) {
     m.gate_up = T.weight(n(p + "moe.gate_up"), {E, 2 * I, H});
-    m.gate = m.up = -1;
   } else {
-    m.gate_up = -1;
     m.gate = T.weight(n(p + "moe.gate"), {E, I, H});
     m.up = T.weight(n(p + "moe.up"), {E, I, H});
   }
   m.down = T.weight(n(p + "moe.down"), {E, H, I});
   flyx_weight& down = T.weights[size_t(m.down)];
   if (down.scale2 == T.tensor(n(p + "moe.expert_scale"))) down.scale2 = nullptr;
-  m.gate_b = m.up_b = m.down_b = -1;
-  m.post_conv = m.res_query = -1;
-  m.loop_ctrl_down = m.loop_ctrl_gain = m.loop_ctrl_forget = -1;
-  m.sconv = -1;
   m.has_router_norm = 1;
   m.router_norm = flyx_norm{-1, 0, 0.0, c.eps};
   m.router_in = T.weight(n(p + "moe.router_in"), {H});
@@ -364,14 +319,6 @@ int Gemma4::moe_block(const std::string& p, const Config& c, int mlp, const Tabl
   m.out_norm = T.norm(n(p + "mlp.post_norm"), H, 0.0, c.eps);
   m.out_scale = T.weight(n(p + "layer_scalar"), {1});
   return T.block(mb);
-}
-
-// A prefill pass's layers on another's K/V (E2B, E4B: transformers' kv_shared_layers, the cross decoder of YOCO) only
-// where the pass samples: nothing but the head reads their rows, as no cache holds them.
-void Gemma4::add_layers(std::vector<flyx_node>* p, bool prefill) const {
-  if (per_layer_ >= 0) p->push_back({FLYX_NODE_RUN, per_layer_, 0, 0});
-  for (size_t i = 0; i < layers_.size(); ++i)
-    p->push_back({FLYX_NODE_RUN, layers_[i], 0, prefill && shared_[i] ? FLYX_RUN_SAMPLED : 0});
 }
 
 }  // namespace

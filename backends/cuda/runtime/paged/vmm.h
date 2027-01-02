@@ -154,6 +154,19 @@ inline size_t round_up(size_t bytes, size_t granule) {
   return ((bytes + granule - 1) / granule) * granule;
 }
 
+// Reserves *bytes of addresses with `reserve(bytes)`, or half as many again and again where it throws, down to `least`.
+template <class Reserve>
+uintptr_t reserve_most(size_t* bytes, size_t least, size_t granule, Reserve&& reserve) {
+  for (;;) {
+    try {
+      return reserve(*bytes);
+    } catch (...) {
+      if (*bytes <= least) throw;
+      *bytes = round_up(std::max(*bytes / 2, least), granule);
+    }
+  }
+}
+
 // One-time VMM capability and end-to-end probe for the current CUDA device (shared by tiers.cpp and paged runtime).
 // `missing` says why VMM cannot be used (empty when usable, with `api` non-null and `gran` = max(dev, host)).
 struct Caps {

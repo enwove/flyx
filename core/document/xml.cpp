@@ -1,16 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/document/xml.h"
 
-#include <bit>
 #include <cstdint>
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-#include <emmintrin.h>
-#define FLYX_XML_SSE2 1
-#else
-#define FLYX_XML_SSE2 0
-#endif
 
 #include "core/document/text.h"
+#include "core/interfaces/byte_scan.h"
+#include "core/interfaces/hex_digit.h"
 
 namespace flyx::document {
 namespace {
@@ -60,13 +55,9 @@ void xml_unescape_into(std::string_view raw, std::string* out) {
       const std::string_view digits = ref.substr(hex ? 2 : 1);
       ok = !digits.empty();
       for (const char c : digits) {
-        uint32_t d = 0;
-        if (c >= '0' && c <= '9') d = uint32_t(c - '0');
-        else if (hex && c >= 'a' && c <= 'f') d = uint32_t(c - 'a' + 10);
-        else if (hex && c >= 'A' && c <= 'F') d = uint32_t(c - 'A' + 10);
-        else ok = false;
-        cp = cp * (hex ? 16 : 10) + d;
-        if (cp > 0x10ffff) ok = false;
+        const int d = interfaces::hex_digit(c), base = hex ? 16 : 10;
+        if (d >= 0) cp = cp * base + uint32_t(d);
+        ok = d >= 0 && d < base && cp <= 0x10ffff;
         if (!ok) break;
       }
       ok = ok && cp != 0 && !(cp >= 0xd800 && cp <= 0xdfff);
@@ -157,30 +148,7 @@ XmlReader::Event XmlReader::next() {
     size_t j = i_ + 1;
     const char* const p = s_.data();
     const size_t n = s_.size();
-#if FLYX_XML_SSE2
-    const __m128i v_gt = _mm_set1_epi8('>');
-    const __m128i v_dq = _mm_set1_epi8('"');
-    const __m128i v_sq = _mm_set1_epi8('\'');
-#endif
-    while (j < n) {
-#if FLYX_XML_SSE2
-      while (j + 16 <= n) {
-        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + j));
-        const __m128i m =
-            _mm_or_si128(_mm_cmpeq_epi8(v, v_gt), _mm_or_si128(_mm_cmpeq_epi8(v, v_dq), _mm_cmpeq_epi8(v, v_sq)));
-        const int mask = _mm_movemask_epi8(m);
-        if (mask != 0) {
-          j += size_t(std::countr_zero(unsigned(mask)));
-          goto tag_delim;
-        }
-        j += 16;
-      }
-#endif
-      while (j < n && p[j] != '>' && p[j] != '"' && p[j] != '\'') ++j;
-      if (j >= n) break;
-#if FLYX_XML_SSE2
-    tag_delim:
-#endif
+    while ((j = interfaces::find_byte<interfaces::AnyOf<'>', '"', '\''>>(p, j, n)) < n) {
       const char c = p[j];
       if (c == '>') break;
       const size_t close = s_.find(c, j + 1);

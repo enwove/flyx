@@ -802,7 +802,7 @@ constexpr int kOutRows = 16;                                       // rows of Q'
 constexpr int kOutMost = (kChunk + kGdpUpdates - 1) / kGdpUpdates;  // output rows a chunk holds at most
 static_assert(kOutMost <= kOutRows, "a chunk's output rows are one tile");
 struct GdpChunkScratch {
-  interfaces::op_sizing::GdpPackedLayout packed;
+  GdpPackedLayout packed;
   bf16 *T, *A;  // per (chunk, value head): [32][32] and [16][32]
   float *gam, *beta;
 };

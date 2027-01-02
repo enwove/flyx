@@ -7,21 +7,11 @@
 #include <string>
 #include <vector>
 
+#include "core/exec/capi_internal.h"
 #include "core/exec/engine.h"
 #include "core/exec/request.h"
 #include "core/session/session.h"
 #include "core/render/chat_json.h"
-
-// The engine is shared by its handle and every session made from it, so
-// flyx_unload() with sessions still open only drops the handle's
-// reference: the model is freed when the last session goes.
-struct flyx_engine {
-  std::shared_ptr<flyx::Engine> e = std::make_shared<flyx::Engine>();
-};
-struct flyx_session {
-  std::shared_ptr<flyx::Engine> engine;  // declared first: destroyed after the session
-  std::unique_ptr<flyx::Session> s;
-};
 
 namespace {
 
@@ -64,8 +54,29 @@ int run_capi(flyx_error* err, Fn&& fn) {
   }
 }
 
-bool build_capi_request(flyx_session* s, const flyx_request* req, flyx::Request* out, std::string* msg) {
+// A choice of objective as flyx_load_options and flyx_request give it (NULL: not given), refused in the words the
+// server's read_workload uses for the same fields.
+bool read_workload_choice(const char* kind, const double* weight, flyx::plan::WorkloadChoice* out, std::string* msg) {
   using namespace flyx;
+  plan::WorkloadChoice read;
+  if (kind) {
+    plan::WorkloadKind parsed;
+    if (!plan::parse_workload_kind(kind, &parsed)) return *msg = plan::kWorkloadKindRefusal, false;
+    read.kind = parsed;
+  }
+  if (weight) {
+    if (!plan::valid_first_output_weight(*weight)) return *msg = plan::kFirstOutputWeightRefusal, false;
+    read.first_output_weight = *weight;
+  }
+  *out = read;
+  return true;
+}
+
+}  // namespace
+
+namespace flyx {
+
+bool build_capi_request(flyx_session* s, const flyx_request* req, Request* out, std::string* msg) {
   Request& rq = *out;
   rq = Request{};
   rq.chat = false;
@@ -82,6 +93,8 @@ bool build_capi_request(flyx_session* s, const flyx_request* req, flyx::Request*
   if (req->n_stop < 0) return *msg = "n_stop must be non-negative", false;
   for (int i = 0; i < req->n_stop; ++i)
     if (req->stop && req->stop[i]) rq.gen.stop.push_back(req->stop[i]);
+  if (!read_workload_choice(req->workload, req->first_output_weight, &rq.gen.workload, msg)) return false;
+  rq.gen.streams = req->whole_reply == 0;
 
   std::vector<ojson>& tools = rq.tools;
   ReplyRules& rules = rq.rules;
@@ -134,12 +147,16 @@ bool build_capi_request(flyx_session* s, const flyx_request* req, flyx::Request*
   return true;
 }
 
+}  // namespace flyx
+
+namespace {
+
 template <class Configure, class Execute>
 int run_capi_request(flyx_session* s, const flyx_request* req, flyx_usage* usage, flyx_error* err,
                      Configure&& configure, Execute&& execute) {
   return run_capi(err, [&](std::string* msg) -> bool {
     flyx::Request rq;
-    if (!build_capi_request(s, req, &rq, msg) || !configure(&rq, msg)) return false;
+    if (!flyx::build_capi_request(s, req, &rq, msg) || !configure(&rq, msg)) return false;
     flyx::RenderedChat rc;
     flyx::PreparedRequest prepared;
     if (!flyx::render_request(s->engine->chat(), s->engine->tokenizer(), rq, &rc, msg) ||
@@ -200,6 +217,7 @@ flyx_engine* flyx_load(const char* path, const flyx_load_options* opts, flyx_err
           if (opts->vision_max_tokens < 0) return *msg = "vision_max_tokens must be non-negative", false;
           if (opts->vision_max_tokens > 0) o.vision_max_tokens = opts->vision_max_tokens;
           if (opts->resource_plan_file && *opts->resource_plan_file) o.resource_plan_file = opts->resource_plan_file;
+          if (!read_workload_choice(opts->workload, opts->first_output_weight, &o.workload, msg)) return false;
         }
         if (!e->e->load(path, o, msg)) return false;
         out = e.release();

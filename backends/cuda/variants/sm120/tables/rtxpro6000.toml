@@ -19,7 +19,7 @@ moe_q8_l1 = false  # the RTX 5090's, not measured here
 # 428.3 from the page's start; at 7 drafts 412.5 and 412.5.  The L40S, H100 and A100 ran these shapes as fast or
 # faster from the page's start as from 2 to 96 KiB on (their tables say none).
 nvfp4_planes_kib = 192
-# A one-row round asks L2 for its five best-guessed experts ahead of a sparse MoE (guess_k; regions/layers.cpp:
+# A one-row round asks L2 for its five best-guessed experts ahead of a sparse MoE (guess_k; regions/rel_attention.cpp:
 # rel_attn_layer): of 3 to 6, the count whose rounds were the shortest here.  A round of more rows keeps the options'
 # own, every top_k expert's gate|up planes (prefetch_k, prefetch): this table names no count for them.  The settings
 # are timed on Inkling-2-Mini NVFP4 (ggml-org's GGUF) with its DSpark drafter: `FLYX_ADAPTIVE=0 flyx bench MODEL
@@ -32,7 +32,7 @@ nvfp4_planes_kib = 192
 # (prefetch=15) and no request (expert_prefetch=0).
 guess_experts = 5
 # Eight blocks ask a relative attention block's input projections of L2 as the block starts (blocks_ahead;
-# regions/layers.cpp: rel_attn_layer), while the sublayer boundary's kernel, the loop controllers and the norms leave
+# regions/rel_attention.cpp), while the sublayer boundary's kernel, the loop controllers and the norms leave
 # the bus idle: of 0, 6, 8 and 11, the count whose rounds were the shortest here.  Timed on Inkling-2-Mini NVFP4
 # (ggml-org's GGUF) with its DSpark drafter: `FLYX_ADAPTIVE=0 flyx bench MODEL --ctx max --prompts SET -n 256
 # --temperature 0 --cycle K --backend-opt ahead_blocks=N` (SET: the first two prompts of bench/prompts/chat_short.jsonl

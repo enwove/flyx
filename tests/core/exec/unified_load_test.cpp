@@ -113,8 +113,8 @@ int main(int argc, char** argv) {
       flyx_bmodel* m = nullptr;
       const int rc = host->open(&desc, &oo, &m);
       const std::string why = host->last_error();
-      check(rc != 0 && !m && why.find("bad value") != std::string::npos &&
-                why.find("expert_path") != std::string::npos,
+      check(rc != 0 && !m && why.find("expert_path takes ") != std::string::npos &&
+                why.find("not \"cpu\"") != std::string::npos,
             "CUDA rejects expert_path=cpu: " + why);
       if (m) host->close(m);
     }
@@ -296,6 +296,8 @@ int main(int argc, char** argv) {
     constexpr uint64_t kDropInPublish = 512ull * kMiB;
     static uint64_t s_free_vram = kInitialFree;
     static uint64_t s_drop_vram = 0;
+    static uint64_t session_pin = 0, session_target = 0;
+    static int memory_reads = 0;
     static auto demand_for = [](const flyx_seq_layout* layout) -> uint64_t {
       if (!layout || layout->max_ctx <= 0) return 0;
       const int64_t eff = layout->demand_end > 0
@@ -311,6 +313,7 @@ int main(int argc, char** argv) {
     const auto orig_place_weights = probe.place_weights;
 
     probe.memory = [](flyx_bmodel*, flyx_memory_info* out) {
+      ++memory_reads;
       *out = {};
       out->total = kTotalVram;
       out->free = s_free_vram;
@@ -323,8 +326,7 @@ int main(int argc, char** argv) {
       out->paged = 1;
       out->device = 0;
       out->unpaged_device = 0;
-      out->host = 0;
-      out->pinned = 0;
+      out->host = out->pinned = session_pin;
       out->host_mapped = 0;
       out->demand_device = demand_for(layout);
       return 0;
@@ -337,20 +339,26 @@ int main(int argc, char** argv) {
       size->paged = 1;
       size->device = 0;
       size->unpaged_device = 0;
-      size->host = 0;
-      size->pinned = 0;
+      size->host = size->pinned = session_pin;
       size->host_mapped = 0;
       size->demand_device = demand_for(layout);
       for (int32_t i = 0; i < std::min(n, size->n_kv_home); ++i) homes[i] = FLYX_KV_HOME_PAGED;
       return 0;
     };
-    probe.kv_pool_usage = [](flyx_bmodel*, uint64_t, int64_t, flyx_kv_pool_usage* out) {
+    probe.kv_pool_usage = [](flyx_bmodel*, uint64_t session, int64_t end, flyx_kv_pool_usage* out) {
       *out = {};
+      if (session && end) out->demand_target = session_target;
       return 0;
     };
     probe.place_weights = [](flyx_bmodel* m, const flyx_res_layout* layout) {
       if (s_drop_vram && s_free_vram > s_drop_vram) s_free_vram -= s_drop_vram;
       return host->place_weights(m, layout);
+    };
+
+    // Whether the engine's decode budget follows the device's memory now, whenever its next reading is due.
+    const auto follows = [](Engine& e) {
+      e.take_device_memory();
+      return e.device_budget_moved();
     };
 
     EngineOptions auto_opts = o;
@@ -373,7 +381,192 @@ int main(int argc, char** argv) {
         check(baseline_ctx > 256 && baseline_ctx < 4096, "baseline --ctx max is bounded inside (256, 4096)");
         check(e->fits_shared_kv(baseline_ctx, nullptr, {}, &fc),
               "baseline full context passes fits_shared_kv");
+        // Other programs take memory with the context at the most the budget holds: moved, the budget would refuse it.
+        s_free_vram -= 512 * kMiB;
+        check(!follows(*e), "the budget stays where the context served would not fit the memory left");
+        check(e->fits_shared_kv(baseline_ctx, nullptr, {}, &fc), "  and the context is still admitted");
+        Session session(e.get());
+        check(session.init(&err), "session after a refused shrink: " + err);
+        exec::UnifiedExecutionLoop loop;
+        loop.bind(e->make_unified_loop_context(session.plan_session_id(), 40), unified_session_binding(*e, session, 0));
+        const auto epoch = e->decode_state_epoch();
+        const auto prompt = e->make_unified_work_batch(40, 0, false, session.plan_session_id());
+        check(loop.prepare_step(prompt).ok && e->decode_state_epoch() == epoch,
+              "a prompt does not retry a refused full-context solve before the next poll");
       }
+    }
+
+    // The decode budget follows the device's memory while a model is loaded: taken by other programs or given back.
+    if (baseline_ctx > 0) {
+      s_free_vram = kInitialFree;
+      EngineOptions half = auto_opts;
+      half.ctx_max = false;
+      half.max_ctx = baseline_ctx / 2;
+      auto e = std::make_unique<Engine>();
+      err.clear();
+      const bool ok = e->load(argv[1], half, &err);
+      check(ok, "load at half the context: " + err);
+      if (ok) {
+        Engine::KvForecast fc{};
+        // The first poll is due immediately after load. A preview must leave it for the first reply.
+        s_free_vram -= 512 * kMiB;
+        exec::PrefillPreview initial_preview;
+        const auto step = Generation::preview_prefill(*e, 40, initial_preview);
+        check(step.ok && !e->device_budget_moved(), "preview leaves the decode budget alone: " + step.error);
+        s_free_vram += 384 * kMiB;
+        memory_reads = 0;
+        check(!e->follow_device_memory() && memory_reads == 1, "the first reply polls and ignores a small drop");
+        s_free_vram -= 512 * kMiB;
+        check(follows(*e), "the budget follows what other programs took");
+        check(e->fits_shared_kv(half.max_ctx, nullptr, {}, &fc), "  and the context served is still admitted");
+        check(e->device_budget_moved(), "  the decode layout bound is of the budget before");
+        e->decode_home_solved();
+        check(!follows(*e), "  once");
+        s_free_vram += 512 * kMiB;
+        check(follows(*e), "the budget follows what they gave back");
+        e->decode_home_solved();
+
+        // Memory falls between the reply's poll and its prompt. The prompt sees it first. The round must
+        // not ask the backend for the pages the prompt just gave up, even on a hit for the old decode layout.
+        Session session(e.get());
+        check(session.init(&err), "session for a budget change during prefill: " + err);
+        const auto id = session.plan_session_id();
+        exec::UnifiedExecutionLoop loop;
+        auto ctx = e->make_unified_loop_context(id, 40);
+        uint64_t quoted = 0;
+        ctx.snapshot_state = [&, snapshot = ctx.snapshot_state](const plan::WorkBatch& work) {
+          auto state = snapshot(work);
+          if (!work.is_decode_round) quoted = state.decode_budgets.value().device_bytes;
+          return state;
+        };
+        loop.bind(ctx, unified_session_binding(*e, session, 0));
+        const auto prompt = e->make_unified_work_batch(40, 0, false, id);
+        const auto round = e->make_unified_work_batch(1, 40, true, id);
+        const auto ceiling = [&] { return loop.plan_request(round).state.budgets.device_bytes; };
+        const uint64_t before = ceiling();
+        s_free_vram -= 512 * kMiB;
+        exec::PrefillPreview preview;
+        check(loop.prepare_step(prompt, {}, &preview).ok && ceiling() == before && !e->device_budget_moved(),
+              "a preview cannot change the loaded budget");
+        memory_reads = 0;
+        const auto pass = loop.prepare_step(prompt);
+        check(pass.ok, "prompt with less device room: " + pass.error);
+        check(memory_reads == 1, "one device reading for the prompt and its return to decode");
+        check(quoted == before - 512 * kMiB && ceiling() == quoted && e->device_budget_moved(),
+              "the prompt prices the return and the round binds on the same reduced budget");
+        static uint64_t published = 0;
+        const auto enter = probe.enter_decode;
+        probe.enter_decode = [](flyx_bmodel* m, const flyx_res_pass_plan* plan) {
+          published = plan->device_budget_bytes;
+          return host->enter_decode(m, plan);
+        };
+        const auto decoded = loop.prepare_step(round);
+        probe.enter_decode = enter;
+        check(decoded.ok && memory_reads == 1, "decode uses the new ceiling without another poll: " + decoded.error);
+        check(published == quoted + e->decode_pool_fragment_room() + decoded.plan.lent_graph_bytes,
+              "the backend gets the reduced ceiling with the round's own pool and graph room");
+        e->decode_home_solved();
+        s_free_vram += 512 * kMiB;
+        check(loop.prepare_step(prompt).ok && ceiling() == before - 512 * kMiB && !e->device_budget_moved(),
+              "a prompt cannot grow the decode budget before its next poll");
+        check(follows(*e) && ceiling() == before, "a later poll restores the old ceiling");
+        e->decode_home_solved();
+
+        // The same change between two passes, after the planner chose the split. Only the actual bind
+        // can change the budget, even if compilation of the second pass sees the smaller reading.
+        auto split = prompt;
+        split.prefill_passes = plan::PrefillPassInputs{.end = 40, .explicit_chunk = 24};
+        s_free_vram -= 128 * kMiB;
+        const auto first = loop.prepare_step(split);
+        check(first.ok && first.passes && first.passes->passes() == 2 && ceiling() == before,
+              "the first pass ignores small changes in free memory: " + first.error);
+        if (first.passes && first.passes->passes() == 2) {
+          plan::PrefillPassCursor cursor{first.passes->first().end(), 1};
+          plan::PrefillPass pass2;
+          check(first.passes->next(&cursor, &pass2), "the split covers the rest of the prompt");
+          const auto work = e->make_unified_work_batch(pass2.rows, pass2.pos, false, id);
+          s_free_vram -= 384 * kMiB;
+          {
+            auto ahead = loop.compile_prefill_pass_ahead(work, first.plan, pass2, *first.passes);
+            check(!e->plan_allocator().ahead_joined(), "the narrower tail starts its own compilation");
+            check(!e->device_budget_moved() && ceiling() == before, "compiling a pass cannot move the budget");
+          }
+          memory_reads = 0;
+          const auto second = loop.prepare_prefill_pass(work, first.plan, pass2, *first.passes);
+          check(second.ok && memory_reads == 1 && ceiling() == before - 512 * kMiB,
+                "a later pass follows a drop with its own single reading: " + second.error);
+        }
+      }
+    }
+
+    // The live reading already accounts for sessions opened beyond the one committed at load.
+    if (baseline_ctx > 0) {
+      const auto host_pinned = probe.host_pinned;
+      static uint64_t used = 0;
+      session_pin = 64 * kMiB;
+      probe.host_pinned = [](uint64_t* usage, uint64_t* cap) {
+        *usage = used;
+        *cap = 1024 * kMiB;
+        return 0;
+      };
+      os::ScopedHostMemoryForTest memory([] {
+        os::HostMemory hm{};
+        hm.total = hm.host_total = 8192 * kMiB;
+        hm.available = hm.host_available = 4096 * kMiB - used;
+        return hm;
+      });
+      s_free_vram = kInitialFree;
+      EngineOptions opts = auto_opts;
+      opts.ctx_max = false;
+      opts.max_ctx = baseline_ctx * 3 / 8;
+      opts.ram_reserve = 0;
+      opts.host_reserved = 0;
+      const auto verify = [&] {
+        auto e = std::make_unique<Engine>();
+        err.clear();
+        const bool ok = e->load(argv[1], opts, &err, /*session_limit=*/0);
+        check(ok, "load for an extra session: " + err);
+        if (!ok) return;
+        Session a(e.get()), b(e.get());
+        const bool both = a.init(&err) && b.init(&err);
+        check(both, "open a session past the committed one: " + err);
+        if (!both) return;
+        used = 2 * session_pin;
+        const auto id = a.plan_session_id();
+        exec::UnifiedExecutionLoop loop;
+        loop.bind(e->make_unified_loop_context(id, 40), unified_session_binding(*e, a, 0));
+        const auto round = e->make_unified_work_batch(1, 40, true, id);
+        const auto before = loop.plan_request(round).state.budgets;
+        s_free_vram -= 512 * kMiB;
+        const auto pass = loop.prepare_step(e->make_unified_work_batch(40, 0, false, id));
+        const auto after = loop.plan_request(round).state.budgets;
+        check(pass.ok && e->device_budget_moved(), "shrink with an extra session: " + pass.error);
+        check(before.pinned_bytes == 1024 * kMiB - used && after.pinned_bytes == before.pinned_bytes,
+              "the extra session's pinned memory is charged once across a move");
+        check(after.ram_bytes == before.ram_bytes, "the extra session's RAM is charged once across a move");
+
+        // Both requests were admitted before either mapped any K/V. One full context still fits after
+        // the drop but the two requests together would not.
+        e->decode_home_solved();
+        s_free_vram = kInitialFree;
+        check(follows(*e), "restore the budget before admitting both requests");
+        e->decode_home_solved();
+        Engine::KvForecast first, next;
+        check(e->fits_shared_kv(opts.max_ctx, nullptr, {}, &first), "admit the first long request");
+        first.session_id = id;
+        session_target = first.demand_device;
+        const auto together = [&] { return e->fits_shared_kv(opts.max_ctx, &b, {first}, &next, &b.plan()); };
+        check(together(), "admit the second long request beside the first");
+        e->set_running_kv_check(together);
+        s_free_vram -= before.device_bytes * 2 / 5;
+        const auto prompt = loop.prepare_step(e->make_unified_work_batch(40, 0, false, id));
+        check(prompt.ok && together() && !e->device_budget_moved(), "a move must preserve both admissions");
+        e->set_running_kv_check({});
+        check(follows(*e) && !together(), "the same drop fits one request when the other ends");
+      };
+      verify();
+      probe.host_pinned = host_pinned;
+      session_pin = session_target = 0;
     }
 
     // 2. --ctx max with 512 MiB drop during place_weights: must reconcile down and pass fits_shared_kv.
@@ -468,7 +661,7 @@ int main(int argc, char** argv) {
       };
 
       s_zero_demand = true;
-      const uint64_t pad = plan::steady_headroom_pad(256ull * kMiB, os::gpu_memory_paged(), /*decode_shape=*/true);
+      const uint64_t pad = plan::steady_headroom_pad(256ull * kMiB, os::gpu_memory_paged(), /*asked=*/true);
       // Keep device room below all-weights + 4K KV so strata:2 keeps kv_exact on host RAM.
       s_free_vram = 256ull * kMiB + pad + 1024ull * 1024;
       s_drop_vram = 0;
@@ -700,8 +893,8 @@ int main(int argc, char** argv) {
       check(e->has_drafter(), "has_drafter() true when MTP active");
       const plan::WorkBatch wb_on = e->make_unified_work_batch(1, 0, true, s.plan_session_id());
       const interfaces::SessionBinding sb_on = unified_session_binding(*e, s, 0);
-      check(wb_on.speculation && wb_on.round_width == 3 && sb_on.speculation,
-            "active drafter enables speculation and round_width");
+      check(wb_on.speculation && wb_on.round_width == 3 && wb_on.draft_share == 1.0 && sb_on.speculation,
+            "active drafter enables speculation and round_width, its rounds drafting");
       check(wb_on.allow_host_compute && !wb_on.force_host_compute,
             "default backend_options sets allow_host_compute=true, force_host_compute=false");
 
@@ -712,8 +905,8 @@ int main(int argc, char** argv) {
       check(!e->has_drafter(), "has_drafter() false when drafter==none with model_->drafters() > 0");
       const plan::WorkBatch wb_off = e->make_unified_work_batch(1, 0, true, s.plan_session_id());
       const interfaces::SessionBinding sb_off = unified_session_binding(*e, s, 0);
-      check(!wb_off.speculation && wb_off.round_width == 0 && !sb_off.speculation,
-            "drafter==none yields speculation==false and round_width==0 despite model_->drafters() > 0");
+      check(!wb_off.speculation && wb_off.round_width == 0 && wb_off.draft_share == 0.0 && !sb_off.speculation,
+            "drafter==none yields speculation==false, round_width==0 and draft_share==0 despite drafters() > 0");
     }
 
     // Auto width (-1) uses expected_round_rows - 1 (never hardcoded <= 4): check both Engine auto width and a
@@ -731,8 +924,8 @@ int main(int argc, char** argv) {
       const int exp_w = std::max(
           0, plan::expected_round_rows(e_auto->model(), true, -1, auto_opts.adaptive, auto_opts.draft_trees) - 1);
       const plan::WorkBatch wb_auto = e_auto->make_unified_work_batch(1, 0, true, 0);
-      check(wb_auto.speculation && wb_auto.round_width == exp_w,
-            "auto decode round_width matches expected_round_rows - 1");
+      check(wb_auto.speculation && wb_auto.round_width == exp_w && wb_auto.draft_share == 1.0,
+            "auto decode round_width matches expected_round_rows - 1, its rounds drafting");
 
       struct DFlash2StubModel final : interfaces::Model {
         flyx_model_desc d{};
@@ -799,8 +992,8 @@ int main(int argc, char** argv) {
     mapped_opts.backend_options = "expert_path=mapped";
     check(e->load(argv[1], mapped_opts, &err), "load tiny model with opt.drafter=none, expert_path=mapped: " + err);
     const plan::WorkBatch wb_mapped = e->make_unified_work_batch(1, 0, true, 0);
-    check(!e->has_drafter() && !wb_mapped.speculation && wb_mapped.round_width == 0,
-          "real load with opt.drafter=none yields speculation==false and round_width==0");
+    check(!e->has_drafter() && !wb_mapped.speculation && wb_mapped.round_width == 0 && wb_mapped.draft_share == 0.0,
+          "real load with opt.drafter=none yields speculation==false, round_width==0 and draft_share==0");
     check(!wb_mapped.allow_host_compute && !wb_mapped.force_host_compute,
           "cached expert_path=mapped sets allow_host_compute=false, force_host_compute=false");
 
@@ -812,7 +1005,7 @@ int main(int argc, char** argv) {
           "cached expert_path=hybrid sets allow_host_compute=true, force_host_compute=true");
   }
 
-  // The default's FP8 K/V caches are a preference (engine.cpp load_unified): where the backend refuses them for a
+  // The default's FP8 K/V caches are a preference (engine_load.cpp load_unified): where the backend refuses them for a
   // model (CUDA, a shape its FP8 kernels lack: Qwen3-14B's 5 query heads a KV head), the model loads with binary16
   // ones, which its planner and sessions then price and bind as under --kv 16; an explicit --kv fp8 is refused with
   // the backend's reason, never retried.
@@ -869,7 +1062,6 @@ int main(int argc, char** argv) {
     static int s_memory_calls = 0;
     static int s_ws_calls = 0;
     const auto orig_memory = probe.memory;
-    const auto orig_prefill_ws = probe.prefill_workspace;
     const auto orig_carried_ws = probe.prefill_carried_workspace;
     probe.memory = [](flyx_bmodel*, flyx_memory_info* out) {
       ++s_memory_calls;
@@ -879,14 +1071,13 @@ int main(int argc, char** argv) {
       out->granularity = 2ull << 20;
       return 0;
     };
-    probe.prefill_workspace = [](flyx_bmodel*, const flyx_program* prog, uint64_t* ws, uint64_t* cpr) {
+    probe.prefill_carried_workspace = [](flyx_bmodel*, const flyx_program* prog, uint64_t* ws, uint64_t* cpr) {
       ++s_ws_calls;
       const uint64_t rows = prog && prog->max_rows > 0 ? uint64_t(prog->max_rows) : 1ull;
       if (ws) *ws = rows * 4096ull;
       if (cpr) *cpr = 4096ull;
       return 0;
     };
-    probe.prefill_carried_workspace = probe.prefill_workspace;
 
     auto e = std::make_unique<Engine>();
     EngineOptions snap_opts = o;
@@ -919,7 +1110,7 @@ int main(int argc, char** argv) {
             "api_->memory queried exactly once across all candidate shapes in a single prepare_step (got " +
                 std::to_string(s_memory_calls) + ")");
       check(s_ws_calls >= 3,
-            "shape-dependent prefill_workspace still queried per candidate shape (got " + std::to_string(s_ws_calls) + ")");
+            "prefill_carried_workspace still queried per candidate shape (got " + std::to_string(s_ws_calls) + ")");
 
       // A second prepare_step captures a fresh snapshot (queries api_->memory once more).
       const exec::PreparedStep p2 = loop.prepare_step(wb, {}, &preview);
@@ -934,7 +1125,6 @@ int main(int argc, char** argv) {
                 std::to_string(s_memory_calls) + ")");
     }
     probe.memory = orig_memory;
-    probe.prefill_workspace = orig_prefill_ws;
     probe.prefill_carried_workspace = orig_carried_ws;
   }
 
@@ -954,7 +1144,6 @@ int main(int argc, char** argv) {
     const auto orig_memory = probe.memory;
     const auto orig_seq_kv_geom = probe.seq_kv_geometry;
     const auto orig_abilities = probe.backend_abilities;
-    const auto orig_prefill_ws = probe.prefill_workspace;
     const auto orig_carried_ws = probe.prefill_carried_workspace;
     const auto orig_reserve = probe.reserve_resources;
     const auto orig_enter_prefill = probe.enter_prefill;
@@ -983,13 +1172,12 @@ int main(int argc, char** argv) {
       out->prefill_launch_rows = s_hosted_qsa ? 65535 : s_cap_rows;
       return 0;
     };
-    probe.prefill_workspace = [](flyx_bmodel*, const flyx_program* prog, uint64_t* ws, uint64_t* cpr) {
+    probe.prefill_carried_workspace = [](flyx_bmodel*, const flyx_program* prog, uint64_t* ws, uint64_t* cpr) {
       const uint64_t rows = prog && prog->max_rows > 0 ? uint64_t(prog->max_rows) : 1ull;
       if (ws) *ws = rows * 4096ull;
       if (cpr) *cpr = 4096ull;
       return 0;
     };
-    probe.prefill_carried_workspace = probe.prefill_workspace;
     probe.reserve_resources = [](flyx_bmodel* m, const flyx_res_layout* layout) {
       s_reserved_va.clear();
       s_reserved_name.clear();
@@ -1097,7 +1285,6 @@ int main(int argc, char** argv) {
     probe.memory = orig_memory;
     probe.seq_kv_geometry = orig_seq_kv_geom;
     probe.backend_abilities = orig_abilities;
-    probe.prefill_workspace = orig_prefill_ws;
     probe.prefill_carried_workspace = orig_carried_ws;
     probe.reserve_resources = orig_reserve;
     probe.enter_prefill = orig_enter_prefill;
@@ -1600,7 +1787,7 @@ int main(int argc, char** argv) {
     EngineOptions grow_opts = o;
     grow_opts.max_ctx = 512;
     grow_opts.vram_reserve = 256 * kMiB;
-    const uint64_t kept = 256 * kMiB + plan::steady_headroom_pad(256 * kMiB, os::gpu_memory_paged(), true);
+    const uint64_t kept = 256 * kMiB + plan::steady_headroom_pad(256 * kMiB, os::gpu_memory_paged(), /*asked=*/true);
     constexpr uint64_t kRoom = 32 * kMiB;
     auto load_with = [&](uint64_t growth) {
       s_room = kept + kRoom;
@@ -1618,6 +1805,26 @@ int main(int argc, char** argv) {
     check(!grown && s_entered.size() == 2 && s_entered[0] == first && s_entered[1] < first,
           "sessions grown at the decode publish past their room: the layout solved again at their bills, holding "
           "less (" + std::to_string(s_entered.size()) + " publishes), and the load refused: " + err);
+
+    // Windows counts a mapping a while after it returns, the process's own use at once: the free memory read right after
+    // the publish still holds the layout's bytes.  The load reads it once they are counted: sessions grown to all that
+    // is free without the layout (less the reserve and the 16 MiB kept for the load's end) get it solved again.
+    static int s_uncounted = 0;  // readings after the publish that do not count its mapping yet
+    probe.memory = [](flyx_bmodel*, flyx_memory_info* out) {
+      *out = {};
+      out->total = 4096 * kMiB;
+      out->paged_device = s_held;
+      out->process = 64 * kMiB + s_held;
+      const uint64_t counted = !s_entered.empty() && s_uncounted > 0 ? (--s_uncounted, 0) : s_held;
+      out->free = s_room > counted ? s_room - counted : 0;
+      out->granularity = 4096;
+      return 0;
+    };
+    s_uncounted = 5;
+    const bool late = load_with(kept + kRoom - (256 + 16) * kMiB);
+    check(!late && s_entered.size() == 2 && s_uncounted == 0,
+          "a mapping counted late is waited for (" + std::to_string(s_entered.size()) + " publishes, " +
+              std::to_string(s_uncounted) + " readings left): " + err);
     probe = saved;
   }
 
@@ -1671,7 +1878,7 @@ int main(int argc, char** argv) {
     EngineOptions room_opts = o;
     room_opts.max_ctx = 512;
     room_opts.vram_reserve = 256 * kMiB;
-    const uint64_t kept = 256 * kMiB + plan::steady_headroom_pad(256 * kMiB, os::gpu_memory_paged(), true);
+    const uint64_t kept = 256 * kMiB + plan::steady_headroom_pad(256 * kMiB, os::gpu_memory_paged(), /*asked=*/true);
     // The rows of the room the load keeps, -1 where it fails, with `free` bytes past the reserve and the pad.
     const auto rows_kept = [&](uint64_t free, uint64_t demand) {
       s_room = kept + free;

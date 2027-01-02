@@ -13,7 +13,8 @@
 
 namespace flyx::cuda::paged {
 
-// A step a traversal opens: its identity (the plan's StepEntry kind, visit, slice) and the bytes its ops carve.
+// A step a traversal opens: its identity (the plan's StepEntry kind, visit, slice) and the bytes its ops carve.  A
+// published step reads the same, its bytes those the plan packed for it in the arena.
 struct StepNeed {
   int kind = 0;
   int visit = -1;
@@ -21,32 +22,21 @@ struct StepNeed {
   size_t workspace_bytes = 0;
 };
 
-// A published step as the check reads it.
-struct DeclaredStep {
-  int kind = 0;
-  int visit = -1;
-  int slice = 0;
-  size_t workspace_bytes = 0;  // the manifest's op sizing for the step (0: none declared)
-  bool in_arena = false;       // packed in the streaming arena; else the fixed-VA workspace object backs it
-};
-
 struct StepPreflight {
   std::string error;           // "" when every step checked fits
   bool workspace = false;      // the error is a workspace that does not fit (else a step the plan lists elsewhere)
   size_t checked = 0;          // steps whose workspace was checked
-  size_t arena = 0, fixed = 0;  // of them: in the arena, on the fixed VA
   bool stopped = false;        // a step the plan does not list at its place ended the check (not strict)
 };
 
-// Step i of `needs` against step i of `declared`.  An arena step takes no more than its packed bytes; a fixed-VA step no
-// more than it declared (where it declared any) nor than the workspace object's reserved VA (`va_bytes`, where there
-// is one): no byte of slack either way.  A step whose identity differs from the plan's at its place is an error when
-// `strict` (begin_step would refuse it: paged weights and row results bind by the plan's step), else the check stops
-// there and leaves the rest to begin_step.  Needs past the plan's steps are the same mismatch, and so, when `strict`,
-// are plan steps past the needs: a pass that never opens them would leave the pulls its last step issues for them, their
-// stagings and the tail preload's last step to finish_pass, after every kernel ran.
-inline StepPreflight preflight_steps(const std::vector<DeclaredStep>& declared, const std::vector<StepNeed>& needs,
-                                     bool has_va, size_t va_bytes, bool strict) {
+// Step i of `needs` against step i of `declared`, whose bytes it may not exceed: no byte of slack.  A step whose
+// identity differs from the plan's at its place is an error when `strict` (begin_step would refuse it: paged weights
+// and row results bind by the plan's step), else the check stops there and leaves the rest to begin_step.  Needs past
+// the plan's steps are the same mismatch, and so, when `strict`, are plan steps past the needs: a pass that never opens
+// them would leave the pulls its last step issues for them, their stagings and the tail preload's last step to
+// finish_pass, after every kernel ran.
+inline StepPreflight preflight_steps(const std::vector<StepNeed>& declared, const std::vector<StepNeed>& needs,
+                                     bool strict) {
   StepPreflight out;
   auto at = [](size_t i, int kind, int visit, int slice) {
     return "step " + std::to_string(i) + " (kind " + std::to_string(kind) + ", visit " + std::to_string(visit) +
@@ -66,37 +56,17 @@ inline StepPreflight preflight_steps(const std::vector<DeclaredStep>& declared, 
                        : std::string("lists no more steps (") + std::to_string(declared.size()) + ")");
       return out;
     }
-    const DeclaredStep& d = declared[i];
-    if (d.in_arena) {
-      if (n.workspace_bytes > d.workspace_bytes) {
-        out.workspace = true;
-        out.error = "prefill preflight: " + at(i, n.kind, n.visit, n.slice) + " carves " +
-                    std::to_string(n.workspace_bytes) + " B of workspace, past the " +
-                    std::to_string(d.workspace_bytes) + " B its plan packed in the arena";
-        return out;
-      }
-      ++out.arena;
-    } else {
-      if (d.workspace_bytes > 0 && n.workspace_bytes > d.workspace_bytes) {
-        out.workspace = true;
-        out.error = "prefill preflight: " + at(i, n.kind, n.visit, n.slice) + " carves " +
-                    std::to_string(n.workspace_bytes) + " B of fixed-VA workspace, past the " +
-                    std::to_string(d.workspace_bytes) + " B its plan declared";
-        return out;
-      }
-      if (has_va && n.workspace_bytes > va_bytes) {
-        out.workspace = true;
-        out.error = "prefill preflight: " + at(i, n.kind, n.visit, n.slice) + " carves " +
-                    std::to_string(n.workspace_bytes) + " B of fixed-VA workspace, past the " +
-                    std::to_string(va_bytes) + " B of address space the workspace reserved";
-        return out;
-      }
-      ++out.fixed;
+    if (const size_t packed = declared[i].workspace_bytes; n.workspace_bytes > packed) {
+      out.workspace = true;
+      out.error = "prefill preflight: " + at(i, n.kind, n.visit, n.slice) + " carves " +
+                  std::to_string(n.workspace_bytes) + " B of workspace, past the " + std::to_string(packed) +
+                  " B its plan packed in the arena";
+      return out;
     }
     ++out.checked;
   }
   if (strict && declared.size() > needs.size()) {
-    const DeclaredStep& d = declared[needs.size()];
+    const StepNeed& d = declared[needs.size()];
     out.error = "prefill preflight: the plan lists " + std::to_string(declared.size()) + " steps, the traversal opens " +
                 std::to_string(needs.size()) + ": it never opens " + at(needs.size(), d.kind, d.visit, d.slice);
   }

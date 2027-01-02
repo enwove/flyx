@@ -10,6 +10,16 @@
 
 namespace flyx::cuda::paged {
 
+struct GranuleRange {
+  size_t first_g = 0;
+  size_t end_g = 0;
+};
+
+// The granules of `gran` bytes that bytes [offset, offset + bytes) touch.
+inline GranuleRange granules_of(size_t offset, size_t bytes, size_t gran) {
+  return {offset / gran, (offset + bytes + gran - 1) / gran};
+}
+
 // Marks the granules of `gran` bytes that bytes [offset, offset + bytes) touch, those past the map left out.  Whether
 // it marked any.
 inline bool mark_granules(std::vector<uint8_t>& map, size_t offset, size_t bytes, size_t gran) {

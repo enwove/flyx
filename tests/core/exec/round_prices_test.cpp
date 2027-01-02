@@ -49,21 +49,26 @@ void check_finish() {
   timed.timed = r.timed;
   timed.lookup_ms = r.lookup_ms;
 
-  r.finish(p, /*strict=*/true);
+  r.finish(p, /*strict=*/true, /*learns=*/true);
   check(r.chosen && r.complete(p) && r.first_timed_ms() == 10.0, "every round priced");
+  check(r.round_costs.learns() && r.lookup_costs.learns(), "the costs learn");
   check(r.ms[1] == 12.0 && r.ms[2] > r.ms[1] && r.ms[3] > r.ms[2] && r.ms[4] == 12.0,
         "strict: the chain of 7 over that of 3, the tree over the chain of 7; the other drafter's as priced");
   check(r.lookup_ms[1] > r.lookup_ms[0], "strict: the wider lookup round costs more");
   check(r.round_costs.size() == 5 && r.lookup_costs.size() == 2 && r.round_costs.cost(2, 64) == r.ms[2],
         "the learned costs start from the prices");
 
-  timed.finish(p, /*strict=*/false);
+  timed.finish(p, /*strict=*/false, /*learns=*/true);
   check(timed.ms[2] == 12.0 && timed.ms[3] == 11.0 && timed.lookup_ms[1] == 11.0, "timed prices stay as timed");
   check(timed.round_costs.cost(3, 64) >= timed.round_costs.cost(2, 64), "the learned costs keep the tree over its chain");
   for (int k = 0; k < 50; ++k) timed.round_costs.observe(0, 64, 20.0);
   check(timed.round_costs.cost(1, 64) > timed.round_costs.cost(0, 64) &&
             timed.round_costs.cost(4, 64) > timed.round_costs.cost(0, 64),
         "  and each drafter's narrowest chain over plain decoding, once that is read dearer than priced");
+  timed.finish(p, /*strict=*/false, /*learns=*/false);
+  check(!timed.round_costs.observe(3, 64, 20.0) && !timed.lookup_costs.observe(0, 64, 20.0) &&
+            timed.round_costs.cost(3, 64) == 11.0,
+        "told not to learn, the costs are the prices");
 
   r.clear();
   check(!r.complete(p) && r.first_timed_ms() == 0.0, "cleared: no round has a price");
@@ -78,8 +83,8 @@ void check_nothing_to_choose() {
   exec::RoundPrices r;
   r.begin(plain, {}, 0);
   check(r.complete(plain), "plain decoding alone needs no price");
-  r.finish(plain, false);
-  check(!r.chosen, "... and nothing is learned for it");
+  r.finish(plain, false, true);
+  check(!r.chosen && !r.round_costs.learns(), "... and nothing is learned for it");
   plain.given_widths = {3};
   plain.given = {nullptr};
   check(!r.complete(plain), "lookup rounds beside it are a choice");

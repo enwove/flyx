@@ -44,11 +44,6 @@ struct ModelOptions {
   bool block_drafters = true;
 };
 
-struct LayerBlocks {
-  int32_t mixer = -1;
-  int32_t ffn = -1;
-};
-
 struct ResolvedHook {
   int32_t block = -1;
   flyx_proj_kind proj = FLYX_PROJ_NONE;
@@ -129,7 +124,6 @@ class Model {
   // Vision encoder execution graph (FLYX_PHASE_VISION): stem -> ViT layers -> projector/merger.
   virtual std::vector<flyx_node> vision_program() const { return {}; }
 
-  virtual ModelPassLayers pass_layers() const { return {}; }
   // Every object the model owns and every step a request runs, in execution order, with sizes from the plan's
   // variables (core/interfaces/resource_manifest.h).  Empty where a model has not declared them.
   virtual ResourceManifest resource_manifest(const ManifestRequest&) const { return {}; }
@@ -169,7 +163,8 @@ std::vector<std::string> model_architectures();
 std::vector<std::string> vision_architectures();
 // The architecture whose model open_model builds for a file that names its architecture `arch` (`arch` for one it does
 // not know).  What is measured on a model (plan::precision_records, plan::draft_records) is kept under it: a file may
-// name its architecture otherwise (Qwen4-35B-A3B's GGUF: qwen4moe, which opens as qwen4exp).
-std::string canonical_architecture(std::string_view arch);
+// name its architecture otherwise (Qwen4-35B-A3B's GGUF: qwen4moe, which opens as qwen4exp).  A name it knows lasts as
+// long as the program (plan::ModelShape keeps it); any other is `arch` itself.
+std::string_view canonical_architecture(std::string_view arch);
 
 }  // namespace flyx::interfaces

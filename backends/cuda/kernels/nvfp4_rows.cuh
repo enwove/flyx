@@ -82,34 +82,13 @@ __device__ __forceinline__ float4 load_quant4(const InT* row, int i) {
   }
 }
 
-// Coalesced single-pass NVFP4 activation quantizer for 4-value-aligned rows (16B for float, 8B for bf16) with
-// K % 16 == 0 and K <= WPR * MAX_ITERS * 128: WPR warps a row, ROWS_PER_CTA rows a block, each warp's chunks of up to
-// 128 values held in registers between the row maximum and the rounding (one read of the row).  4 consecutive lanes
-// share one 16-float NVFP4 block, reading up to 512 contiguous bytes per warp per iteration, reducing block/row amax via
-// warp shuffles (and, WPR > 1, shared memory), and writing up to 64 contiguous bytes of packed e2m1 codes per warp
-// (predicating only the global loads/stores on vec < K / 4 so warp-wide shuffles never diverge on a partial last
-// chunk).  Planes: codes [TERMS][rows][K/2], scales [TERMS][rows][K/16], inv [rows]; the first term's bytes are
-// quantize_rows_nvfp4's (gemm_w4a4.cu), TERMS 2's second term the same rounding of what the first leaves under the
-// same row scale.  InT = bf16 reads up to 256 bytes per warp per iteration (uint2 per lane) and converts each bf16
-// exactly to float32 first.
-template <int TERMS, int MAX_ITERS, int WPR, int ROWS_PER_CTA, typename InT = float>
-__global__ void __launch_bounds__(WPR * 32 * ROWS_PER_CTA)
-    k_nvfp4_rows_coalesced(const InT* __restrict__ x, int ldx, int rows, int K, uint8_t* __restrict__ q,
-                           uint8_t* __restrict__ s, float* __restrict__ inv) {
-  pdl_trigger();
-  pdl_wait();
-  const int tid = int(threadIdx.x);
-  const int warp_in_cta = tid >> 5, lane = tid & 31;
-  const int local_r = warp_in_cta / WPR;
-  const int w = warp_in_cta - local_r * WPR;
-  const int r = int(blockIdx.x) * ROWS_PER_CTA + local_r;
-  const int g = lane >> 2, t = lane & 3;
-  const int chunks = (K + 127) >> 7;  // ceil(K / 128) (each warp handles up to 128 values = 8 blocks per iter)
-  const int k_vecs = K >> 2;          // K / 4 (each lane handles 4 values)
-
-  float4 vals[MAX_ITERS];
-  float bmax[MAX_ITERS];
-  float amax = 0.f;
+// A warp's share of row r of x: its chunks w, w + WPR, .. of 128 values, a lane's four consecutive ones of each, kept
+// in vals, the largest |value| of a lane's block of 16 in bmax and the row's in amax (over its WPR warps through shared
+// memory).  Rows past the last read as zeros.
+template <int WPR, int ROWS_PER_CTA, int MAX_ITERS, typename InT>
+__device__ __forceinline__ void nvfp4_row_read(const InT* x, int ldx, int rows, int r, int local_r, int w, int lane,
+                                               int chunks, int k_vecs, float4 (&vals)[MAX_ITERS],
+                                               float (&bmax)[MAX_ITERS], float& amax) {
   const InT* xr = (r < rows) ? (x + size_t(r) * ldx) : nullptr;
 #pragma unroll
   for (int it = 0; it < MAX_ITERS; ++it) {
@@ -138,6 +117,37 @@ __global__ void __launch_bounds__(WPR * 32 * ROWS_PER_CTA)
 #pragma unroll
     for (int i = 1; i < WPR; ++i) amax = fmaxf(amax, sm_max[local_r][i]);
   }
+}
+
+// Coalesced single-pass NVFP4 activation quantizer for 4-value-aligned rows (16B for float, 8B for bf16) with
+// K % 16 == 0 and K <= WPR * MAX_ITERS * 128: WPR warps a row, ROWS_PER_CTA rows a block, each warp's chunks of up to
+// 128 values held in registers between the row maximum and the rounding (one read of the row).  4 consecutive lanes
+// share one 16-float NVFP4 block, reading up to 512 contiguous bytes per warp per iteration, reducing block/row amax via
+// warp shuffles (and, WPR > 1, shared memory), and writing up to 64 contiguous bytes of packed e2m1 codes per warp
+// (predicating only the global loads/stores on vec < K / 4 so warp-wide shuffles never diverge on a partial last
+// chunk).  Planes: codes [TERMS][rows][K/2], scales [TERMS][rows][K/16], inv [rows]; the first term's bytes are
+// quantize_rows_nvfp4's (gemm_w4a4.cu), TERMS 2's second term the same rounding of what the first leaves under the
+// same row scale.  InT = bf16 reads up to 256 bytes per warp per iteration (uint2 per lane) and converts each bf16
+// exactly to float32 first.
+template <int TERMS, int MAX_ITERS, int WPR, int ROWS_PER_CTA, typename InT = float>
+__global__ void __launch_bounds__(WPR * 32 * ROWS_PER_CTA)
+    k_nvfp4_rows_coalesced(const InT* __restrict__ x, int ldx, int rows, int K, uint8_t* __restrict__ q,
+                           uint8_t* __restrict__ s, float* __restrict__ inv) {
+  pdl_trigger();
+  pdl_wait();
+  const int tid = int(threadIdx.x);
+  const int warp_in_cta = tid >> 5, lane = tid & 31;
+  const int local_r = warp_in_cta / WPR;
+  const int w = warp_in_cta - local_r * WPR;
+  const int r = int(blockIdx.x) * ROWS_PER_CTA + local_r;
+  const int g = lane >> 2, t = lane & 3;
+  const int chunks = (K + 127) >> 7;  // ceil(K / 128) (each warp handles up to 128 values = 8 blocks per iter)
+  const int k_vecs = K >> 2;          // K / 4 (each lane handles 4 values)
+
+  float4 vals[MAX_ITERS];
+  float bmax[MAX_ITERS];
+  float amax = 0.f;
+  nvfp4_row_read<WPR, ROWS_PER_CTA>(x, ldx, rows, r, local_r, w, lane, chunks, k_vecs, vals, bmax, amax);
   if (r >= rows) return;
 
   const float gs = nvfp4_row_scale(amax);

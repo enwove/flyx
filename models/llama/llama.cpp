@@ -13,7 +13,6 @@
 // its taps and context nodes go into the programs here.
 #include "models/llama/llama.h"
 
-#include <cmath>
 #include <stdexcept>
 
 #include "models/common/decoder_tree_model.h"
@@ -33,14 +32,7 @@ struct Config {
 };
 
 // A tensor's name in a GGUF file, from the name python/convert gives it.
-std::string gguf_name(const std::string& name) {
-  if (const char* top = gguf_top_name(name)) return top;
-  const size_t dot = name.find('.', 8);  // "target.L<i>."
-  const std::string_view suffix = std::string_view(name).substr(dot + 1);
-  const char* mapped = gguf_dense_layer_name(suffix, "ffn_norm.weight");
-  if (!mapped) throw std::out_of_range("unknown Qwen3 GGUF tensor: " + name);
-  return "blk." + name.substr(8, dot - 8) + "." + mapped;
-}
+std::string gguf_name(const std::string& name) { return gguf_tensor_name(name, "ffn_norm.weight"); }
 
 void validate_config(const Config& f) {
   if (f.hidden <= 0 || f.layers <= 0 || f.vocab <= 0 || f.inter <= 0 || f.n_heads <= 0 || f.n_kv <= 0 ||
@@ -68,36 +60,6 @@ Config read_gguf_config(const ModelFile& file) {
   return f;
 }
 
-// The target's own adapters (ABI 43): the header's "lora" section, y = W x + scale b (a x) on every linear of every
-// layer with one rank; rank 0: none.  The file names them among the parts a reader must not ignore ("requires",
-// .flyx format 2), so that a build that would read the target without them refuses the file instead.
-struct Lora {
-  int rank = 0;
-  float scale = 1.f;
-};
-
-Lora read_lora(const ModelFile& file) {
-  const json& h = file.header();
-  if (!h.is_object() || !h.contains("lora") || h.at("lora").is_null()) return {};
-  const json& l = h.at("lora");
-  bool required = false;
-  if (h.contains("requires"))
-    for (const auto& r : h.at("requires")) required = required || r == "lora";
-  if (!required)
-    throw std::runtime_error("lora: adapters the file does not require (\"requires\": [\"lora\"], .flyx format 2), "
-                             "which a build without them would read as the plain model: convert the file again");
-  Lora a;
-  a.rank = l.at("rank").get<int>();
-  a.scale = l.at("scale").get<float>();
-  if (a.rank < 1 || !std::isfinite(a.scale) || a.scale == 0.f)
-    throw std::runtime_error("lora: rank " + std::to_string(a.rank) + ", scale " + std::to_string(a.scale) +
-                             " (a rank of 1 or more, a finite scale other than 0)");
-  if (a.rank > kMaxHeadDim)  // bounded as a model's dimensions are (models/model.h)
-    throw std::runtime_error("lora: rank " + std::to_string(a.rank) + ", past any model's (at most " +
-                             std::to_string(kMaxHeadDim) + ")");
-  return a;
-}
-
 Config read_config(const json& c) {
   Config f{};
   f.hidden = c.at("hidden");
@@ -120,7 +82,6 @@ class Llama final : public common::DecoderTreeModel {
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
 
  private:
-  std::vector<int> layers_;  // per layer: attention block, MLP block
 };
 
 bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
@@ -136,99 +97,36 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
                   "checkpoint with python/convert",
            false;
   const Config c = GgufMeta::is(file) ? read_gguf_config(file) : read_config(file.header().at("config"));
-  const Lora lora = GgufMeta::is(file) ? Lora{} : read_lora(file);
-  // A PEFT adapter given beside the model (--lora): Hugging Face's rows, which are this family's in either format.
-  const CompanionLora peft = find_lora(
-      file, {"attn.q", "attn.k", "attn.v", "attn.o", "mlp.gate", "mlp.up", "mlp.down"}, c.layers);
-  if (peft && lora.rank) return *err = "a LoRA adapter (--lora) beside a file with adapters of its own", false;
   trained_ctx_ = c.trained_ctx;
 
-  drafters::TargetSpec target{};
-  target.arch = file.arch();
-  target.hidden = c.hidden;
-  target.vocab = c.vocab;
-  target.layers = c.layers;
-  target.gguf = c.gguf;
-
-  std::vector<int> unclaimed;
-  drafters_reg_.scan(file, target, /*mtp=*/nullptr, &unclaimed);
-  if (!unclaimed.empty()) {  // a file beside the model that is no drafter of its: the family reads nothing else
-    const int i = unclaimed.front();
-    const json& ch = file.header().at("companions").at(size_t(i));
-    if (ch.is_object() && ch.value("arch", "") == "clip")
-      return *err = std::string("a ") + family + " model does not support a vision projector (--mmproj)", false;
-    return *err = "companion file " + std::to_string(i + 1) + ": holds no drafter a " + family + " model takes", false;
-  }
-
+  drafters::TargetSpec target{
+      .arch = file.arch(), .hidden = c.hidden, .vocab = c.vocab, .layers = c.layers, .gguf = c.gguf};
+  drafters_reg_.scan(file, target, /*mtp=*/nullptr, /*unclaimed=*/nullptr);
   std::vector<Drafter> drafters;
-  if (!choose_drafters(o, drafters_reg_.sources(), &drafters, err)) return false;
-  drafters_reg_.validate_selected(file, drafters, target);
-  if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, err)) return false;
+  if (!choose(file, o, target, &drafters, err)) return false;
 
   const int H = c.hidden, layers = c.layers, V = c.vocab, I = c.inter;
-  const int nh = c.n_heads, nkv = c.n_kv, hd = c.head_dim;
   auto n = [&](const std::string& name) { return c.gguf ? gguf_name(name) : name; };  // the file's name for a tensor
   Tables& T = tables_;
-  // A linear's adapter: its a [rank, in] and b [out, rank] beside the linear's weight (python/convert --lora), bf16;
-  // or the PEFT adapter's (--lora), none (rank 0) on a linear it leaves out.
-  auto adapter = [&](const std::string& linear, int64_t out, int64_t in) {
-    if (peft) return T.lora(peft, linear, out, in);
-    const flyx_lora l{T.weight(linear + ".lora_a", {lora.rank, in}), T.weight(linear + ".lora_b", {out, lora.rank}),
-                      lora.rank, lora.scale, -1, -1, 0, 0};
-    for (int w : {l.a, l.b})
-      if (T.weights[size_t(w)].t->dtype != FLYX_DT_BF16)
-        throw std::runtime_error(std::string(T.weights[size_t(w)].t->name) + ": an adapter that is not bf16");
-    return l;
-  };
-  const bool adapted = lora.rank || peft;
   embed_ = T.embed_block(H, V, n);
   head_ = T.head_block(H, V, embed_, 0.0, c.eps, n);
-  target.embed = embed_;
-  target.head = head_;
   AttnBlockSpec attn_spec{H, c.n_heads, c.n_kv, c.head_dim, c.head_dim, FLYX_GATE_NONE, c.theta, 0.0, c.eps};
   attn_spec.qk_norm = qk_norm;
+  common::DecoderTreeSpec tree{.name = family};
   for (int i = 0; i < layers; ++i) {
     const std::string p = "target.L" + std::to_string(i) + ".";
     // A Llama names no q/k norms: a file with them is a Qwen3 checkpoint converted as a Llama.
     if (!qk_norm && (T.has(n(p + "attn.q_norm")) || T.has(n(p + "attn.k_norm"))))
       throw std::runtime_error(p + "attn: q/k norms in a Llama file (a Qwen3 checkpoint converted as Llama?)");
-    layers_.push_back(T.attn_block(p, attn_spec, n));
-    if (adapted) {
-      flyx_attn_block& a = T.blocks[size_t(layers_.back())].attn;
-      a.lora[0] = adapter(p + "attn.q", nh * hd, H);
-      a.lora[1] = adapter(p + "attn.k", nkv * hd, H);
-      a.lora[2] = adapter(p + "attn.v", nkv * hd, H);
-      a.lora[3] = adapter(p + "attn.o", H, nh * hd);
-    } else if (!c.gguf) {  // any of the seven linears' adapters: refused, never read as none
-      for (const char* l : {"attn.q", "attn.k", "attn.v", "attn.o", "mlp.gate", "mlp.up", "mlp.down"})
-        if (T.has(p + l + ".lora_a") || T.has(p + l + ".lora_b"))
-          throw std::runtime_error(p + l + ": adapters without the header's lora section");
-    }
-    layers_.push_back(T.mlp_block(p, H, I, 0.0, c.eps, n));
-    if (adapted) {
-      flyx_mlp_block& f = T.blocks[size_t(layers_.back())].mlp;
-      f.lora[0] = adapter(p + "mlp.gate", I, H);
-      f.lora[1] = adapter(p + "mlp.up", I, H);
-      f.lora[2] = adapter(p + "mlp.down", H, I);
-    }
+    const int attn = T.attn_block(p, attn_spec, n);
+    T.adapt(attn, p);
+    const int mlp = T.mlp_block(p, H, I, 0.0, c.eps, n);
+    T.adapt(mlp, p);
+    tree.layers.push_back({attn, mlp});
   }
-  for (Drafter kind : drafters) {
-    DrafterReach reach;
-    const int blk = drafters_reg_.attach(kind, file, T, target, /*mtp=*/nullptr, &reach);
-    add_drafter(kind, blk, reach);
-  }
+  attach(drafters, file, target);
   finish(H, V);
-  // A Llama layer is attention + MLP: anything else is a bad file, refused
-  // at open rather than priced wrong per layer. The hook re-checks kinds and
-  // reads exact weight bytes from the description per call.
-  for (size_t i = 0; i < layers_.size(); i += 2) {
-    const flyx_block& ab = desc().blocks[layers_[i]];
-    const flyx_block& mb = desc().blocks[layers_[i + 1]];
-    if (ab.kind != FLYX_BLOCK_ATTN) return *err = "layer " + std::to_string(i / 2) + ": not an attention block", false;
-    if (mb.kind != FLYX_BLOCK_MLP)
-      return *err = "layer " + std::to_string(i / 2) + ": not an MLP block", false;
-  }
-  init_decoder_tree_pairs(family, layers_);
+  init_decoder_tree(std::move(tree));
   return true;
 }
 

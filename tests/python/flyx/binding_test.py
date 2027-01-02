@@ -223,6 +223,77 @@ def check_threaded_close():
         lib.flyx_session_free.assert_called_once_with(2)
 
 
+def check_workload_fields():
+    # The objective's fields as the library reads them during each call: the load's, a reply's own (None: NULL, a weight
+    # of 0 a pointer to 0), and whole_reply set where the call hands its caller the reply only once it is whole.
+    lib = Mock()
+    lib.flyx_session_new.return_value = 2
+    seen = []
+
+    def weight_of(struct):
+        return struct.first_output_weight[0] if struct.first_output_weight else None
+
+    def load(_path, opts, _err):
+        seen.append((opts._obj.workload, weight_of(opts._obj)))
+        return 1
+
+    def generate(_session, req, _callback, _user, _usage, _err):
+        seen.append((req._obj.workload, weight_of(req._obj), req._obj.whole_reply))
+        return 0
+
+    def score(_session, req, _score_req, _out, _usage, _err):
+        seen.append((req._obj.workload, weight_of(req._obj)))
+        return -1
+
+    lib.flyx_load.side_effect, lib.flyx_generate.side_effect, lib.flyx_score.side_effect = load, generate, score
+    with patch.object(flyx, "_load_lib", return_value=lib):
+        with TestCase().assertRaisesRegex(flyx.FlyxError, "^workload must be auto, chat, agent or batch$"):
+            flyx.Engine("fixture", workload="chat\x00bad")
+        flyx.Engine("fixture", workload="batch", first_output_weight=3).close()
+        engine = flyx.Engine("fixture")
+    assert seen == [(b"batch", 3.0), (None, None)], seen
+    session = engine.session()
+    messages = [{"role": "user", "content": "hi"}]
+    seen.clear()
+    for weight in (True, False):
+        with TestCase().assertRaisesRegex(flyx.FlyxError, "^first_output_weight must be a number from 0 to 1e6$"):
+            session.generate(text="hello", first_output_weight=weight)
+    session.generate(text="hello")
+    session.generate(text="hello", on_text=lambda _text: None)
+    session.chat(messages, workload="agent", first_output_weight=2.5)
+    session.chat_full(messages, on_event=lambda _kind, _text: None, first_output_weight=0.0)
+    assert seen == [(None, None, 1), (None, None, 0), (b"agent", 2.5, 1), (None, 0.0, 0)], seen
+    seen.clear()
+    with TestCase().assertRaises(flyx.FlyxError):
+        session.score(text="hello", continuation=" world", workload="chat")
+    assert seen == [(b"chat", None)], seen
+    session.close()
+    engine.close()
+
+
+def check_workload(model, library):
+    # Through the library: a value it cannot take raised in the server's words, by a load and by a call; a load's and a
+    # reply's choice decode a plain call's tokens.
+    opts = dict(lib=library, backend="cpu_ref", backend_dir=library.parent, max_ctx=128, speculative=False)
+    raises = TestCase().assertRaisesRegex
+    with raises(flyx.FlyxError, "^workload must be auto, chat, agent or batch$"):
+        flyx.Engine(model, workload="fast", **opts)
+    engine = flyx.Engine(model, **opts)
+    session = engine.session()
+    plain = session.generate(text="hello", max_new_tokens=6, ignore_eos=True)
+    session.close()
+    engine.close()
+    assert len(plain) == 6, plain
+    engine = flyx.Engine(model, workload="chat", first_output_weight=0, **opts)
+    session = engine.session()
+    with raises(flyx.FlyxError, "^first_output_weight must be a number from 0 to 1e6$"):
+        session.generate(text="hello", max_new_tokens=2, first_output_weight=-1)
+    assert session.generate(text="hello", max_new_tokens=6, ignore_eos=True) == plain
+    assert session.generate(text="hello", max_new_tokens=6, ignore_eos=True, workload="agent") == plain
+    session.close()
+    engine.close()
+
+
 def check_kv_nvfp4(model, library):
     raises = TestCase().assertRaisesRegex
     with raises(ValueError, "kv must be None, 'fp8', 'nvfp4', or '16'"):
@@ -273,4 +344,6 @@ if __name__ == "__main__":
     check_call_or_json(model, library)
     check_kv_nvfp4(model, library)
     check_score(model, library)
+    check_workload(model, library)
     check_threaded_close()
+    check_workload_fields()

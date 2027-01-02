@@ -21,8 +21,8 @@ namespace flyx {
 //
 // Apply the fit only through the longest recent context of this round. Beyond it, carry forward any growth
 // measured by the previous layout up to its own reach. The price stays flat beyond both ranges. Each reading
-// discounts the current fit's reach and older readings by kKeep. The prior stays fixed between layout changes
-// so the price gap between widths does not drift when one runs more often than the other.
+// discounts the current fit's reach and older readings by kKeep. Lookup priors can borrow a chain's
+// verification time until the first lookup reading on this layout fixes the scale for all widths.
 //
 // A wider round of a drafter's chain is priced at no less than the next narrower one (reset's `narrower`;
 // an adaptive round that stops early teaches the narrower one only), and a tree at no
@@ -54,13 +54,20 @@ class RoundCosts final : public RoundCostModel {
 
   // Start from base_ms[i] at a context of `at` tokens. narrower[i] is the same drafter's next narrower
   // chain, or for a tree its widest chain no wider than the trunk (-1, or null: none).
-  void reset(const std::vector<double>& base_ms, int at, const std::vector<int>* narrower = nullptr);
+  // With learns disabled, observations never change the load prices.
+  void reset(const std::vector<double>& base_ms, int at, const std::vector<int>* narrower = nullptr, bool learns = true);
   size_t size() const;
+  double load_ms(size_t round) const override;
   double cost(size_t round, int context) const override;
-  // Whether a round has been read (its observations weigh at least one round's).
+  // Whether a round has been read (its observations weigh at least one round's).  Costs that learn nothing have
+  // nothing to probe (RoundCostModel::learned): true.
   bool learned(size_t round) const override;
-  // Round `round`, launched at a context of `context` tokens, took `ms` (the clock between two reads).
-  void observe(size_t round, int context, double ms);
+  bool learns() const;
+  // True if the reading for this round at its launch context entered the fit.
+  bool observe(size_t round, int context, double ms);
+  // A chain with as many drafts as the first lookup verified the same rows and paid for drafting too.
+  // Calibrate the lookup priors on this layout, without counting a model round as a lookup measurement.
+  void observe_verifier(double chain_load_ms, double ms);
   // A mid-decode layout change (an expert rebalance, a decode bucket's publish) moved what every round costs: the
   // observations are forgotten (learned() false: the controller reads the rounds again, a stale sample locks out no
   // width). Keep the measured growth unless a shorter fit still owes most of its slope to the prior.
@@ -68,6 +75,7 @@ class RoundCosts final : public RoundCostModel {
 
  private:
   struct Line {
+    double load = 0;                                // uncalibrated intercept, restored on a layout change
     double a0 = 0, b0 = 0;                          // prior: ms at `at`, ms per 1000 tokens past it
     double prior_reach = 0, reach = 0;              // farthest recent x in the previous and current layouts
     int narrower = -1, wider = -1;                  // reset()'s, and the cheapest round it is the narrower one of
@@ -89,7 +97,9 @@ class RoundCosts final : public RoundCostModel {
   mutable std::mutex mu_;
   std::vector<Line> lines_;
   double untimed_ = 1.0;  // an untimed round's price until it is read (reset())
+  double verifier_ms_ = 0, verifier_weight_ = 0;
   int at_ = 0;
+  bool learns_ = true;
 };
 
 }  // namespace flyx

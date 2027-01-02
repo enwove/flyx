@@ -50,8 +50,7 @@ void alloc_index_selection(const flyx_bmodel* m, flyx_seq* s) {
   if (!m->need.index_group) return;
   const int stride = s->cap / m->need.index_group + 1;
   s->index_tile = qsa_static_score_tile(stride);
-  s->index_scores_bytes =  // tile x stride floats (op_sizing.h)
-      size_t(ws_sizing::index_score_floats(s->index_tile, s->cap, m->need.index_group)) * sizeof(float);
+  s->index_scores_bytes = size_t(s->index_tile) * stride * sizeof(float);
   s->index_selected_cap = m->wide_rows;
   s->index_selected = s->alloc<int>(size_t(s->index_selected_cap) * m->need.index_keep);
   if (stride > kQsaSelectSplitMin)
@@ -66,7 +65,7 @@ void write_table(const flyx_seq* s, T* dev, const std::vector<T>& host) {
   CK(cudaStreamSynchronize(s->st));
 }
 
-// Whether one table of layers serves the commit (layers.cpp: commit): every gated delta net has the first's dims,
+// Whether one table of layers serves the commit (head.cpp: commit): every gated delta net has the first's dims,
 // strides and rows, and the lanes kernels' alignment.
 bool gdn_alike(const flyx_seq* s) {
   return !s->gdn.empty() && std::all_of(s->gdn.begin(), s->gdn.end(), [&](const GdnBuf& g) {
@@ -148,13 +147,7 @@ void alloc_short_convs(const flyx_bmodel* m, flyx_seq* s, int replay_rows) {
   });
   s->sconv_layers = s->alloc<ShortConvLayer>(s->sconv.size());
   if (s->dry) return;
-  std::vector<ShortConvLayer> host;
-  s->sconv_layers_wins.clear();
-  for (const ShortConvBuf& b : s->sconv) {
-    host.push_back({b.win, b.replay});
-    s->sconv_layers_wins.push_back(b.win);
-  }
-  write_table(s, s->sconv_layers, host);
+  if (s->note_windows()) write_table(s, s->sconv_layers, s->sconv_table);
 }
 
 }  // namespace

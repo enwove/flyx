@@ -3,13 +3,13 @@
 // backend (cpu_ref) on the same description: moe_layer's latent branch (RELU2 latent experts, a sigmoid router of
 // FLYX_ACT_F32 with its bias on the logits) with a squared-ReLU MLP beside it, each a body (body_only) or normed, the
 // four ways the region places the MLP's rows (both bodies: the MLP writes x itself, mlp_into_x; else its rows apart,
-// added after the experts'); and a squared-ReLU MLP alone (relu2_body when a body), a body and normed.  A model of an
+// added after the experts'); and a squared-ReLU MLP alone, a body and normed.  A model of an
 // embedding, the FFN and a head, its weights bf16 values (which the backend holds exactly), every object resident
 // (place_resident.h).  No block keeps state, so a row's logits are its token's alone: the reference's of every token
 // come from one pass, and each CUDA row is held to its token's.  On CUDA a pass of 12 rows (every row's logits) and,
 // after a pass of 40 (its last row's), a plain round and a round of two given drafts (three rows): within float32's
 // tolerance where the rows are FLYX_MAX_ROWS or fewer (float32 inputs), within bf16 inputs' in the pass of 40 (its
-// GEMMs round their inputs to bf16); with fusion=0 (moe_layer's other latent tail, relu2_body's unstaged GEMMs) the
+// GEMMs round their inputs to bf16); with fusion=0 (moe_layer's other latent tail, the MLP's unstaged GEMMs) the
 // fused bits.  The latent (64) takes the presplit tail fused.  And the MLP's rows reach the logits: with its down
 // projection zero they move by far more than the tolerances.
 //
@@ -160,12 +160,12 @@ class Run {
       error = std::string("open: ") + api_->last_error();
       return;
     }
+    const std::vector<flyx_node> every = {{FLYX_NODE_RUN, m.embed, 0, 0}, {FLYX_NODE_RUN, m.ffn, 0, 0},
+                                          {FLYX_NODE_RUN, m.head, 0, 0}};
     if (place_) {
-      error = flyx::test::place_resident(api_, bm_, {m.embed, kLastRow, kRoundRows, kContext, m.n_experts}, &placed_);
+      error = flyx::test::place_resident(api_, bm_, every, {kLastRow, kRoundRows, kContext, m.n_experts}, &placed_);
       if (!error.empty()) return;
     }
-    const flyx_node every[] = {{FLYX_NODE_RUN, m.embed, 0, 0}, {FLYX_NODE_RUN, m.ffn, 0, 0},
-                               {FLYX_NODE_RUN, m.head, 0, 0}};
     const flyx_node last[] = {{FLYX_NODE_RUN, m.embed, 0, 0}, {FLYX_NODE_RUN, m.ffn, 0, 0},
                               {FLYX_NODE_RUN, m.head, 1, 0}};
     const flyx_node plain[] = {{FLYX_NODE_RUN, m.embed, 0, 0}, {FLYX_NODE_RUN, m.ffn, 0, 0},
@@ -175,7 +175,7 @@ class Run {
                                {FLYX_NODE_RUN, m.ffn, 0, 0}, {FLYX_NODE_RUN, m.head, 0, 0},
                                {FLYX_NODE_ACCEPT, -1, 2, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
     flyx_program e{}, l{}, r{}, d{};
-    e.phase = FLYX_PHASE_PREFILL, e.max_rows = place ? kEveryRow : kVocab, e.n_nodes = 3, e.nodes = every;
+    e.phase = FLYX_PHASE_PREFILL, e.max_rows = place ? kEveryRow : kVocab, e.n_nodes = 3, e.nodes = every.data();
     l.phase = FLYX_PHASE_PREFILL, l.max_rows = kLastRow, l.n_nodes = 3, l.nodes = last;
     r.phase = FLYX_PHASE_ROUND, r.max_rows = 1, r.n_nodes = 5, r.nodes = plain;
     d.phase = FLYX_PHASE_ROUND, d.width = 2, d.max_rows = kRoundRows, d.n_nodes = 6, d.nodes = given;
@@ -335,7 +335,7 @@ int main() {
       {"latent experts a body, the MLP beside them normed", true, true, false},
       {"latent experts normed, the MLP beside them a body", true, false, true},
       {"latent experts and the MLP beside them, both normed", true, false, false},
-      {"a squared-ReLU MLP body alone (relu2_body)", false, false, true},
+      {"a squared-ReLU MLP body alone", false, false, true},
       {"a squared-ReLU MLP normed alone", false, false, false},
   };
   uint64_t seed = 7;

@@ -11,7 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
+#include <initializer_list>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -126,9 +126,8 @@ Config read_gguf_config(const ModelFile& file) {
 
 class Inkling2 final : public common::ProgramModel {
  public:
-  explicit Inkling2(const ModelFile& file) : ProgramModel(file) { tap_opens_head_ = true; }
+  explicit Inkling2(const ModelFile& file) : ProgramModel(file) { tap_objects_ = true; }
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
-  interfaces::ModelPassLayers pass_layers() const override;
   interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override;
   const interfaces::ModuleNode* model_tree() const override;
   int target_layers() const override { return static_cast<int>(visits_.size()); }
@@ -146,7 +145,7 @@ class Inkling2 final : public common::ProgramModel {
     int residual_bank_depth = 0;
     int loop_bank_depth = 0;
   };
-  LogicalLayer build_logical_layer(int ip, int pass, const Config& c, const CompanionLora& peft);
+  LogicalLayer build_logical_layer(int ip, int pass, const Config& c);
   void build_vision(const ModelFile&, const Config&, int companion);
   void add_layers(std::vector<flyx_node>* p, bool prefill) const override;
 
@@ -158,7 +157,7 @@ class Inkling2 final : public common::ProgramModel {
   void ensure_model_tree() const;
 };
 
-Inkling2::LogicalLayer Inkling2::build_logical_layer(int ip, int pass, const Config& c, const CompanionLora& peft) {
+Inkling2::LogicalLayer Inkling2::build_logical_layer(int ip, int pass, const Config& c) {
   Tables& T = tables_;
   const std::string blk = "blk." + std::to_string(ip) + ".";
   const bool swa = c.is_swa[size_t(ip)];
@@ -248,34 +247,21 @@ Inkling2::LogicalLayer Inkling2::build_logical_layer(int ip, int pass, const Con
   }
   a.kv = kv_id;
   a.sconv = sc_id;
-  // A PEFT adapter (--lora) on the physical layer's linears, every visit of it reading the same one.  Hugging Face's
-  // rows are the GGUF's here: llama.cpp's converter reorders none of these.
-  const std::string lp = "target.L" + std::to_string(ip) + ".";
-  a.lora[FLYX_REL_LIN_Q] = T.lora(peft, lp + "rel.q", q_dim, H);
-  a.lora[FLYX_REL_LIN_K] = T.lora(peft, lp + "rel.k", kv_dim, H);
-  a.lora[FLYX_REL_LIN_V] = T.lora(peft, lp + "rel.v", kv_dim, H);
-  a.lora[FLYX_REL_LIN_O] = T.lora(peft, lp + "rel.o", H, q_dim);
-  a.lora[FLYX_REL_LIN_GATE] = T.lora(peft, lp + "rel.gate", q_dim, H);
-  a.lora[FLYX_REL_LIN_REL] = T.lora(peft, lp + "rel.rel", c.d_rel * nh, H);
+  // An adapter (--lora) sits on the physical layer's linears, every visit of it reading the same one.
+  const std::string adapted = "target.L" + std::to_string(ip) + ".";
   const int attn_id = T.block(ab);
+  T.adapt(attn_id, adapted);
 
   // MoE block
-  flyx_block mb{};
-  mb.kind = FLYX_BLOCK_MOE;
+  flyx_block mb = Tables::moe_block(H, c.inter, c.n_experts, c.top_k);
   auto& m = mb.moe;
-  m.hidden = H;
-  m.inter = c.inter;
-  m.n_experts = c.n_experts;
-  m.top_k = c.top_k;
   m.conv = c.conv;
   m.gating = 1;  // sigmoid
-  m.norm_weights = 1;
   m.route_scale = float(c.route_scale);
   m.norm_eps = 1e-20f;
   m.act = FLYX_MOE_SITU;
   m.situ_beta = float(c.situ_beta);
   m.situ_linear_beta = float(c.situ_linear_beta);
-  m.gate = m.up = m.gate_b = m.up_b = m.down_b = m.router_logit_b = -1;
   m.norm = T.norm(blk + "ffn_norm.weight", H, 0.0, c.eps);
   m.router = T.weight(blk + "ffn_gate_inp.weight", {c.n_experts, H});
   m.router_bias = T.has(blk + "exp_probs_b.bias") ? T.weight(blk + "exp_probs_b.bias", {c.n_experts}) : -1;
@@ -291,21 +277,11 @@ Inkling2::LogicalLayer Inkling2::build_logical_layer(int ip, int pass, const Con
     m.loop_ctrl_down = T.weight(blk + "loop_ffn_ctrl_down.weight", {c.gate_rank, 2 * H});
     m.loop_ctrl_gain = T.weight(blk + "loop_ffn_ctrl_gain.weight", {H, c.gate_rank});
     m.loop_ctrl_forget = T.weight(blk + "loop_ffn_ctrl_forget.weight", {H, c.gate_rank});
-  } else {
-    m.loop_rank = 0;
-    m.loop_ctrl_down = m.loop_ctrl_gain = m.loop_ctrl_forget = -1;
   }
   m.sconv = sc_id;
   m.sconv_offset = 2 * kv_dim + H;
-  // Its routed experts' adapter as Tinker packs it: gate and up share their lora_a, down its lora_b.
-  const int64_t E = c.n_experts, I = c.inter;
-  const int64_t rg = peft.for_linear(lp + "moe.gate").rank;
-  const int64_t ru = peft.for_linear(lp + "moe.up").rank;
-  const int64_t rd = peft.for_linear(lp + "moe.down").rank;
-  m.lora[0] = T.lora(peft, lp + "moe.gate", {rg, H}, {E, I, rg});
-  m.lora[1] = T.lora(peft, lp + "moe.up", {ru, H}, {E, I, ru});
-  m.lora[2] = T.lora(peft, lp + "moe.down", {E, rd, I}, {H, rd});
   const int moe_id = T.block(mb);
+  T.adapt(moe_id, adapted);
   return {attn_id, moe_id};
 }
 
@@ -382,16 +358,14 @@ void Inkling2::build_vision(const ModelFile& file, const Config& c, int companio
 bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
   Config c = read_gguf_config(file);
   const int n_visits = c.core_start + c.n_passes * (c.core_end - c.core_start) + (c.n_phys - c.core_end);
-  drafters::TargetSpec target{};
-  target.arch = "inkling2_loop";
-  target.hidden = c.hidden;
-  target.vocab = c.vocab_unpadded;
-  target.vocab_padded = c.vocab_padded;
-  target.layers = n_visits;
-  target.softcap = float(c.softcap);
-  target.gguf = true;
-  target.has_post_norm_tap = true;
-  target.dspark_taps = true;
+  drafters::TargetSpec target{.arch = "inkling2_loop",
+                              .hidden = c.hidden,
+                              .vocab = c.vocab_unpadded,
+                              .vocab_padded = c.vocab_padded,
+                              .layers = n_visits,
+                              .softcap = float(c.softcap),
+                              .gguf = true,
+                              .dspark_taps = true};
 
   std::vector<int> unclaimed;
   drafters_reg_.scan(file, target, nullptr, &unclaimed);
@@ -404,9 +378,7 @@ bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* 
   verify_scales_with_width_ = true;
   // Default FP8 KV cache (matches Qwen3.8-27B default path; verified in docs/design/numerics.md).
   std::vector<Drafter> drafters;
-  if (!choose_drafters(o, drafters_reg_.sources(), &drafters, err)) return false;
-  drafters_reg_.validate_selected(file, drafters, target);
-  if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, err)) return false;
+  if (!choose(file, o, target, &drafters, err)) return false;
 
   Tables& T = tables_;
   core_start_ = c.core_start;
@@ -415,40 +387,23 @@ bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* 
   n_phys_ = c.n_phys;
   max_bank_ = (c.n_phys / c.attn_res_block) + 2;
 
-  flyx_block eb{};
-  eb.kind = FLYX_BLOCK_EMBED;
-  eb.embed.hidden = c.hidden;
-  eb.embed.vocab = c.vocab_padded;
-  eb.embed.table = T.weight("token_embd.weight", {c.vocab_padded, c.hidden});
-  eb.embed.has_norm = 1;
-  eb.embed.norm = T.norm("token_embd_norm.weight", c.hidden, 0.0, c.eps);
-  embed_ = T.block(eb);
+  embed_ = T.embed_block(c.hidden, c.vocab_padded, gguf_top_name);
+  T.at(embed_).embed.has_norm = 1;
+  T.at(embed_).embed.norm = T.norm("token_embd_norm.weight", c.hidden, 0.0, c.eps);
 
   output_res_query_ = T.weight("output_res_query.weight", {c.hidden});
 
-  flyx_block hb{};
-  hb.kind = FLYX_BLOCK_HEAD;
-  hb.head.hidden = c.hidden;
-  hb.head.vocab = c.vocab_padded;
-  hb.head.norm = T.norm("output_norm.weight", c.hidden, 0.0, c.eps);
-  hb.head.w = T.has("output.weight") ? T.weight("output.weight", {c.vocab_padded, c.hidden}) : eb.embed.table;
-  hb.head.vocab_out = c.vocab_unpadded;
-  hb.head.softcap = float(c.softcap);
-  // A PEFT adapter given beside the model (--lora), on the physical layers' attention and routed experts and on the
-  // head (its lora_b's rows the padded head's, past the vocabulary zero as the head's own are).
-  const CompanionLora peft = find_lora(file,
-                                       {"rel.q", "rel.k", "rel.v", "rel.o", "rel.gate", "rel.rel", "moe.gate", "moe.up",
-                                        "moe.down", "head"},
-                                       c.n_phys);
-  hb.head.lora = T.lora(peft, "target.head", c.vocab_padded, c.hidden);
-  head_ = T.block(hb);
+  head_ = T.head_block(c.hidden, c.vocab_padded, embed_, 0.0, c.eps, gguf_top_name);
+  T.at(head_).head.vocab_out = c.vocab_unpadded;
+  T.at(head_).head.softcap = float(c.softcap);
+  T.adapt(head_, "target.");  // its lora_b's rows the padded head's, past the vocabulary zero as the head's own are
 
   // Unfold physical layers into execution order: prelude [0..core_start), core [core_start..core_end) x n_passes,
   // epilogue [core_end..n_phys).
-  for (int ip = 0; ip < c.core_start; ++ip) visits_.push_back(build_logical_layer(ip, 0, c, peft));
+  for (int ip = 0; ip < c.core_start; ++ip) visits_.push_back(build_logical_layer(ip, 0, c));
   for (int pass = 0; pass < c.n_passes; ++pass)
-    for (int ip = c.core_start; ip < c.core_end; ++ip) visits_.push_back(build_logical_layer(ip, pass, c, peft));
-  for (int ip = c.core_end; ip < c.n_phys; ++ip) visits_.push_back(build_logical_layer(ip, 0, c, peft));
+    for (int ip = c.core_start; ip < c.core_end; ++ip) visits_.push_back(build_logical_layer(ip, pass, c));
+  for (int ip = c.core_end; ip < c.n_phys; ++ip) visits_.push_back(build_logical_layer(ip, 0, c));
 
   int depth = 0, prelude = 0, loop = 0;
   size_t visit = 0;
@@ -470,13 +425,7 @@ bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* 
   }
   attach_depths(c.core_end, c.n_phys);
 
-  target.embed = embed_;
-  target.head = head_;
-  for (Drafter kind : drafters) {
-    DrafterReach reach;
-    const int blk = drafters_reg_.attach(kind, file, T, target, nullptr, &reach);
-    add_drafter(kind, blk, reach);
-  }
+  attach(drafters, file, target);
   if (o.vision && projector >= 0) build_vision(file, c, projector);
   finish(c.hidden, c.vocab_unpadded);
   return true;
@@ -501,11 +450,7 @@ void Inkling2::add_layers(std::vector<flyx_node>* p, bool /*prefill*/) const {
   }
   for (int i = core_end_; i < n_phys_; ++i) emit_visit();
   p->push_back({FLYX_NODE_RES_MIX, -1, output_res_query_, 0});
-  drafters_reg_.emit_post_norm_taps(p, visit);  // tap final output_norm(cur) for DSpark and DFlash2 (visit == 48)
-}
-
-interfaces::ModelPassLayers Inkling2::pass_layers() const {
-  return common::make_pass_layers(desc(), embed_, head_);
+  drafters_reg_.emit_post_norm_taps(p);  // tap final output_norm(cur) for DSpark and DFlash2
 }
 
 }  // namespace
@@ -516,37 +461,11 @@ namespace {
 
 using common::sizing::align256;
 
-uint64_t packed_dense_weight_bytes(const flyx_model_desc& d, int wi, const char* suffix) {
-  uint64_t b = common::packed_weight_bytes(d, wi);
-  const flyx_tensor_view* t = d.weights[wi].t;
-  if (t && t->ndim == 2 && t->shape[0] > 0 && t->shape[1] > 0 &&
-      (std::strstr(suffix, "ffn_gate_inp") != nullptr || std::strstr(suffix, "sink") != nullptr ||
-       std::strstr(suffix, "conv") != nullptr)) {
-    b += align256(uint64_t(t->shape[0]) * uint64_t(t->shape[1]) * sizeof(float));
-  }
-  return b;
-}
-
-// Fill per-physical-layer weight byte counts and dtypes from target "blk.<n>." weights only (excluding companion
-// drafter/vision blocks whose tensors also use "blk.<n>." names, e.g. DSpark blk.0..2).
-void populate_layer_weights(const flyx_model_desc& d, const std::vector<uint8_t>& is_target_layer_w,
-                            std::vector<PhysicalLayerSpec>* layers) {
-  const int n_phys = int(layers->size());
-  bool model_has_q8 = false;
-  for (int w = 0; w < d.n_weights; ++w) {
-    const flyx_weight& weight = d.weights[w];
-    if (!weight.t || !weight.t->name) continue;
-    if (common::is_q8_block_dtype(weight.t->dtype)) model_has_q8 = true;
-    if (size_t(w) >= is_target_layer_w.size() || !is_target_layer_w[size_t(w)]) continue;
-    LayerTensorInfo info;
-    if (!classify_layer_tensor(weight.t->name, n_phys, &info)) continue;
-    const uint64_t bytes = info.kind == LayerWeightKind::expert ? common::tensor_bytes(d, w)
-                                                                : packed_dense_weight_bytes(d, w, info.suffix);
-    account_layer_tensor(info, weight.t->dtype, bytes, &(*layers)[size_t(info.layer)]);
-  }
-  if (model_has_q8) {
-    for (auto& ls : *layers) ls.has_q8_dense = true;
-  }
+// A weight's bytes on the device; `f32`: its rows in float32 too, for a kernel that reads them so.
+uint64_t dense_weight_bytes(const flyx_model_desc& d, int wi, bool f32) {
+  const uint64_t packed = common::packed_weight_bytes(d, wi);
+  const flyx_tensor_view& t = *d.weights[wi].t;
+  return f32 ? packed + align256(uint64_t(t.shape[0]) * uint64_t(t.shape[1]) * sizeof(float)) : packed;
 }
 
 }  // namespace
@@ -564,47 +483,45 @@ void Inkling2::ensure_model_tree() const {
     spec.layers.resize(size_t(n_phys_));
     std::vector<bool> seen(size_t(n_phys_), false);
     const int core_len = core_end_ - core_start_;
-    std::vector<uint8_t> is_target_layer_w(size_t(std::max(d.n_weights, 0)), 0);
-    auto mark_tw = [&](int w) {
-      if (w >= 0 && size_t(w) < is_target_layer_w.size()) is_target_layer_w[size_t(w)] = 1;
-    };
+    std::vector<bool> counted(size_t(d.n_weights), false);  // (a core layer's visits share its weights)
+    auto first = [&](int w) { return w >= 0 && !counted[size_t(w)] && (counted[size_t(w)] = true); };
     for (size_t v = 0; v < visits_.size(); ++v) {
       const auto& a = d.blocks[visits_[v].attn].rel_attn;
       const auto& m = d.blocks[visits_[v].moe].moe;
-      for (int w : {a.q_norm_in.w, a.k_norm_in.w, a.v_norm_in.w, a.k_conv_proj, a.v_conv_proj, a.q, a.k, a.v, a.o,
-                    a.gate, a.rel, a.rel_bias, a.q_clip_w, a.rel_clip_w, a.sink_proj, a.k_conv, a.v_conv, a.post_conv,
-                    a.res_query, a.loop_msg_query})
-        mark_tw(w);
-      for (int j = 0; j < 3; ++j) {
-        mark_tw(a.loop_ctrl_down[j]);
-        mark_tw(a.loop_ctrl_gain[j]);
-        mark_tw(a.loop_ctrl_forget[j]);
-      }
-      // Adapters are not counted by their stored tensors (a --lora companion's are not named blk.<n>. at all): the
-      // layer's nodes take them below as the backend carves them.
-      for (int w : {m.norm.w, m.router, m.router_bias, m.gate_up, m.down, m.post_conv, m.res_query, m.loop_ctrl_down,
-                    m.loop_ctrl_gain, m.loop_ctrl_forget})
-        mark_tw(w);
       if (a.loop_rank > spec.gate_rank) spec.gate_rank = a.loop_rank;
       const int iv = int(v);
       const int p = iv < core_start_ ? iv : iv < core_start_ + n_passes_ * core_len
                                                 ? core_start_ + (iv - core_start_) % core_len
                                                 : core_end_ + (iv - core_start_ - n_passes_ * core_len);
-      if (p < 0 || p >= n_phys_ || seen[size_t(p)]) continue;
-      seen[size_t(p)] = true;
+      if (p < 0 || p >= n_phys_) continue;
       PhysicalLayerSpec& ls = spec.layers[size_t(p)];
+      auto add = [&](uint64_t* bytes, bool f32, std::initializer_list<int> weights) {
+        for (int w : weights)
+          if (first(w)) *bytes += dense_weight_bytes(d, w, f32);
+      };
+      add(&ls.attn_dense_bytes, false,
+          {a.q_norm_in.w, a.k_norm_in.w, a.v_norm_in.w, a.q, a.k, a.v, a.o, a.gate, a.rel, a.rel_bias, a.q_clip_w,
+           a.rel_clip_w, a.res_query, a.loop_msg_query});
+      for (int j = 0; j < 3; ++j)
+        add(&ls.attn_dense_bytes, false, {a.loop_ctrl_down[j], a.loop_ctrl_gain[j], a.loop_ctrl_forget[j]});
+      add(&ls.attn_dense_bytes, true, {a.sink_proj, a.k_conv_proj, a.v_conv_proj, a.k_conv, a.v_conv, a.post_conv});
+      add(&ls.moe_dense_bytes, false,
+          {m.norm.w, m.router_bias, m.res_query, m.loop_ctrl_down, m.loop_ctrl_gain, m.loop_ctrl_forget});
+      add(&ls.moe_dense_bytes, true, {m.router, m.post_conv});
+      for (int w : {m.gate_up, m.down})
+        if (first(w)) ls.expert_bytes += interfaces::op_sizing::tensor_bytes(d, w);
+      if (seen[size_t(p)]) continue;
+      seen[size_t(p)] = true;
       ls.physical_layer = p;
       ls.window = a.window;
       ls.res_push = a.res_push != 0;
       ls.n_heads = a.n_heads;
       ls.n_kv = a.n_kv;
       ls.head_dim = a.head_dim;
-      ls.d_rel = a.d_rel;
       ls.conv = a.conv;
       ls.n_experts = m.n_experts;
       ls.top_k = m.top_k;
-      ls.inter = m.inter;
-      ls.has_q8_dense = false;
+      ls.expert_dtype = static_cast<flyx_dtype>(d.weights[m.gate_up].t->dtype);
       // The physical layer's adapters (every visit reads the same ones; the carve holds them once) as the backend carves
       // them: each active linear padded to a multiple of 8, rank-0 linears omitted (adapter_sizing).  The carve pins
       // their blocks.
@@ -614,8 +531,7 @@ void Inkling2::ensure_model_tree() const {
         ls.expert_prior.assign(m.expert_prior, m.expert_prior + m.n_experts);
       }
     }
-    populate_layer_weights(d, is_target_layer_w, &spec.layers);
-    const auto layers = pass_layers();
+    const auto layers = common::make_pass_layers(desc(), embed_, head_);
     uint64_t embed_norm = 0, head_norm = 0;
     for (int b = 0; b < d.n_blocks; ++b) {
       if (d.blocks[b].kind == FLYX_BLOCK_EMBED && d.blocks[b].embed.has_norm && d.blocks[b].embed.norm.w >= 0) {
@@ -633,15 +549,7 @@ void Inkling2::ensure_model_tree() const {
       // head's own, or the embedding's where the head reads its table.
       (layers.tied ? spec.embed_bytes : spec.head_bytes) += interfaces::adapter_sizing::block_bytes(d, head_);
     }
-    int done = 0;
-    for (const flyx_node& n : prefill_program()) {
-      if (n.kind == FLYX_NODE_RUN && n.block >= 0 && d.blocks[n.block].kind == FLYX_BLOCK_MOE) ++done;
-      if (n.kind != FLYX_NODE_TAP) continue;
-      const TapShape tap{done, (n.arg1 & FLYX_TAP_NORMED) != 0};
-      bool seen_tap = false;
-      for (const auto& t : spec.taps) seen_tap |= t.after_visits == tap.after_visits && t.normed == tap.normed;
-      if (!seen_tap) spec.taps.push_back(tap);
-    }
+    spec.taps = feature_taps([&](int block) { return d.blocks[block].kind == FLYX_BLOCK_REL_ATTN; });
     cached_tree_ = build_inkling_model_tree(spec, d);
   });
 }

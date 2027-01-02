@@ -9,7 +9,7 @@
 #   ops/moe/             the router's bias on its logits vs selections written out, and the bias on its scores
 #   ops/rope/            FLYX_ROPE_INTERLEAVED in the halves order the CUDA backend uploads vs the interleaved reference
 #   ops/draft/           a drafter's tree (best_first_tree): its trunk the walk's chain, at most 7 drafts, then branches
-#                        best first, greedy and sampled, over blocks narrower and wider than the tree
+#                        best first over blocks narrower and wider than the tree
 #   ops/hc/              a wide residual's static read and write (HC READ and WRITE) vs rows computed by hand
 #   ops/gdn/             the gated delta product (u steps a token) vs its steps written out and gdn_row's pseudo-rows
 #   ops/                 the float64 references' sums side by side: each output the bits of its sum alone
@@ -248,6 +248,7 @@ flyx_add_unit_test(flyx_format_test core/modelfile/flyx_test.cpp)
 flyx_add_unit_test(flyx_pack_test core/modelfile/flyx_pack_test.cpp)
 flyx_add_unit_test(drafter_dir_test core/modelfile/drafter_dir_test.cpp)
 add_dependencies(drafter_dir_test flyx-cpu_ref)
+flyx_add_unit_test(module_pattern_test core/modelfile/module_pattern_test.cpp)
 flyx_add_unit_test(peft_dir_test core/modelfile/peft_dir_test.cpp)
 flyx_add_unit_test(hub_test core/hub/hub_test.cpp Threads::Threads)
 flyx_add_unit_test(chat_test core/render/chat_test.cpp)
@@ -290,9 +291,9 @@ flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
 # The room the end of a unified load leaves its committed sessions, and the device ledger set from it (no model).
 flyx_add_unit_test(session_room_test core/plan/session_room_test.cpp)
 flyx_register_test(session_room session_room_test)
-# A gated delta product's prefill scratch, workspace and round work at three updates a token (no model, no GPU).
-flyx_add_unit_test(gdn_sizing_test core/plan/gdn_sizing_test.cpp)
-flyx_register_test(gdn_sizing gdn_sizing_test)
+# A gated delta product's round work at one and three updates a token (no model, no GPU).
+flyx_add_unit_test(gdn_step_work_test core/plan/gdn_step_work_test.cpp)
+flyx_register_test(gdn_step_work gdn_step_work_test)
 flyx_add_unit_test(prefill_passes_test core/plan/prefill_passes_test.cpp)
 flyx_add_unit_test(prefill_checkpoints_test core/exec/prefill_checkpoints_test.cpp)
 flyx_add_unit_test(prefill_pricing_test core/plan/prefill_pricing_test.cpp)
@@ -301,6 +302,8 @@ flyx_add_unit_test(residency_pricing_test core/plan/residency_pricing_test.cpp)
 flyx_add_unit_test(resource_walk_test core/plan/resource_walk_test.cpp)
 flyx_add_unit_test(piece_runs_test core/plan/piece_runs_test.cpp)
 flyx_add_unit_test(unified_planner_test core/plan/unified_planner_test.cpp)
+flyx_add_unit_test(unified_planner_choices_test core/plan/unified_planner_choices_test.cpp)
+flyx_add_unit_test(unified_planner_batches_test core/plan/unified_planner_batches_test.cpp)
 flyx_add_unit_test(decode_placement_test core/plan/decode_placement_test.cpp)
 flyx_add_unit_test(decode_layout_test core/plan/decode_layout_test.cpp)
 flyx_add_unit_test(prefill_layout_test core/plan/prefill_layout_test.cpp)
@@ -313,12 +316,13 @@ flyx_add_unit_test(transfer_lanes_test core/plan/transfer_lanes_test.cpp)
 flyx_add_unit_test(tier_demotion_test core/plan/tier_demotion_test.cpp)
 flyx_add_unit_test(residency_identity_test core/plan/residency_identity_test.cpp)
 flyx_add_unit_test(step_position_pricing_test core/plan/step_position_pricing_test.cpp)
-flyx_add_unit_test(host_tier_allocator_test core/plan/host_tier_allocator_test.cpp)
+flyx_add_unit_test(pinned_spill_test core/plan/pinned_spill_test.cpp)
 # Overflow dense weights (core/plan/dense_offload.h): the three continuous paths' prices, both extreme hardware ratios and
-# the R crossover, Gate 4, and decode layouts of a 30B dense model on 8 GB / 16 GB cards (pure CPU).
+# the R crossover, Gate 4, and decode layouts of a 30B dense model on 8 GB / 16 GB cards, and a weighing of the sessions
+# decoding together between them (pure CPU).
 flyx_add_unit_test(dense_offload_test core/plan/dense_offload_test.cpp)
 flyx_register_test(dense_offload dense_offload_test)
-flyx_register_test(host_tier_allocator host_tier_allocator_test)
+flyx_register_test(pinned_spill pinned_spill_test)
 flyx_add_unit_test(stream_arena_test core/plan/stream_arena_test.cpp)
 flyx_add_unit_test(arena_packer_test core/plan/arena_packer_test.cpp)
 flyx_add_unit_test(inkling2_manifest_test models/inkling2_manifest_test.cpp)
@@ -330,11 +334,13 @@ flyx_add_unit_test(cold_layer_caps_test core/plan/cold_layer_caps_test.cpp)
 flyx_add_unit_test(prompt_touch_test core/plan/prompt_touch_test.cpp)
 flyx_add_unit_test(tied_head_decode_test core/plan/tied_head_decode_test.cpp)
 flyx_add_unit_test(decode_cadence_test core/exec/decode_cadence_test.cpp)
+flyx_add_unit_test(device_clock_test core/exec/device_clock_test.cpp)
 flyx_add_unit_test(unified_execution_loop_test core/exec/unified_execution_loop_test.cpp)
 flyx_add_unit_test(plan_allocator_facts_test core/exec/plan_allocator_facts_test.cpp)
 flyx_add_unit_test(load_bind_budget_test core/exec/load_bind_budget_test.cpp)
 flyx_add_unit_test(prefill_pass_bind_test core/exec/prefill_pass_bind_test.cpp)
 flyx_add_unit_test(load_manifests_test core/exec/load_manifests_test.cpp)
+flyx_add_unit_test(step_workspaces_test core/exec/step_workspaces_test.cpp)
 flyx_add_unit_test(load_placement_test core/plan/load_placement_test.cpp)
 flyx_add_unit_test(unified_load_test core/exec/unified_load_test.cpp)
 add_dependencies(unified_load_test flyx-cpu_ref)
@@ -387,6 +393,9 @@ add_test(NAME packed_rows COMMAND packed_rows_test)
 # writer before routed_from_side.
 flyx_add_unit_test(abi_checks_test backends/common/abi_checks_test.cpp)
 add_test(NAME abi_checks COMMAND abi_checks_test)
+# What a prompt pass may copy of its activations, which both backends read from backends/common.
+flyx_add_unit_test(capture_rules_test backends/common/capture_rules_test.cpp)
+add_test(NAME capture_rules COMMAND capture_rules_test)
 # The residual's precision in prefill passes and the form of a mixed stack, which both backends read from backends/common.
 flyx_add_unit_test(residual_rule_test backends/common/residual_rule_test.cpp)
 add_test(NAME residual_rule COMMAND residual_rule_test)
@@ -456,7 +465,7 @@ set_tests_properties(nemochonk_open PROPERTIES FIXTURES_REQUIRED nemochonk_model
 flyx_add_unit_test(nemochonk_tree_test models/nemochonk_tree_test.cpp)
 add_test(NAME nemochonk_tree COMMAND nemochonk_tree_test ${nemochonk_assets})
 set_tests_properties(nemochonk_tree PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS golden)
-# Qwen4's model-private tree and prefill manifest on the tiny fixtures, no speculation (pure CPU, no CUDA).
+# Qwen4's tree and manifests on the tiny files, by the tensors' names, and what the shared tree takes from it alone.
 flyx_add_unit_test(qwen4exp_tree_test models/qwen4exp_tree_test.cpp)
 add_test(NAME qwen4exp_tree COMMAND qwen4exp_tree_test ${qwen4exp_assets})
 set_tests_properties(qwen4exp_tree PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
@@ -467,30 +476,23 @@ flyx_add_unit_test(cold_simd_test backends/cuda/cold_simd_test.cpp flyx_cuda_col
 flyx_register_test(cold_simd cold_simd_test)
 # The cold experts' workers on bf16 rows: visits' sums against the round kernels' arithmetic, refusals, scratch, rates.
 flyx_add_unit_test(hybrid_bf16_test backends/cuda/hybrid_bf16_test.cpp flyx_cuda_cold_cpu NO_PCH)
-if(NOT MSVC)
-  target_compile_options(hybrid_bf16_test PRIVATE -ffp-contract=off)
-endif()
 flyx_register_test(hybrid_bf16 hybrid_bf16_test)
 # The hybrid workers' MXFP4 projections and gateless experts against the GPU round kernels' operations written out.
 flyx_add_unit_test(cold_mxfp4_test backends/cuda/cold_mxfp4_test.cpp flyx_cuda_cold_cpu NO_PCH)
-if(NOT MSVC)
-  target_compile_options(cold_mxfp4_test PRIVATE -ffp-contract=off)
-endif()
 flyx_register_test(cold_mxfp4 cold_mxfp4_test)
 # Q4_K 16-row panel SIMD kernels against float64 reference, scalar panel, and CUDA 32-stream oracle (q4k_panel.h).
 flyx_add_unit_test(q4k_panel_simd_test backends/cuda/q4k_panel_simd_test.cpp flyx_cuda_cold_cpu NO_PCH)
-if(NOT MSVC)
-  # Match FLYX_COLD_Q8_SOURCES: disable FMA contraction on GCC/Clang (e.g. x86-64-v3 toolchains) so bit-exact
-  # reference checks like (ref_d * s0) + (ref_d * s1) keep their written roundings.
-  target_compile_options(q4k_panel_simd_test PRIVATE -ffp-contract=off)
-endif()
 flyx_register_test(q4k_panel_simd q4k_panel_simd_test)
 # Dense Q4_K SwiGLU CPU MLP engine (0-ULP vs scalar 32-stream oracle, stacked & separate, R=1..16, calibration & cache).
 flyx_add_unit_test(dense_cpu_mlp_test backends/cuda/dense_cpu_mlp_test.cpp flyx_cuda_cold_cpu NO_PCH)
-if(NOT MSVC)
-  target_compile_options(dense_cpu_mlp_test PRIVATE -ffp-contract=off)
-endif()
 flyx_register_test(dense_cpu_mlp dense_cpu_mlp_test)
+# The tests of the CPU path that compute the reference bits themselves: their roundings as written, as in
+# FLYX_COLD_Q8_SOURCES (GCC and Clang fuse a multiply and an add where the toolchain's default is x86-64-v3).
+if(NOT MSVC)
+  foreach(test cold_dot_test cold_simd_test hybrid_bf16_test cold_mxfp4_test q4k_panel_simd_test dense_cpu_mlp_test)
+    target_compile_options(${test} PRIVATE -ffp-contract=off)
+  endforeach()
+endif()
 flyx_add_unit_test(cpu_budget_test core/resources/cpu_budget_test.cpp)
 flyx_register_test(cpu_budget cpu_budget_test)
 flyx_add_unit_test(prefill_resources_test backends/cuda/prefill_resources_test.cpp Threads::Threads)
@@ -567,6 +569,9 @@ flyx_register_test(evict_schedule evict_schedule_test)
 # The runtime's span-overlap indexes against the scans they replace: tail preload, release/pull, validity (pure CPU).
 flyx_add_unit_test(span_overlap_test backends/cuda/runtime/paged/span_overlap_test.cpp)
 flyx_register_test(span_overlap span_overlap_test)
+flyx_add_unit_test(arena_touches_test backends/cuda/runtime/paged/arena_touches_test.cpp)
+target_sources(arena_touches_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/arena_touches.cpp)
+flyx_register_test(arena_touches arena_touches_test)
 # The pinned memory of a plan's write-backs against a byte-by-byte model (pure CPU).
 flyx_add_unit_test(host_write_backs_test backends/cuda/runtime/paged/host_write_backs_test.cpp)
 flyx_register_test(host_write_backs host_write_backs_test)
@@ -583,7 +588,9 @@ flyx_register_test(flat_key_set flat_key_set_test)
 # executor's fences; then TransferEngine's online batches, single copies and background lane on a jittered model of the
 # device's streams (pure CPU, no CUDA).
 flyx_add_unit_test(fence_program_test backends/cuda/runtime/paged/fence_program_test.cpp Threads::Threads)
-target_sources(fence_program_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/transfer_engine.cpp)
+target_sources(fence_program_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/fence_program.cpp
+               ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/step_fences.cpp
+               ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/transfer_engine.cpp)
 flyx_register_test(fence_program fence_program_test)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
 flyx_add_unit_test(gguf_models_test models/gguf_test.cpp)
@@ -593,6 +600,7 @@ flyx_add_unit_test(drafter_configs_test models/drafters/directory_test.cpp)
 flyx_register_test(drafter_configs drafter_configs_test)
 flyx_add_unit_test(drafter_stop_test models/drafter_stop_test.cpp)
 flyx_add_unit_test(llama_models_test models/llama/llama_test.cpp NO_PCH)
+flyx_add_unit_test(adapter_test models/adapter_test.cpp)
 flyx_add_unit_test(mistral_image_test models/vision/mistral_image_test.cpp)
 flyx_add_unit_test(pixtral_models_test models/vision/pixtral_test.cpp)
 flyx_add_unit_test(gguf_e2e_test e2e/gguf_test.cpp)
@@ -853,6 +861,7 @@ flyx_add_py_test(hub_concurrent ${CMAKE_CURRENT_SOURCE_DIR}/core/hub/check_concu
 # as the engine describes it: one drafter.
 add_test(NAME drafter_dir COMMAND drafter_dir_test ${ASSETS})
 set_tests_properties(drafter_dir PROPERTIES FIXTURES_REQUIRED gguf_assets)
+add_test(NAME module_pattern COMMAND module_pattern_test)
 add_test(NAME peft_dir COMMAND peft_dir_test)
 
 # Numbers on the command line: all of the text a number, inside what the option takes.
@@ -930,8 +939,8 @@ add_test(NAME drafter_stop COMMAND drafter_stop_test)
 # A decode round's price over the decode placement, the planner's physics: routed experts by their heat, cold experts
 # on the CPU beside the GPU's, a native indexer's sparse K/V (no model, no GPU).
 add_test(NAME decode_round_cost COMMAND decode_round_cost_test)
-# When decoding leaves its decode layout for another: once the time lost against it pays for the move; the sessions
-# decoding together that layouts are priced for (no model, no GPU).
+# When decoding leaves its decode layout for another: once the time lost against it pays for the move, which may wait
+# for a reply's first output; the sessions decoding together that layouts are priced for (no model, no GPU).
 add_test(NAME layout_rental COMMAND layout_rental_test)
 # A reply's thinking counted, and closed by the format's marker once the budget is spent (no model).
 add_test(NAME thinking_budget COMMAND thinking_budget_test)
@@ -953,6 +962,13 @@ add_test(NAME piece_runs COMMAND piece_runs_test)
 # The planner CPU fast paths: host-tier splits and active-state bytes against the code they replace, walk/price/projection
 # against a recorded digest over random manifests, UnifiedPlanner::plan at MoE scale (40 layers x 256 experts) timed (pure CPU).
 add_test(NAME unified_planner COMMAND unified_planner_test)
+# The planner's run-time choices: layouts weighed at a lone home and when a move is made, rounds in flight and
+# the round before a reply's first output, conversations at rest parked, what the load's replies are taken to be (pure
+# CPU).
+add_test(NAME unified_planner_choices COMMAND unified_planner_choices_test)
+# The batches of several sessions' rounds, the host's turn and the host's steps beside the rounds in flight, against the
+# rules written out (no model).
+add_test(NAME unified_planner_batches COMMAND unified_planner_batches_test)
 # The decode placement search: a manifest's movable weights indexed, the index cache, the chosen sets against every subset
 # of small manifests, pageable weights, timed at MoE scale (40 layers x 256 experts; pure CPU).
 add_test(NAME decode_placement COMMAND decode_placement_test)
@@ -966,7 +982,7 @@ add_test(NAME key_set COMMAND key_set_test)
 add_test(NAME pool_layout COMMAND pool_layout_test)
 add_test(NAME hand_plan COMMAND hand_plan_test ${CMAKE_SOURCE_DIR}/tools/plans)
 # A prompt pass on the bound decode layout over pageable expert groups: the routed ones staged, or the prompt's own
-# layout, priced (core/plan/bound_pass_stage.h).
+# layout, priced (plan::price_bound_pass_stage).
 add_test(NAME bound_pass_stage COMMAND bound_pass_stage_test)
 add_test(NAME residency_solver COMMAND residency_solver_test ${CMAKE_SOURCE_DIR}/tools/plans)
 add_test(NAME transfer_lanes COMMAND transfer_lanes_test)
@@ -996,10 +1012,12 @@ add_test(NAME prefill_pass_bind COMMAND prefill_pass_bind_test)
 # The load's manifests: a tree's required prefill/decode refused or empty fails with its reason, layer-by-layer is
 # optional, a one-row round without a drafter, the wide round kept (pure CPU, no CUDA).
 add_test(NAME load_manifests COMMAND load_manifests_test)
+add_test(NAME step_workspaces COMMAND step_workspaces_test)
 add_test(NAME load_placement COMMAND load_placement_test)
 add_test(NAME unified_load COMMAND unified_load_test ${ASSETS}/tiny.flyx ${ASSETS}/tiny_qwen3.flyx)
 set_tests_properties(unified_load PROPERTIES FIXTURES_REQUIRED assets)
 add_test(NAME decode_cadence COMMAND decode_cadence_test)
+add_test(NAME device_clock COMMAND device_clock_test)
 # Observe actual backend publications and reject a failed transition without retry.
 add_test(NAME new_planner_replace COMMAND new_planner_replace_test ${ASSETS}/tiny.flyx)
 set_tests_properties(new_planner_replace PROPERTIES FIXTURES_REQUIRED assets)
@@ -1050,6 +1068,8 @@ flyx_add_py_test(pixtral_oracle ${CMAKE_CURRENT_SOURCE_DIR}/e2e/pixtral_oracle.p
 # The target's own adapters (a V-LoRA, ABI 43) from the tiny Llama's V-LoRA files (models/llama): on every linear of
 # every layer, their rank and scale; headers and tensors that do not fit refused.
 add_test(NAME llama_models COMMAND llama_models_test ${ASSETS})
+# An adapter given with --lora: what each linear of the model gets of it, and what is refused.
+add_test(NAME model_adapter COMMAND adapter_test ${ASSETS} ${CMAKE_CURRENT_BINARY_DIR}/adapter_test)
 # A V-LoRA alone (scale 0.5): its tensors are export_vlora.py's (its checkpoint's in bf16, byte for byte), the target's
 # the Hugging Face directory's.
 flyx_add_py_test(lora_convert ${CMAKE_SOURCE_DIR}/tests/python/convert/check_lora_convert.py PY_FLAGS -I
@@ -1180,11 +1200,14 @@ add_test(NAME scheduler_reassigned_prewarm COMMAND scheduler_test ${ASSETS}/tiny
 add_test(NAME scheduler_repeated_prewarm COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref repeated-prewarm)
 add_test(NAME scheduler_marked_system COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref marked-system)
 add_test(NAME scheduler_session_keys COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref session-keys)
+# Conversations at rest priced off a CUDA-shaped device: what the scheduler and the engine tell the planner.
+add_test(NAME scheduler_parking COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref parking)
 add_test(NAME session_host_budget COMMAND session_budget_test ${ASSETS}/tiny.flyx)
 # A model switch loads the new model once the old one is closed, not once nobody holds it: the last request lets go
 # of it on its own thread while the backend's close is held up there, and the backend holds one model at a time.
 flyx_register_test(model_host model_host_test ${ASSETS}/tiny.flyx)
-add_test(NAME generation_edges COMMAND generation_test ${ASSETS}/tiny.flyx)
+add_test(NAME generation_edges COMMAND generation_test ${ASSETS}/tiny.flyx ${qwen4exp_assets}/qwen4exp_coder.gguf
+                                       ${qwen4exp_assets}/qwen4exp_dflash2.gguf)
 # The calls the core makes of a backend in plain, MTP, DFlash2 and DSpark decoding, two sessions in turns, rollback
 # into checkpoints and edited prompts: the lifecycle each must go through, the same in two runs.  With --dump DIR /
 # --compare DIR, the evidence that a refactor of the core asks a backend for the same calls.
@@ -1261,13 +1284,15 @@ set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammar
                      scheduler_cpu_ref scheduler_queue scheduler_prewarmed_history scheduler_raw_clients
                      scheduler_interrupted_prewarm scheduler_session_budget scheduler_mixed_capacity
                      scheduler_reassigned_prewarm scheduler_repeated_prewarm scheduler_marked_system scheduler_session_keys
-                     scheduler_device_failure scheduler_seq_refused scheduler_oom_recovery
+                     scheduler_device_failure scheduler_seq_refused scheduler_oom_recovery scheduler_parking
                      session_host_budget generation_edges abi_trace elastic_load speed_copies capi
                      model_host
-                     llama_models PROPERTIES FIXTURES_REQUIRED assets)
+                     llama_models model_adapter PROPERTIES FIXTURES_REQUIRED assets)
 # chat's document tokens read Gemma 4's tokenizer (gemma4_tok.gguf), chat's Mistral case and reply_grammars' marks the
 # Tekken fixture (tekken_tok.gguf).
 set_property(TEST chat reply_grammars APPEND PROPERTY FIXTURES_REQUIRED gguf_assets)
+# Its rounds that verify no draft are a block drafter's beside a sparse MoE.
+set_property(TEST generation_edges APPEND PROPERTY FIXTURES_REQUIRED qwen4exp_models)
 # Its section 14 packs a file from the GGUF assets.
 set_tests_properties(elastic_load PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
 
@@ -1280,7 +1305,10 @@ flyx_add_unit_test(paged_admission_test core/session/paged_admission_test.cpp)
 add_test(NAME paged_admission COMMAND paged_admission_test)
 
 # Prefill in-place reads leave device memory: roofline terms and per-object credits (pure CPU).
-flyx_add_unit_test(hbm_dedupe_test core/plan/hbm_dedupe_test.cpp)
+flyx_add_unit_test(hbm_dedupe_test core/plan/hbm_dedupe_test.cpp NO_PCH)
+if(NOT MSVC)  # its reference works a price out again, bit for bit: with the planner's roundings (CMakeLists.txt)
+  target_compile_options(hbm_dedupe_test PRIVATE -ffp-contract=off)
+endif()
 add_test(NAME hbm_dedupe COMMAND hbm_dedupe_test)
 
 # Online speed calibration: provenance and the decode round regression (pure CPU).
@@ -1291,20 +1319,17 @@ add_test(NAME online_calibration COMMAND online_calibration_test)
 flyx_add_unit_test(hosted_fetch_test core/plan/hosted_fetch_test.cpp)
 add_test(NAME hosted_fetch COMMAND hosted_fetch_test)
 
-# Qwen4's tree route as open_model gives it on the tiny qwen4exp fixtures.
-flyx_add_unit_test(qwen4exp_route_test models/qwen4exp_route_test.cpp)
-add_test(NAME qwen4exp_route COMMAND qwen4exp_route_test ${qwen4exp_assets})
-set_tests_properties(qwen4exp_route PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
-
-# A session's K/V geometry from ABI 113's seq_kv_geometry, fixed objects, and adapter carve sizing (pure CPU).
+# A session's K/V geometry from ABI 113's seq_kv_geometry, and adapter carve sizing (pure CPU).
 flyx_add_unit_test(seq_geometry_test core/exec/seq_geometry_test.cpp)
 add_test(NAME seq_geometry COMMAND seq_geometry_test)
-flyx_add_unit_test(fixed_objects_test core/interfaces/fixed_objects_test.cpp)
-add_test(NAME fixed_objects COMMAND fixed_objects_test)
 flyx_add_unit_test(adapter_sizing_test core/interfaces/adapter_sizing_test.cpp)
 add_test(NAME adapter_sizing COMMAND adapter_sizing_test)
+flyx_add_unit_test(byte_scan_test core/interfaces/byte_scan_test.cpp)
+add_test(NAME byte_scan COMMAND byte_scan_test)
 flyx_add_unit_test(kept_rates_test core/interfaces/kept_rates_test.cpp)
 add_test(NAME kept_rates COMMAND kept_rates_test)
+flyx_add_unit_test(read_number_test core/interfaces/read_number_test.cpp)
+add_test(NAME read_number COMMAND read_number_test)
 
 # The committed sessions' budget (pure CPU, no CUDA).
 flyx_add_unit_test(committed_sessions_test core/exec/committed_sessions_test.cpp Threads::Threads)
@@ -1346,6 +1371,7 @@ if(TARGET flyx-cuda)
   add_executable(cuda_loader_test backends/cuda/loader_test.cpp $<TARGET_OBJECTS:flyx_cuda_backend_test_alloc_obj>)
   target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
+  flyx_register_test(cuda_prefill_quote cuda_loader_test prefill-quote)
   # cpu_ref_gdp's gated delta product through the CUDA backend against the same formulas (its weights bf16 values).
   add_dependencies(cpu_ref_gdp_test flyx-cuda)
   flyx_register_test(cuda_gdp cpu_ref_gdp_test cuda)
@@ -1353,7 +1379,7 @@ if(TARGET flyx-cuda)
   add_dependencies(cpu_ref_dsa_test flyx-cuda)
   flyx_register_test(cuda_dsa cpu_ref_dsa_test cuda)
   # NemoChonk's FFN regions (moe_layer's latent experts with the squared-ReLU MLP beside them, a body or normed each;
-  # relu2_body) through the CUDA backend against cpu_ref on the same description, fused and fusion=0.
+  # a squared-ReLU MLP) through the CUDA backend against cpu_ref on the same description, fused and fusion=0.
   flyx_add_unit_test(cuda_latent_moe_layer_test backends/cuda/regions/latent_moe_layer_test.cpp)
   add_dependencies(cuda_latent_moe_layer_test flyx-cpu_ref flyx-cuda)
   flyx_register_test(cuda_latent_moe_layer cuda_latent_moe_layer_test)
@@ -1410,6 +1436,12 @@ if(TARGET flyx-cuda)
   set_target_properties(step_executor_poison_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   flyx_register_test(cuda_step_executor_poison step_executor_poison_test)
   set_tests_properties(cuda_step_executor_poison PROPERTIES SKIP_RETURN_CODE 77)
+  # The phase switch's swaps in the mapped pool: random layouts one after the other, every word of every weight checked.
+  add_executable(phase_swaps_test backends/cuda/runtime/paged/phase_swaps_test.cpp
+                 $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
+  target_link_libraries(phase_swaps_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_phase_swaps phase_swaps_test)
+  set_tests_properties(cuda_phase_swaps PROPERTIES SKIP_RETURN_CODE 77)
   # The per-sequence paged slots on a real PagedRuntime: which passes map them, what a plan's publish keeps.
   add_executable(slot_owner_cuda_test backends/cuda/slot_owner_cuda_test.cpp
                  $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
@@ -1614,8 +1646,7 @@ if(TARGET flyx-cuda)
   # twice, and takes every range it begins. Covered: the GGML blocks the tiny Q4_K model packs, a MoE model's
   # expert planes queued ahead of the weights between them (qwen4exp load-reads: every expert byte from the core's
   # reads, at full residency and on the mapped path), and gpt-oss's gate and up stacked at load, a run of each one's
-  # rows a staging chunk (gguf load-reads: the same, on the tiny gpt-oss's MXFP4 experts). The bf16 and NVFP4 tiny
-  # models make no read: every tensor of theirs is under upload_staged's 1 MiB cut, copied from the mapping.
+  # rows a staging chunk (gguf load-reads: the same, on the tiny gpt-oss's MXFP4 experts).
   flyx_add_golden_test(golden_cuda_quant_q4_k_load_reads ARGS cuda quant ${ASSETS}/quant_Q4_K.gguf
                        FIXTURES gguf_assets ENV FLYX_LOAD_READS=on)
   add_test(NAME qwen4exp_cuda_expert_publish COMMAND qwen4exp_e2e_test ${qwen4exp_assets} cuda expert-publish)
@@ -1730,7 +1761,6 @@ if(TARGET flyx-cuda)
   get_property(flyx_gpu_tests DIRECTORY PROPERTY TESTS)
   list(REMOVE_ITEM flyx_gpu_tests ${flyx_cpu_tests})
   set_property(TEST ${flyx_gpu_tests} residual_decision vision pixtral_vision pixtral_oracle APPEND PROPERTY LABELS gpu)
-  flyx_register_test(cuda_prefill_quote cuda_loader_test prefill-quote)
   add_executable(tuning_workspace_test backends/cuda/tuning_workspace_test.cpp)
   target_include_directories(tuning_workspace_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                              ${CMAKE_BINARY_DIR}/generated)

@@ -36,7 +36,7 @@ inline bool publish_session_decode_home(Session& s, std::string* err) {
   const plan::WorkBatch work = unified_session_work_batch(
       e.make_unified_work_batch(1, live_pos, /*is_decode_round=*/true, s.plan_session_id()),
       loop.bound_model().session.kv_geometry.get(), s.capacity());
-  if (e.generations() <= 1) e.release_unified_prefill_plans();
+  if (e.generations() <= 1) e.release_unified_prefill_plan();
   const exec::PreparedStep prep = loop.prepare_step(work);
   if (!prep.ok) {
     if (err) *err = prep.error.empty() ? "decode home: unified decode resource plan failed" : prep.error;

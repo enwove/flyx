@@ -58,8 +58,22 @@ constexpr uint64_t kLeasedBody = uint64_t(64) << 10;
 
 volatile std::sig_atomic_t g_stop_signal = 0;
 
+// One server a port.  httplib's default lets a second process bind a port in use (SO_REUSEPORT on Linux, where the
+// kernel then deals connections between the two; SO_REUSEADDR on Windows, where which of them answers is not
+// defined), so a second `flyx serve` started by mistake would take half the requests with another model.
 class Listener : public httplib::Server {
  public:
+  Listener() {
+    set_socket_options([](socket_t sock) {
+      const int on = 1;
+#ifdef _WIN32
+      setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&on), sizeof(on));
+#else
+      setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));  // a restart binds while old connections linger
+#endif
+    });
+  }
+
   std::string bound_host(const std::string& requested) const {
     std::string address;
     int port = 0;
@@ -291,17 +305,21 @@ ServeArgs parse_args(int argc, char** argv) {
   return a;
 }
 
+// GET /health's answer: 503 with the failure where there is one.
+void send_health(httplib::Response& res, ModelHost& models, const ModelHost::Served& m, const std::string& failure) {
+  ojson body{{"status", failure.empty() ? "ok" : "error"}, {"model", m.sched ? ojson(m.name) : ojson(nullptr)},
+             {"queued", m.sched ? m.sched->queued() : 0}, {"loaded", m.sched && m.sched->is_loaded()},
+             {"load", models.status().value("state", "none")}};
+  if (!failure.empty()) body["error"] = failure;
+  send_json(res, failure.empty() ? 200 : 503, body);
+}
+
 // The routes besides the APIs': /health, / (the endpoints as JSON), and errors as JSON.
 void add_base_routes(httplib::Server& http, ModelHost& models) {
   http.Get("/health", [&models](const httplib::Request&, httplib::Response& res) {
     const ModelHost::Served m = models.served();
     // A lost device serves nothing more (Scheduler::device_failure): unhealthy until flyx restarts.
-    const std::string failure = m.sched ? m.sched->device_failure() : std::string();
-    ojson body{{"status", failure.empty() ? "ok" : "error"}, {"model", m.sched ? ojson(m.name) : ojson(nullptr)},
-               {"queued", m.sched ? m.sched->queued() : 0}, {"loaded", m.sched && m.sched->is_loaded()},
-               {"load", models.status().value("state", "none")}};
-    if (!failure.empty()) body["error"] = failure;
-    send_json(res, failure.empty() ? 200 : 503, body);
+    send_health(res, models, m, m.sched ? m.sched->device_failure() : std::string());
   });
   http.Get("/", [&models](const httplib::Request&, httplib::Response& res) {
     const ModelHost::Served m = models.served();
@@ -402,317 +420,298 @@ class DeviceFailureShutdown {
   int in_flight_ = 0;
 };
 
-}  // namespace
-
-int run(int argc, char** argv) {
-  const ServeArgs args = parse_args(argc, argv);
-  const std::string& model = args.model;
-  const std::string host = args.host ? *args.host : ModelHost::lan_access() ? "0.0.0.0" : apps::kDefaultHost;
-  int port = args.port;
-  const EngineOptions& eo = args.eo;
-  const Config& cfg = args.cfg;
-  const bool interactive = os::stdout_is_terminal() && os::stdin_is_terminal();
-
-  // The port first: one in use says so (or steps aside to a free port when --port was not pinned) before the
-  // terminal dashboard opens or the model takes its time to load.
-  // One server a port.  httplib's default lets a second process bind a port in use (SO_REUSEPORT on Linux, where the
-  // kernel then deals connections between the two; SO_REUSEADDR on Windows, where which of them answers is not
-  // defined), so a second `flyx serve` started by mistake would take half the requests with another model.
-  auto make_http = [] {
-    auto s = std::make_unique<Listener>();
-    s->set_socket_options([](socket_t sock) {
-      const int on = 1;
-#ifdef _WIN32
-      setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&on), sizeof(on));
-#else
-      setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));  // a restart binds while old connections linger
-#endif
-    });
-    return s;
-  };
-  std::unique_ptr<Listener> http_ptr;
-  for (int p = port; p > 0 && p <= std::min(65535, port + 32); ++p) {
-    auto cand = make_http();
-    if (cand->bind_to_port(host, p)) {
-      http_ptr = std::move(cand);
-      port = p;
-      break;
+// The listener on `host`, bound to *port or, where the command line pins none, to a free port near it (*port then says
+// which); null where the server is not to start, with the process's exit code.  Before the terminal dashboard opens or
+// the model takes its time to load, so that a port in use says so first.
+std::unique_ptr<Listener> bind_listener(const ServeArgs& args, const std::string& host, int* port, int* exit_code) {
+  const int asked = args.port;
+  for (int p = asked; p > 0 && p <= std::min(65535, asked + 32); ++p) {
+    auto http = std::make_unique<Listener>();
+    if (http->bind_to_port(host, p)) {
+      *port = p;
+      return http;
     }
     if (args.port_given) break;
     const std::string existing = local_url(host, p);
-    if (flyx_running_at(existing)) {
-      if (os::owns_console()) {
-        if (args.ui_mode != UiMode::None) {
-          const UiLaunchResult r = launch_ui(args.ui_mode, existing, cfg.api_key);
-          if (!r.notice.empty()) os::write_original_stderr("flyx-server: " + r.notice + "\n");
-        }
-        os::write_original_stderr("flyx-server: already running at " + existing + "\n");
-        return 0;
+    if (!flyx_running_at(existing)) continue;
+    if (os::owns_console()) {
+      if (args.ui_mode != UiMode::None) {
+        const UiLaunchResult r = launch_ui(args.ui_mode, existing, args.cfg.api_key);
+        if (!r.notice.empty()) os::write_original_stderr("flyx-server: " + r.notice + "\n");
       }
-      os::write_original_stderr("error: flyx-server is already running at " + existing +
-                                " (--port N starts another)\n");
-      return 1;
+      os::write_original_stderr("flyx-server: already running at " + existing + "\n");
+      *exit_code = 0;
+      return nullptr;
+    }
+    os::write_original_stderr("error: flyx-server is already running at " + existing + " (--port N starts another)\n");
+    *exit_code = 1;
+    return nullptr;
+  }
+  if (asked == 0 || !args.port_given) {
+    auto http = std::make_unique<Listener>();
+    if (const int any = http->bind_to_any_port(host); any > 0) {
+      *port = any;
+      return http;
     }
   }
-  if (!http_ptr && (port == 0 || !args.port_given)) {
-    auto cand = make_http();
-    const int any = cand->bind_to_any_port(host);
-    if (any > 0) {
-      http_ptr = std::move(cand);
-      port = any;
-    }
-  }
-  if (!http_ptr) {
-    os::write_original_stderr("error: cannot listen on " + host + ":" + std::to_string(port) +
-                              " (in use by another flyx serve or another program? --port N takes another)\n");
-    pause_owned_console();
-    return 1;
-  }
-  httplib::Server& http = *http_ptr;
-  const std::string bound_host = http_ptr->bound_host(host);
+  os::write_original_stderr("error: cannot listen on " + host + ":" + std::to_string(asked) +
+                            " (in use by another flyx serve or another program? --port N takes another)\n");
+  pause_owned_console();
+  *exit_code = 1;
+  return nullptr;
+}
 
-  // On a terminal: the live monitor from now on (what the process writes to standard error goes into its log), and
-  // flyx-ui once the server answers.
-  const std::string base = local_url(host, port);
-  // Immortal singleton: os::capture_stderr()'s detached reader thread runs until process exit, so anything its
-  // callback touches must outlive static destructors.
-  struct StderrState {
-    std::atomic<bool> into_dashboard{false};
-    SystemLog system_log;  // single stderr buffer backing both GET /v1/logs and the terminal dashboard
-    std::mutex exit_log_mu;
-    std::condition_variable exit_log_cv;
-    bool saw_device_failure_exit_log = false;
-  };
-  static auto* const stderr_state = new StderrState();
-  stderr_state->into_dashboard.store(false, std::memory_order_release);
-  {
-    std::lock_guard<std::mutex> lock(stderr_state->exit_log_mu);
-    stderr_state->saw_device_failure_exit_log = false;
+constexpr char kDeviceFailureExitLogPrefix[] = "flyx-server: exiting due to --exit-on-device-failure:";
+
+// The process's standard error, once captured: every line into the system log, on to the terminal while no dashboard
+// is drawn there.  One that is never destroyed: os::capture_stderr()'s detached reader thread runs until process exit,
+// so anything its callback touches must outlive static destructors.
+struct StderrState {
+  std::atomic<bool> into_dashboard{false};
+  SystemLog system_log;  // single stderr buffer backing both GET /v1/logs and the terminal dashboard
+  std::mutex exit_log_mu;
+  std::condition_variable exit_log_cv;
+  bool saw_device_failure_exit_log = false;
+
+  static StderrState& get() {
+    static auto* const state = new StderrState();
+    return *state;
   }
-  static constexpr char kDeviceFailureExitLogPrefix[] = "flyx-server: exiting due to --exit-on-device-failure:";
-  const bool captured = (args.system_log || (args.monitor_wanted && interactive)) &&
-                        os::capture_stderr([](const std::string& line) {
-                          stderr_state->system_log.add(line);
-                          if (!stderr_state->into_dashboard.load(std::memory_order_acquire))
-                            os::write_original_stderr(line + "\n");
-                          if (line.find(kDeviceFailureExitLogPrefix) != std::string::npos) {
-                            {
-                              std::lock_guard<std::mutex> lock(stderr_state->exit_log_mu);
-                              stderr_state->saw_device_failure_exit_log = true;
-                            }
-                            stderr_state->exit_log_cv.notify_all();
-                          }
-                        });
-  stderr_state->system_log.set_enabled(captured && args.system_log);
+  bool capture() {
+    into_dashboard.store(false, std::memory_order_release);
+    expect_exit_log();
+    return os::capture_stderr([this](const std::string& line) {
+      system_log.add(line);
+      if (!into_dashboard.load(std::memory_order_acquire)) os::write_original_stderr(line + "\n");
+      if (line.find(kDeviceFailureExitLogPrefix) == std::string::npos) return;
+      {
+        std::lock_guard<std::mutex> lock(exit_log_mu);
+        saw_device_failure_exit_log = true;
+      }
+      exit_log_cv.notify_all();
+    });
+  }
+  void expect_exit_log() {
+    std::lock_guard<std::mutex> lock(exit_log_mu);
+    saw_device_failure_exit_log = false;
+  }
+  void await_exit_log() {
+    std::unique_lock<std::mutex> lock(exit_log_mu);
+    exit_log_cv.wait_for(lock, std::chrono::milliseconds(2000), [this] { return saw_device_failure_exit_log; });
+  }
+  // The terminal back from the dashboard, with the last lines its log showed.
+  void leave_dashboard(const std::string& last_words = "") {
+    into_dashboard.store(false, std::memory_order_release);
+    std::string tail;
+    for (const auto& l : system_log.last(12)) tail += l + "\n";
+    os::write_original_stderr(tail + last_words);
+  }
+};
+
+// The server's terminal: what the process writes to standard error goes into its log, and the live monitor is drawn
+// from now on where the terminal is one and the command line leaves it on.
+class Terminal {
+ public:
+  const bool interactive, captured;
   monitor::ServeView view;
-  view.model = model.empty() ? "no model yet: load one in flyx-ui" : model;
-  view.url = base;
-  view.key = cfg.api_key;
-  view.recent_logs = [](size_t n) { return stderr_state->system_log.last(n); };
-  // Pressing `o` in the terminal monitor opens flyx-ui even if startup auto-open was disabled with --ui none.
-  const UiMode open_mode = args.ui_mode == UiMode::None ? UiMode::Auto : args.ui_mode;
-  view.open_ui = [open_mode, base, api_key = cfg.api_key]() -> std::string {
-    return launch_ui(open_mode, base, api_key).notice;
-  };
-  g_stop_signal = 0;
-  std::atomic<bool> startup_abort{false};
-  std::thread dashboard;
-  if (args.monitor_wanted && interactive && captured) {
-    stderr_state->into_dashboard.store(true, std::memory_order_release);
+
+  Terminal(const ServeArgs& args, const std::string& url)
+      : interactive(os::stdout_is_terminal() && os::stdin_is_terminal()),
+        captured((args.system_log || (args.monitor_wanted && interactive)) &&
+                 StderrState::get().capture()) {
+    log_.system_log.set_enabled(captured && args.system_log);
+    view.model = args.model.empty() ? "no model yet: load one in flyx-ui" : args.model;
+    view.url = url;
+    view.key = args.cfg.api_key;
+    view.recent_logs = [this](size_t n) { return log_.system_log.last(n); };
+    // Pressing `o` in the terminal monitor opens flyx-ui even if startup auto-open was disabled with --ui none.
+    const UiMode open_mode = args.ui_mode == UiMode::None ? UiMode::Auto : args.ui_mode;
+    view.open_ui = [open_mode, url, api_key = args.cfg.api_key]() -> std::string {
+      return launch_ui(open_mode, url, api_key).notice;
+    };
+    g_stop_signal = 0;
+    if (!args.monitor_wanted || !interactive || !captured) return;
+    log_.into_dashboard.store(true, std::memory_order_release);
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
-    dashboard = std::thread([&view, &startup_abort] {
+    dashboard_ = std::thread([this] {
       monitor::serve_dashboard(&view);
-      if (view.listening || startup_abort.load()) return;
+      if (view.listening || aborting_.load()) return;
       // Quit while the model loads: the loading cannot be cut short, so the process goes now (as Ctrl-C did).
-      stderr_state->into_dashboard.store(false, std::memory_order_release);
-      std::string tail;
-      for (const auto& l : stderr_state->system_log.last(12)) tail += l + "\n";
-      os::write_original_stderr(tail + "flyx-server: stopped while loading\n");
+      log_.leave_dashboard("flyx-server: stopped while loading\n");
       std::_Exit(130);
     });
   }
-  // The dashboard gone (the user quit, a signal, an error): the terminal back, with the last lines its log showed.
-  auto end_dashboard = [&](bool aborting = false) {
-    if (!dashboard.joinable()) return;
-    if (aborting) startup_abort = true;
-    view.quit = true;
-    dashboard.join();
-    stderr_state->into_dashboard.store(false, std::memory_order_release);
-    std::string tail;
-    for (const auto& l : stderr_state->system_log.last(12)) tail += l + "\n";
-    os::write_original_stderr(tail);
-  };
-  if (!args.port_given && port != args.port)
-    std::fprintf(stderr, "flyx-server: port %d is in use; listening on %s instead\n", args.port, base.c_str());
 
+  // The dashboard gone (the user quit, a signal, an error).
+  void end(bool aborting = false) {
+    if (!dashboard_.joinable()) return;
+    if (aborting) aborting_ = true;
+    view.quit = true;
+    dashboard_.join();
+    log_.leave_dashboard();
+  }
+
+ private:
+  StderrState& log_ = StderrState::get();
+  std::atomic<bool> aborting_{false};
+  std::thread dashboard_;
+};
+
+// The hub's address the settings file names, where the environment names none.
+void use_saved_hub_endpoint() {
+  if (!os::getenv_str(env::kHfEndpoint).empty()) return;
+  const std::string saved = ModelHost::remembered_hub_endpoint();
   std::string err;
-  if (os::getenv_str(env::kHfEndpoint).empty()) {
-    const std::string saved_ep = ModelHost::remembered_hub_endpoint();
-    if (!saved_ep.empty()) {
-      std::string ep_err;
-      if (!hub::set_endpoint(saved_ep, &ep_err))
-        std::fprintf(stderr, "flyx-server: ignoring saved hub_endpoint (%s)\n", ep_err.c_str());
-    }
-  }
-  auto shutdown = std::make_shared<DeviceFailureShutdown>(args.exit_on_device_failure);
-  SchedulerOptions so = args.so;
-  if (args.exit_on_device_failure) {
-    so.on_device_failure = [shutdown](const std::string& reason) { shutdown->trigger(reason); };
-  }
-  ModelHost models(so, args.sampling);
-  EngineOptions start_from = eo;
-  start_from.drafter_files.clear();  // the command line's model's own: a model named on the page names its drafters
-  start_from.mmproj_file.clear();    // likewise: a model named on the page names its own vision projector
-  start_from.lora_file.clear();     // and the command line's LoRA adapter is its model's, not another's
-  start_from.shards.clear();        // as are its files given beside it (--shard)
-  Server srv{&models, cfg, start_from, os::unix_seconds(), {}};
-  srv.listener = make_listen_config(bound_host, port, args.host ? std::string_view(*args.host) : std::string_view{});
-  RequestLog requests(args.request_log);
-  srv.requests = &requests;
-  srv.logs = args.system_log ? &stderr_state->system_log : nullptr;
-  for (const std::string& d : args.models_dirs) {
-    const std::string canon = apps::canonical_model_dir(d);
-    if (!canon.empty() && std::find(srv.models_dirs.begin(), srv.models_dirs.end(), canon) == srv.models_dirs.end())
-      srv.models_dirs.push_back(canon);
-  }
-  srv.lan_manage.from_cli = args.no_auth;
-  srv.lan_manage.saved.store(ModelHost::remote_manage(), std::memory_order_release);
-  // The model named here loads now, before the server listens; without one, the last one served loads once it
-  // listens (the page shows it coming), or the server waits for the page to name one: where there is none, or the
-  // settings say a start loads none ("load_last": false).
-  ModelHost::Want later;
-  const bool load_last = model.empty() && ModelHost::load_last();
-  const bool remembered = load_last && ModelHost::remembered(&later, start_from);
-  if (!model.empty()) {
-    EngineOptions init_eo = start_from;
-    init_eo.mmproj_file = eo.vision ? eo.mmproj_file : "";
-    init_eo.lora_file = eo.lora_file;  // the command line's adapter is this model's
-    init_eo.shards = eo.shards;        // and its files given beside it
-    std::string init_dh = flyx::interfaces::backend_opt_get(init_eo.backend_options, "draft_head");
-    if (init_dh != "full") init_dh.clear();
-    std::string init_dw;
-    if (const std::string raw_dw = flyx::interfaces::backend_opt_get(init_eo.backend_options, "draft_weights");
-        !raw_dw.empty()) {
-      std::string canon;
-      if (flyx::interfaces::parse_draft_weights(raw_dw, nullptr, &canon, nullptr) && canon != "auto") init_dw = canon;
-    }
-    if (!models.run(ModelHost::Want{model, eo.drafter_files, init_eo, args.name, init_dh, init_dw}, &err)) {
-      end_dashboard(true);
-      os::write_original_stderr("error: " + err + "\n");
-      pause_owned_console();
-      return 1;
-    }
-  } else if (remembered) {
-    std::fprintf(stderr, "flyx-server: no model named: loading the last one served, %s\n", later.model.c_str());
-  } else if (!load_last) {
+  if (!saved.empty() && !hub::set_endpoint(saved, &err))
+    std::fprintf(stderr, "flyx-server: ignoring saved hub_endpoint (%s)\n", err.c_str());
+}
+
+// The engine options a model named in the dashboard starts from: the command line's, without what is its own model's
+// alone (its drafters, its vision projector, its LoRA adapter, its files given beside it).
+EngineOptions options_of_any_model(const ServeArgs& args) {
+  EngineOptions eo = args.eo;
+  eo.drafter_files.clear();
+  eo.mmproj_file.clear();
+  eo.lora_file.clear();
+  eo.shards.clear();
+  return eo;
+}
+
+// The model the command line names, loaded.
+bool load_named_model(const ServeArgs& args, Server& srv, std::string* err) {
+  EngineOptions eo = srv.base;
+  eo.mmproj_file = args.eo.vision ? args.eo.mmproj_file : "";
+  eo.lora_file = args.eo.lora_file;
+  eo.shards = args.eo.shards;
+  std::string draft_head = interfaces::backend_opt_get(eo.backend_options, "draft_head");
+  if (draft_head != "full") draft_head.clear();
+  std::string draft_weights, canon;
+  const std::string raw = interfaces::backend_opt_get(eo.backend_options, "draft_weights");
+  if (!raw.empty() && interfaces::parse_draft_weights(raw, nullptr, &canon, nullptr) && canon != "auto")
+    draft_weights = canon;
+  return srv.host->run({args.model, args.eo.drafter_files, eo, args.name, draft_head, draft_weights}, err);
+}
+
+// The last model served, to load once the server listens (the page shows it coming); none where there is none, or the
+// settings say a start loads none ("load_last": false): the server then waits for the page to name one.
+std::optional<ModelHost::Want> last_served_model(const Server& srv) {
+  if (!ModelHost::load_last()) {
     std::fprintf(stderr, "flyx-server: no model named, and a start loads none (Server settings): choose one in the "
                          "dashboard's model panel\n");
-  } else {
+    return std::nullopt;
+  }
+  ModelHost::Want want;
+  if (!ModelHost::remembered(&want, srv.base)) {
     std::fprintf(stderr, "flyx-server: no model named: choose one in the dashboard's model panel\n");
+    return std::nullopt;
   }
-  if (model.empty()) {  // probe GPU up front so fit tags work while loading or if a remembered load fails
-    std::string backend;
-    flyx_device_info info{};
-    if (probe_device(start_from, &backend, &info, &err)) {
-      srv.device_probe = {{"name", info.name}, {"mem_total", info.mem_total ? ojson(info.mem_total) : ojson(nullptr)},
-                          {"mem_used", info.mem_total ? ojson(info.mem_total - info.mem_free) : ojson(nullptr)},
-                          {"backend", backend}};
-      srv.device_reserve_floor = info.reserve_floor;
-      if (info.mem_total) srv.probe_mem_used.store(int64_t(info.mem_total - info.mem_free), std::memory_order_relaxed);
-      if (!remembered)
-        std::fprintf(stderr, "flyx-server: %s (%s), %.1f GB free\n", info.name, backend.c_str(), info.mem_free / 1e9);
-    }
+  std::fprintf(stderr, "flyx-server: no model named: loading the last one served, %s\n", want.model.c_str());
+  return want;
+}
+
+// The GPU, asked before any model is loaded, so fit tags work while one loads or if a remembered load fails.
+void probe_gpu(Server* srv, bool say) {
+  std::string backend, err;
+  flyx_device_info info{};
+  if (!probe_device(srv->base, &backend, &info, &err)) return;
+  srv->device_probe = {{"name", info.name}, {"mem_total", info.mem_total ? ojson(info.mem_total) : ojson(nullptr)},
+                       {"mem_used", info.mem_total ? ojson(info.mem_total - info.mem_free) : ojson(nullptr)},
+                       {"backend", backend}};
+  srv->device_reserve_floor = info.reserve_floor;
+  if (info.mem_total) srv->probe_mem_used.store(int64_t(info.mem_total - info.mem_free), std::memory_order_relaxed);
+  if (say)
+    std::fprintf(stderr, "flyx-server: %s (%s), %.1f GB free\n", info.name, backend.c_str(), info.mem_free / 1e9);
+}
+
+// Connections past the workers wait for one, as many again at most: more are closed at once, not left to hang.
+// Wrap each connection task so an aborted body read or exception cannot leave a CoreLedger lease or in-flight mark.
+struct ReleasingTaskQueue final : httplib::TaskQueue {
+  httplib::ThreadPool pool;
+  std::shared_ptr<DeviceFailureShutdown> gate;
+  ReleasingTaskQueue(size_t n, std::shared_ptr<DeviceFailureShutdown> g) : pool(n, n), gate(std::move(g)) {}
+  bool enqueue(std::function<void()> fn) override {
+    return pool.enqueue([f = std::move(fn), g = gate]() mutable {
+      struct Guard {
+        std::shared_ptr<DeviceFailureShutdown> gate;
+        ~Guard() {
+          if (gate) gate->leave_request();
+          release_request_core();
+        }
+      } guard{std::move(g)};
+      f();
+    });
   }
-  // Connections past the workers wait for one, as many again at most: more are closed at once, not left to hang.
-  // Wrap each connection task so an aborted body read or exception cannot leave a CoreLedger lease or in-flight mark.
-  struct ReleasingTaskQueue final : httplib::TaskQueue {
-    httplib::ThreadPool pool;
-    std::shared_ptr<DeviceFailureShutdown> gate;
-    ReleasingTaskQueue(size_t n, std::shared_ptr<DeviceFailureShutdown> g) : pool(n, n), gate(std::move(g)) {}
-    bool enqueue(std::function<void()> fn) override {
-      return pool.enqueue([f = std::move(fn), g = gate]() mutable {
-        struct Guard {
-          std::shared_ptr<DeviceFailureShutdown> gate;
-          ~Guard() {
-            if (gate) gate->leave_request();
-            release_request_core();
-          }
-        } guard{std::move(g)};
-        f();
-      });
-    }
-    void shutdown() override { pool.shutdown(); }
-    void on_idle() override { pool.on_idle(); }
-  };
-  http.new_task_queue = [threads = args.threads, shutdown] { return new ReleasingTaskQueue(threads, shutdown); };
-  http.set_payload_max_length(flyx::apps::kHttpMaxPayloadBytes);
-  // What httplib answers itself (no route, a body past the limit, a request it cannot read) in the error body the
-  // API's clients read, as the handlers' own errors are: Anthropic's on its paths, OpenAI's elsewhere.  A response
-  // that already has a body (a handler's error) is left as it is.
-  http.set_error_handler([](const httplib::Request& req, httplib::Response& res) {
-    if (!res.body.empty()) return httplib::Server::HandlerResponse::Unhandled;
-    std::string message;
-    const char* type = "invalid_request_error";
-    switch (res.status) {
-      case 404: message = "no such endpoint: " + req.method + " " + req.path, type = "not_found_error"; break;
-      case 405: message = req.method + " is not allowed on " + req.path; break;
-      case 413:
-        // httplib parses a body named a form into fields before any handler (or the API key's check) runs, so such a
-        // body keeps its 8 KiB limit (CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH); curl -d names one so.
-        message = req.get_header_value("Content-Type").starts_with("application/x-www-form-urlencoded")
-                      ? "a body sent as application/x-www-form-urlencoded is read up to " +
-                            std::to_string(CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH >> 10) +
-                            " KiB: send JSON with Content-Type: application/json"
-                      : "request body larger than " + std::to_string(flyx::apps::kHttpMaxPayloadBytes >> 20) + " MiB";
-        type = "request_too_large";
-        break;
-      case 414: message = "request line too long"; break;
-      case 431: message = "request headers too large"; break;
-      default:
-        message = res.status < 500 ? "malformed HTTP request (a POST needs a Content-Length or a chunked body)"
-                                   : "internal server error";
-        if (res.status >= 500) type = "api_error";
-    }
-    if (req.path.starts_with("/v1/messages")) flyx::server::send_anthropic_error(res, res.status, message, type);
-    else flyx::server::send_openai_error(res, res.status, message, type);
-    return httplib::Server::HandlerResponse::Handled;
-  });
-  http.set_read_timeout(flyx::apps::kHttpReadTimeoutSec, 0);
-  http.set_write_timeout(flyx::apps::kHttpTimeoutSec, 0);
+  void shutdown() override { pool.shutdown(); }
+  void on_idle() override { pool.on_idle(); }
+};
+
+// What httplib answers itself (no route, a body past the limit, a request it cannot read) in the error body the
+// API's clients read, as the handlers' own errors are: Anthropic's on its paths, OpenAI's elsewhere.  A response
+// that already has a body (a handler's error) is left as it is.
+httplib::Server::HandlerResponse answer_error(const httplib::Request& req, httplib::Response& res) {
+  if (!res.body.empty()) return httplib::Server::HandlerResponse::Unhandled;
+  std::string message;
+  const char* type = "invalid_request_error";
+  switch (res.status) {
+    case 404: message = "no such endpoint: " + req.method + " " + req.path, type = "not_found_error"; break;
+    case 405: message = req.method + " is not allowed on " + req.path; break;
+    case 413:
+      // httplib parses a body named a form into fields before any handler (or the API key's check) runs, so such a
+      // body keeps its 8 KiB limit (CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH); curl -d names one so.
+      message = req.get_header_value("Content-Type").starts_with("application/x-www-form-urlencoded")
+                    ? "a body sent as application/x-www-form-urlencoded is read up to " +
+                          std::to_string(CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH >> 10) +
+                          " KiB: send JSON with Content-Type: application/json"
+                    : "request body larger than " + std::to_string(apps::kHttpMaxPayloadBytes >> 20) + " MiB";
+      type = "request_too_large";
+      break;
+    case 414: message = "request line too long"; break;
+    case 431: message = "request headers too large"; break;
+    default:
+      message = res.status < 500 ? "malformed HTTP request (a POST needs a Content-Length or a chunked body)"
+                                 : "internal server error";
+      if (res.status >= 500) type = "api_error";
+  }
+  if (req.path.starts_with("/v1/messages")) send_anthropic_error(res, res.status, message, type);
+  else send_openai_error(res, res.status, message, type);
+  return httplib::Server::HandlerResponse::Handled;
+}
+
+// What stands before and after every handler: the workers, the limits, who may ask, and a server that is closing.
+void set_handlers(httplib::Server& http, Server& srv, const std::shared_ptr<DeviceFailureShutdown>& shutdown,
+                  int threads) {
+  http.new_task_queue = [threads, shutdown] { return new ReleasingTaskQueue(threads, shutdown); };
+  http.set_payload_max_length(apps::kHttpMaxPayloadBytes);
+  http.set_error_handler(answer_error);
+  http.set_read_timeout(apps::kHttpReadTimeoutSec, 0);
+  http.set_write_timeout(apps::kHttpTimeoutSec, 0);
   // A request with a large body (a document, a long prompt: 64 KiB or more) keeps its handler's thread busy reading,
   // parsing and submitting it: the thread holds a core of the process's ledger (core/resources/core_ledger.h) until it
   // either waits on the scheduler (admit_job / collect_events), finishes routing, or exits the connection task, so
   // under a CPU quota the backend's CPU pools give one up while the body is parsed without losing a core while asleep.
-  http.set_pre_routing_handler([&srv, &models, shutdown](const httplib::Request& req, httplib::Response& res) {
+  http.set_pre_routing_handler([&srv, shutdown](const httplib::Request& req, httplib::Response& res) {
     shutdown->leave_request();
     release_request_core();
     if (!admit_browser_request(srv, req, res)) return httplib::Server::HandlerResponse::Handled;
     std::string why;
     if (!shutdown->enter_request(&why)) {
       res.set_header("Connection", "close");
-      if (req.path == "/health") {
-        const ModelHost::Served m = models.served();
-        send_json(res, 503, {{"status", "error"}, {"model", m.sched ? ojson(m.name) : ojson(nullptr)},
-                             {"queued", m.sched ? m.sched->queued() : 0},
-                             {"loaded", m.sched && m.sched->is_loaded()},
-                             {"load", models.status().value("state", "none")}, {"error", why}});
-      } else {
-        const bool anthropic = req.path.starts_with("/v1/messages");
-        if (!require_auth(srv, req, res, anthropic)) return httplib::Server::HandlerResponse::Handled;
-        if (anthropic) send_anthropic_error(res, 503, why, "overloaded_error");
-        else send_openai_error(res, 503, why, "server_error");
-      }
+      const bool anthropic = req.path.starts_with("/v1/messages");
+      if (req.path == "/health") send_health(res, *srv.host, srv.host->served(), why);
+      else if (!require_auth(srv, req, res, anthropic)) return httplib::Server::HandlerResponse::Handled;
+      else if (anthropic) send_anthropic_error(res, 503, why, "overloaded_error");
+      else send_openai_error(res, 503, why, "server_error");
       return httplib::Server::HandlerResponse::Handled;
     }
     if (req.get_header_value_u64("Content-Length") >= kLeasedBody) acquire_request_core();
     return httplib::Server::HandlerResponse::Unhandled;
   });
-  http.set_post_routing_handler([&models, shutdown](const httplib::Request&, httplib::Response& res) {
+  http.set_post_routing_handler([&srv, shutdown](const httplib::Request&, httplib::Response& res) {
     release_request_core();
     bool closing = shutdown->triggered_fast();
     if (!closing && shutdown->enabled()) {
-      if (auto sched = models.served().sched) closing = !sched->device_failure().empty();
+      if (auto sched = srv.host->served().sched) closing = !sched->device_failure().empty();
     }
     if (closing) {
       res.headers.erase("Connection");
@@ -721,7 +720,10 @@ int run(int argc, char** argv) {
     }
   });
   http.set_logger([shutdown](const httplib::Request&, const httplib::Response&) { shutdown->leave_request(); });
-  add_base_routes(http, models);
+}
+
+void add_routes(httplib::Server& http, Server& srv, bool host_given) {
+  add_base_routes(http, *srv.host);
   add_openai_chat_routes(http, &srv);
   add_activations_routes(http, &srv);
   add_score_routes(http, &srv);
@@ -729,73 +731,125 @@ int run(int argc, char** argv) {
   add_openai_responses_routes(http, &srv);
   add_telemetry_routes(http, &srv);
   add_manage_routes(http, &srv);
-  add_network_routes(http, &srv, args.host.has_value());
+  add_network_routes(http, &srv, host_given);
   add_request_log_routes(http, &srv);
   add_system_log_routes(http, &srv);
+}
+
+// Who can reach the server without a key, where that is more than this machine.
+void warn_of_open_access(const Server& srv, bool no_auth) {
+  if (srv.lan_manage.effective(srv.listener, !srv.cfg.api_key.empty()))
+    std::fprintf(stderr,
+                 "flyx-server: warning: LAN management without an API key is enabled (%s): anyone on this network can "
+                 "load or delete cached models, browse folders, and view logs or requests\n",
+                 no_auth ? "--no-auth" : "saved setting");
+  if (srv.cfg.cors_any && srv.cfg.api_key.empty())
+    std::fprintf(stderr, "flyx-server: --cors '*' without --api-key: any web page opened in a browser that reaches this "
+                         "server can use the model\n");
+}
+
+void close_model(ModelHost& models) {
+  if (auto sched = models.served().sched) sched->close();
+}
+
+}  // namespace
+
+int run(int argc, char** argv) {
+  const ServeArgs args = parse_args(argc, argv);
+  const std::string host = args.host ? *args.host : ModelHost::lan_access() ? "0.0.0.0" : apps::kDefaultHost;
+  int port = 0, exit_code = 0;
+  const std::unique_ptr<Listener> http = bind_listener(args, host, &port, &exit_code);
+  if (!http) return exit_code;
+  const std::string base = local_url(host, port);
+  Terminal terminal(args, base);
+  if (!args.port_given && port != args.port)
+    std::fprintf(stderr, "flyx-server: port %d is in use; listening on %s instead\n", args.port, base.c_str());
+  use_saved_hub_endpoint();
+
+  auto shutdown = std::make_shared<DeviceFailureShutdown>(args.exit_on_device_failure);
+  SchedulerOptions so = args.so;
+  if (args.exit_on_device_failure)
+    so.on_device_failure = [shutdown](const std::string& reason) { shutdown->trigger(reason); };
+  ModelHost models(so, args.sampling);
+  Server srv{&models, args.cfg, options_of_any_model(args), os::unix_seconds(), {}};
+  srv.listener =
+      make_listen_config(http->bound_host(host), port, args.host ? std::string_view(*args.host) : std::string_view{});
+  RequestLog requests(args.request_log);
+  srv.requests = &requests;
+  srv.logs = args.system_log ? &StderrState::get().system_log : nullptr;
+  for (const std::string& d : args.models_dirs) {
+    const std::string canon = apps::canonical_model_dir(d);
+    if (!canon.empty() && std::find(srv.models_dirs.begin(), srv.models_dirs.end(), canon) == srv.models_dirs.end())
+      srv.models_dirs.push_back(canon);
+  }
+  srv.lan_manage.from_cli = args.no_auth;
+  srv.lan_manage.saved.store(ModelHost::remote_manage(), std::memory_order_release);
+
+  // The model named here loads now, before the server listens; the last one served, once it listens.
+  std::string err;
+  std::optional<ModelHost::Want> later;
+  if (args.model.empty()) {
+    later = last_served_model(srv);
+    probe_gpu(&srv, !later);
+  } else if (!load_named_model(args, srv, &err)) {
+    terminal.end(/*aborting=*/true);
+    os::write_original_stderr("error: " + err + "\n");
+    pause_owned_console();
+    return 1;
+  }
+  set_handlers(*http, srv, shutdown, args.threads);
+  add_routes(*http, srv, args.host.has_value());
 
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
   std::fprintf(stderr, "flyx-server: listening on http://%s:%d (local API at %s)\n", host.c_str(), port, base.c_str());
-  if (srv.lan_manage.effective(srv.listener, !cfg.api_key.empty()))
-    std::fprintf(stderr,
-                 "flyx-server: warning: LAN management without an API key is enabled (%s): anyone on this network can "
-                 "load or delete cached models, browse folders, and view logs or requests\n",
-                 args.no_auth ? "--no-auth" : "saved setting");
-  if (cfg.cors_any && cfg.api_key.empty())
-    std::fprintf(stderr, "flyx-server: --cors '*' without --api-key: any web page opened in a browser that reaches this "
-                         "server can use the model\n");
-  if (remembered && !models.start(later, &err)) std::fprintf(stderr, "flyx-server: %s\n", err.c_str());
+  warn_of_open_access(srv, args.no_auth);
+  if (later && !models.start(*later, &err)) std::fprintf(stderr, "flyx-server: %s\n", err.c_str());
   std::atomic<bool> listener_done{false};
   std::thread serving_thread([&http, &listener_done] {
-    http.listen_after_bind();
+    http->listen_after_bind();
     listener_done = true;
   });
-  while (!http.is_running() && !listener_done) os::sleep_ms(1);
-  view.listening = true;
-  if (!listener_done && args.ui_mode != UiMode::None && (interactive || args.ui_explicit)) {
-    const UiLaunchResult r = launch_ui(args.ui_mode, base, cfg.api_key);
+  while (!http->is_running() && !listener_done) os::sleep_ms(1);
+  terminal.view.listening = true;
+  if (!listener_done && args.ui_mode != UiMode::None && (terminal.interactive || args.ui_explicit)) {
+    const UiLaunchResult r = launch_ui(args.ui_mode, base, args.cfg.api_key);
     if (!r.notice.empty()) std::fprintf(stderr, "flyx-server: %s\n", r.notice.c_str());
   }
   shutdown->wait_until([&](bool failed, int) {
-    return listener_done.load() || view.quit.load() || g_stop_signal != 0 || srv.stop.load() || failed;
+    return listener_done.load() || terminal.view.quit.load() || g_stop_signal != 0 || srv.stop.load() || failed;
   }, 50);
-  std::string failure_reason;
-  const bool exit_on_failure = !g_stop_signal && !view.quit && !srv.stop && shutdown->is_triggered(&failure_reason);
-  end_dashboard();
-  if (exit_on_failure) {
-    {
-      std::lock_guard<std::mutex> lock(stderr_state->exit_log_mu);
-      stderr_state->saw_device_failure_exit_log = false;
-    }
-    log::error("%s %s", kDeviceFailureExitLogPrefix, failure_reason.c_str());
-    std::fflush(stderr);
-    models.cancel();
-    // Wait for every request already in flight when the failure latched to finish writing its complete HTTP/SSE error
-    // response before http.stop() closes svr_sock_ (httplib's chunked writer aborts once svr_sock_ is invalid).
-    constexpr double kDrainTimeoutMs = 5000.0;
-    const double deadline = os::now_ms() + kDrainTimeoutMs;
-    shutdown->wait_until([&](bool, int in_flight) {
-      return in_flight == 0 || listener_done.load() || g_stop_signal != 0 || os::now_ms() >= deadline;
-    }, 50);
-    if (shutdown->in_flight_count() > 0) {
-      if (auto sched = models.served().sched) sched->close();
-    }
-    if (!listener_done) http.stop();
+
+  std::string failure;
+  const bool failed = !g_stop_signal && !terminal.view.quit && !srv.stop && shutdown->is_triggered(&failure);
+  terminal.end();
+  auto stop_listening = [&] {
+    if (!listener_done) http->stop();
     serving_thread.join();
-    if (auto sched = models.served().sched) sched->close();
-    if (captured) {
-      std::unique_lock<std::mutex> lock(stderr_state->exit_log_mu);
-      stderr_state->exit_log_cv.wait_for(lock, std::chrono::milliseconds(2000),
-                                         [] { return stderr_state->saw_device_failure_exit_log; });
-    }
-    return 1;
+  };
+  if (!failed) {
+    models.cancel();
+    close_model(models);
+    stop_listening();
+    os::write_original_stderr("flyx-server: stopped\n");
+    return 0;
   }
+  StderrState::get().expect_exit_log();
+  log::error("%s %s", kDeviceFailureExitLogPrefix, failure.c_str());
+  std::fflush(stderr);
   models.cancel();
-  if (auto sched = models.served().sched) sched->close();
-  if (!listener_done) http.stop();
-  serving_thread.join();
-  os::write_original_stderr("flyx-server: stopped\n");
-  return 0;
+  // Wait for every request already in flight when the failure latched to finish writing its complete HTTP/SSE error
+  // response before http->stop() closes svr_sock_ (httplib's chunked writer aborts once svr_sock_ is invalid).
+  constexpr double kDrainTimeoutMs = 5000.0;
+  const double deadline = os::now_ms() + kDrainTimeoutMs;
+  shutdown->wait_until([&](bool, int in_flight) {
+    return in_flight == 0 || listener_done.load() || g_stop_signal != 0 || os::now_ms() >= deadline;
+  }, 50);
+  if (shutdown->in_flight_count() > 0) close_model(models);
+  stop_listening();
+  close_model(models);
+  if (terminal.captured) StderrState::get().await_exit_log();
+  return 1;
 }
 
 }  // namespace flyx::server

@@ -39,7 +39,7 @@ bool paged_layer_profile_weights(const flyx_bmodel* m, int block_index, std::pai
 
 namespace {
 
-// Every expert layer's decode half (route_histogram[E, 2E): the rounds' routes, layers.cpp's ps.round half; the
+// Every expert layer's decode half (route_histogram[E, 2E): the rounds' routes, moe.cpp's ps.round half; the
 // prompt passes' half is never read) into out, by expert_layers index, with the counter each was read from: queued
 // on `stream` behind its work into the recorder's own pinned buffer (the gather's hist cache is left alone), one fence.
 bool read_decode_halves(PagedWeightsState& st, cudaStream_t stream, std::vector<std::vector<uint32_t>>* out,

@@ -6,18 +6,30 @@
 #pragma once
 
 #include <cstddef>
-#include <cstdint>
 
 #include "backends/cuda/kernels/launchers/gdn.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
-#include "core/interfaces/gdn_sizing.h"
 
 namespace flyx::cuda {
 
-// The pseudo set describes the capacity in updates. The two fused launches share the packed token layout.
-inline interfaces::op_sizing::GdpPackedLayout gdp_packed_rows(const GdnBufs& pseudo) {
-  const auto& d = pseudo.d;
-  return interfaces::op_sizing::gdp_packed_layout(pseudo.rows_cap / kGdpUpdates, d.nk, d.nv, d.dk, d.dv, kGdpUpdates);
+// Float offsets in the prefill set the two fused launches of a gated delta product share (gdp_conv_prep writes it,
+// gdp_chunk reads it), which holds the updates `pseudo` has rows for.  Only the keys, values and betas need a row an
+// update; q and the keys are bf16 planes, as the scan takes them, each 16-byte aligned.
+struct GdpPackedLayout {
+  size_t v, q, k, beta, g, floats;
+};
+inline GdpPackedLayout gdp_packed_rows(const GdnBufs& pseudo) {
+  const GdnDims& d = pseudo.d;
+  const size_t tokens = size_t(pseudo.rows_cap / kGdpUpdates), rows = tokens * kGdpUpdates, kd = size_t(d.nk) * d.dk;
+  const auto bf16_span = [](size_t count) { return (count + 7) / 8 * 4; };
+  GdpPackedLayout p;
+  p.v = pseudo.o_v();
+  p.q = (p.v + rows * d.nv * d.dv + 3) / 4 * 4;
+  p.k = p.q + bf16_span(tokens * kd);
+  p.beta = p.k + bf16_span(rows * kd);
+  p.g = p.beta + rows * d.nv;
+  p.floats = p.g + tokens * d.nv;
+  return p;
 }
 
 // ---- Q8_0 GEMM with bf16 outputs (sm_120a; KernelOptions::q8_tma) ----

@@ -336,6 +336,7 @@ void drafter_cases(const Model& m, const std::string& sidecar) {
 struct TurnsRun {
   std::vector<std::vector<int32_t>> replies;
   size_t bound_passes = 0, joins = 0, prompt_publishes = 0;
+  std::string log;  // the engine's, of the turns
 };
 
 TurnsRun turns_run(const Model& m, int bound_rows, const std::string& what) {
@@ -373,6 +374,7 @@ TurnsRun turns_run(const Model& m, int bound_rows, const std::string& what) {
   out.bound_passes = count(part, "on the bound decode layout: nothing solved or published");
   out.joins = count(part, "the session's objects published onto it");
   out.prompt_publishes = count(part, "paged publish (phase=0)");
+  out.log = part;
   return out;
 }
 
@@ -383,7 +385,9 @@ void two_session_cases(const Model& m) {
   bool same = on.replies.size() == off.replies.size();
   for (size_t i = 0; same && i < on.replies.size(); ++i) same = same_tokens(on.replies[i], off.replies[i]);
   check(same, what + ": every reply is bound_pass_rows=0's, greedy and sampled");
-  check(on.bound_passes + on.joins == 8 && on.prompt_publishes == 0 && off.bound_passes == 0,
+  const bool on_bound = on.bound_passes + on.joins == 8 && on.prompt_publishes == 0;
+  if (!on_bound) std::printf("%s, the engine's log of the turns:\n%s\n", what.c_str(), on.log.c_str());
+  check(on_bound && off.bound_passes == 0,
         what + ": every prompt of the four turns ran on the bound decode layout (" + std::to_string(on.bound_passes) +
             " bound, " + std::to_string(on.joins) + " joined, " + std::to_string(on.prompt_publishes) +
             " prompt layouts)");
@@ -499,7 +503,7 @@ void join_cases(const Model& m) {
 
 // A decode layout with experts in pageable host memory (no pinned room for weights): its rounds stage the experts they
 // route to, and a short prompt on it stages the ones its rows route to the same way (seq_limits' bound_rows; the
-// planner prices it against the prompt's own layout, core/plan/bound_pass_stage.h), its GEMMs reading them through the
+// planner prices it against the prompt's own layout, plan::price_bound_pass_stage), its GEMMs reading them through the
 // group tables the stage points at.  Each short prompt runs on the bound layout and publishes nothing, and the tokens
 // are a fresh session's and those of bound_pass_rows=0, where each prompt publishes its own layout and streams every
 // pageable expert through its arena, greedy and sampled, with the decode expert cache on and off.  (Pinned experts

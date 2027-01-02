@@ -42,7 +42,7 @@
 #include "core/exec/telemetry.h"
 #include "core/render/chat.h"
 #include "core/session/prefix_cache.h"
-#include "core/speculation/batch_schedule.h"
+#include "core/speculation/chooser.h"
 
 namespace flyx {
 
@@ -99,6 +99,7 @@ class Job {
 
   std::weak_ptr<CancelGate> gate_;
   Request in_;
+  plan::ReplyObjective objective_;   // what its time is worth, queued and running: resolved at submit
   RenderedChat prompt_;              // rendered at submit; its text also recognises the same conversation
   struct Pending {
     PreparedRequest request;
@@ -214,19 +215,23 @@ class Scheduler {
   // One step of getting what the next new conversation takes, so that its first token waits for none of it: while a
   // reply runs a step goes beside its rounds.  False: there is no step left.
   bool prepare_next();
-  void prepare_beside_rounds();
+  void prepare_beside_rounds();  // steps of prepare_next beside the rounds in flight, as the planner paces them
   std::vector<Engine::KvForecast> running_forecasts() const;  // the running requests' (Engine::fits_shared_kv)
+  // What the queued jobs' wait weighs (plan::queued_weight each), `but` left out (mu_ held).
+  double queued_weight(const Job* but = nullptr) const;
   // Starts the queued requests that can start (mu_ held; released while one is made ready).
   void admit(std::unique_lock<std::mutex>& lock);
   // Gives a job its session and makes it ready.  kWaits: that session is
   // running another request; kOver: the job ended here (its error is sent).
-  Start start(const std::shared_ptr<Job>& job, std::unique_ptr<Running>* out);
-  // Parks conversations at rest where an admitted request gains more than their states' way out and back costs: its
-  // rounds from the weights that take their room on the device, its prompt from the rows it shares with the one whose
-  // session it takes over.  `end`, `history`, `active`, `plan` and *growth: the request's admission
-  // (Engine::fits_shared_kv); *growth becomes the one it has then.
-  void make_way(const GenerateRequest& gen, int end, const Session* history,
-                const std::vector<Engine::KvForecast>& active, const plan::SessionPlan& plan,
+  // `queued`: what the other queued jobs' wait weighs (plan::queued_weight each).
+  Start start(const std::shared_ptr<Job>& job, double queued, std::unique_ptr<Running>* out);
+  // Applies the planner's choice of the conversations at rest that leave the device for an admitted request
+  // (UnifiedPlanner::idle_states_to_park): its rounds and its prompt's passes gain by the weights that take their room,
+  // and it does not compute the prompt rows it shares with the one whose session it takes over.  `queued`: start's;
+  // `end`, `history`, `active`, `plan` and *growth: the request's admission (Engine::fits_shared_kv); *growth becomes
+  // the one it has then.
+  void make_way(const GenerateRequest& gen, const plan::ReplyObjective& objective, double queued, int end,
+                const Session* history, const std::vector<Engine::KvForecast>& active, const plan::SessionPlan& plan,
                 Engine::KvForecast* growth, PrefixCache::Choice* choice);
   // One unit of work for every running request the device is ready for.
   void advance_all();
@@ -262,9 +267,9 @@ class Scheduler {
   std::unique_ptr<Engine> engine_;
   std::shared_ptr<const interfaces::VisionAdapter> vision_adapter_;  // kept across idle unload for count_tokens()
   std::atomic<bool> has_vision_{false};
-  // The engine's round prices the batches are planned by, as of the engine's round_prices_epoch() (a move of the
-  // drafters' layout installs others).
-  BatchCostModel batch_cost_;
+  // The engine's round prices the batches are planned by (UnifiedPlanner::plan_batches), as of the engine's
+  // round_prices_epoch() (a move to another decode layout installs others).
+  plan::BatchCostModel batch_cost_;
   uint64_t batch_cost_epoch_ = 0;
   void build_batch_cost();
   mutable std::shared_mutex engine_mu_;
@@ -275,7 +280,7 @@ class Scheduler {
   // has a session of its own, its memory forecast to leave every layer's weights on the device (none: not known yet).
   bool next_due_ = false;
   std::optional<bool> next_fits_;
-  double rounds_at_ = 0;  // when the running requests' last rounds were launched
+  double rounds_at_ = 0;  // when prepare_beside_rounds last began (0: not since running_ was last empty)
   std::atomic<int> ctx_{0};  // the loaded engine's context (eo_'s, or the longest that fit)
   // Before prefix_cache_: the snapshots outlive the prefix cache and the engine (a reload of the same model reads
   // them).
@@ -293,12 +298,14 @@ class Scheduler {
   // The batches of several sessions' rounds launch_rounds() gave the backend, and those of them it refused, whose
   // sessions' rounds then went out one at a time (the scheduler thread only; -v says both as the scheduler ends).
   long shared_rounds_ = 0, refused_rounds_ = 0;
-  HostTurn turn_;  // the host's turn between rounds of several sessions (the scheduler thread only)
+  plan::HostTurn turn_;  // the host's turn between rounds of several sessions (the scheduler thread only)
   // launch_rounds()' launches of rounds of several sessions, and those of them with none in flight behind them
   long launches_ = 0, alone_launches_ = 0;
   // Reusable scratch buffers for launch_rounds() (scheduler thread only), avoiding per-round heap allocations.
+  std::vector<Generation*> in_step_;
   std::vector<Generation*> batch_ready_;
   std::vector<std::vector<RoundCandidate>> batch_cands_;
+  std::vector<std::vector<plan::BatchOption>> batch_options_;  // batch_cands_ as the planner weighs them
   std::vector<Generation::NextRound> batch_nr_;
   std::vector<flyx_plan*> batch_plans_;
   std::vector<flyx_seq*> batch_seqs_;

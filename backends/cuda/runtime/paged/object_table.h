@@ -13,18 +13,21 @@
 #pragma once
 
 #include "flyx/backend_abi.h"
-#include "backends/cuda/runtime/paged/host_span_pool.h"
-#include "backends/cuda/runtime/paged/page_pool.h"
-#include "backends/cuda/runtime/paged/pageable_pool.h"
-#include "backends/cuda/runtime/paged/pinned_opener.h"
+#include "backends/cuda/runtime/paged/backed_range.h"
+#include "backends/cuda/runtime/paged/host_arena.h"
+#include "backends/cuda/runtime/paged/host_transfer_engine.h"
+#include "backends/cuda/runtime/paged/intervals.h"
+#include "backends/cuda/runtime/paged/stream_arena.h"
+#include "backends/cuda/runtime/paged/va_slabs.h"
 #include "backends/cuda/runtime/working_set.h"
+#include "core/interfaces/object_kind.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -41,48 +44,12 @@ enum class HostTier : uint8_t {
 // An object's host copy as flyx_res_pass_plan::out_object_host_tier codes it (PagedRuntime::fill_live_host_tier).
 inline constexpr uint8_t kLiveHostPinned = 0, kLiveHostPageable = 1, kLiveHostNone = 2;
 
-enum class ObjectClass : uint8_t {
-  dense_weights = 0,
-  expert_group = 1,
-  embed_weights = 2,
-  head_weights = 3,
-  drafter_weights = 4,
-  kv_exact = 5,
-  kv_draft = 6,
-  recurrent_state = 7,
-  row_result = 8,
-  feature_tap = 9,
-  staging = 10,
-  graph = 11,
-  workspace = 12,
-};
+using ObjectClass = interfaces::ObjectKind;
 
 constexpr int kMaxObjectClass = int(ObjectClass::workspace);
 
-inline bool is_weight_object_class(ObjectClass k) {
-  return k == ObjectClass::dense_weights || k == ObjectClass::expert_group || k == ObjectClass::embed_weights ||
-         k == ObjectClass::head_weights || k == ObjectClass::drafter_weights;
-}
-
-// A state object the sequence keeps in its own memory, never a plane of the paged slots: K/V or recurrent state owned
-// neither by a target visit (FLYX_RES_OWNER_VISIT) nor by a drafter's planes (FLYX_RES_OWNER_DRAFTER).  No binding maps
-// its pieces, and no pass pulls, writes back or rebinds them.
-inline bool held_by_sequence(ObjectClass kind, int owner_kind) {
-  return (kind == ObjectClass::kv_exact || kind == ObjectClass::recurrent_state) &&
-         owner_kind != FLYX_RES_OWNER_VISIT && owner_kind != FLYX_RES_OWNER_DRAFTER;
-}
-
-// What a decode plan leaves in the sequence's own allocation (fixed addresses its round graphs hold, paid by seq_size's
-// unpaged_device): its rows, its taps and the state it holds.  The core's walk states the same rule
-// (core/plan/resource_walk.h lives_in_decode_seq_allocation).
-inline bool lives_in_decode_seq_allocation(ObjectClass kind, int owner_kind) {
-  return kind == ObjectClass::row_result || kind == ObjectClass::feature_tap || held_by_sequence(kind, owner_kind);
-}
-
-const char* object_class_scope(ObjectClass kind);
-
-struct ObjectDesc {
-  int id = -1;            // manifest object id (-1: assign next sequential id)
+// An object's names.  Two groups of experts that exchange their bytes exchange these (ObjectTable::exchange_names).
+struct ObjectName {
   std::string name;
   ObjectClass kind = ObjectClass::dense_weights;
   int owner_kind = 0;     // flyx_res_owner_kind: 0=model, 1=layer, 2=visit, 3=region, 4=mover, 5=drafter
@@ -91,8 +58,12 @@ struct ObjectDesc {
   uint32_t expert_first = 0;  // expert_group: first routed expert id declared by manifest
   uint32_t expert_count = 0;  // expert_group: routed expert count declared by manifest
   uint64_t key = 0;       // model-assigned stable cross-shape identity
+};
+
+struct ObjectDesc : ObjectName {
+  int id = -1;            // manifest object id (-1: assign next sequential id)
   size_t va_bytes = 0;    // max VA span to reserve once (rounded up to granule)
-  size_t bytes = 0;       // logical size for the current request
+  size_t logical_bytes = 0;  // for the current request
   int slices = 1;
   bool persistent = false;
   bool release_host_on_move = false;            // single_copy policy: release host backing after moving object into VRAM
@@ -113,92 +84,51 @@ struct ArenaBinding {
   size_t arena_offset = 0;
 };
 
-struct ObjectRecord {
+struct ObjectRecord : ObjectDesc {
   bool active = false;
-  int id = 0;
-  std::string name;
-  ObjectClass kind = ObjectClass::dense_weights;
-  int owner_kind = 0;
-  int owner_index = 0;
-  int part = 0;
-  uint32_t expert_first = 0;
-  uint32_t expert_count = 0;
-  uint64_t key = 0;
-  int slices = 1;
-  bool persistent = false;
-  HostTier host_tier = HostTier::none;          // active host backing tier: none, pinned (host_pool_), or pageable (pageable_pool_)
-  HostTier planned_host_tier = HostTier::none;  // tier stated by latest plan (or preferred default before allocation)
-  bool release_host_on_move = false;            // single_copy policy: release host backing once object is moved resident on GPU
-  int8_t compute_target = 0;                    // flyx_res_compute_target (0=gpu, 1=gpu_host_read, 2=cpu)
-
-  size_t va_bytes = 0;
-  size_t logical_bytes = 0;
   size_t granule = 0;
 
-  uintptr_t device_va = 0;
-  size_t mapped_bytes = 0;
-  DeviceMapMode map_mode = DeviceMapMode::none;  // whole_prefix, interval, or none (nothing mapped)
-  // Indexed by granule slot [0, va_bytes / granule): 0 = unmapped, non-zero = lent 1-granule handle.
-  std::vector<uint64_t> device_granules;
-  std::vector<uint32_t> device_refs;
-  // By granule slot, the handle the slot's granule went back to the pool at rest with (rest_device); 0 = none, and
-  // empty until the object first rests.  The pool says whether it still is there (PagePool::take_at_rest).
-  std::vector<uint64_t> device_rest;
-  std::vector<ArenaBinding> arena_bindings;  // active placements inside ObjectTable's streaming arena
-  // Active placement inside ObjectTable's shared pre-mapped phase pool (stream_arena_va_) for phase-switching
-  // resident objects (zero VMM on prefill <-> decode transitions; kNoPoolOffset when not pool-resident).
+  // On the device: granules at addresses of its own, or a place in the streaming arena, as streamed pieces or as a
+  // phase's resident.
+  BackedRange device;
+  DeviceMapMode map_mode = DeviceMapMode::none;
+  std::vector<uint32_t> device_uses;         // by granule: the acquired ranges that hold it
+  std::vector<ArenaBinding> arena_bindings;
   static constexpr size_t kNoPoolOffset = ~size_t(0);
   size_t resident_pool_offset = kNoPoolOffset;
   size_t resident_pool_bytes = 0;
 
-  uintptr_t host_va = 0;
-  size_t host_mapped_bytes = 0;
-  std::vector<uint64_t> host_granules;
-  // Dedicated per-object reserved pageable VA (backed by PageablePool in 2 MiB granules, zero fragmentation on free).
-  uint8_t* pageable_va = nullptr;
-  size_t pageable_va_bytes = 0;
-  size_t pageable_committed_bytes = 0;
-  std::vector<uint8_t> pageable_granules;
-  std::vector<uint8_t> pageable_ws_locked;
-  // Unified HostSpanPool slice (256B-aligned persistent weight span from bottom, or transient scratch span from top)
-  // in ObjectTable's single pinned or pageable host VA reservation. Sparse KV/state objects stay on fixed host_va /
-  // pageable_va so ABI 115 resident_spans can map/trim individual 2 MiB granules without changing host_ptr().
+  // In host memory, in one tier at a time: a span of the tier's arena (host_base: the arena's), or for K/V and
+  // recurrent state, which keep no more than the granules they need, a range of the object's own in each tier.  Its
+  // addresses stay, so sessions come and go without moving them.
+  HostTier host_tier = HostTier::none;
   HostSpan host_span{};
-  uint8_t* host_span_ptr = nullptr;
-  const uint8_t* host_span_base = nullptr;
-  size_t host_scratch_hint_bytes = 0;
+  uint8_t* host_base = nullptr;
+  BackedRange pinned, pageable;
+  size_t host_scratch_hint_bytes = 0;  // the least a transient span takes
 
   // Sorted, disjoint, merged [begin, end) byte intervals valid in host memory / dirty on device.
-  std::vector<std::pair<size_t, size_t>> host_valid;
-  std::vector<std::pair<size_t, size_t>> dirty_ranges;
+  Intervals host_valid;
+  Intervals dirty_ranges;
 
-  uint8_t* fixed_device_ptr() const { return reinterpret_cast<uint8_t*>(device_va); }
-  uint8_t* device_ptr() const { return reinterpret_cast<uint8_t*>(device_va); }
-  uint8_t* host_ptr() const {
-    if (host_span_ptr) return host_span_ptr;
-    if (host_tier == HostTier::pageable) return pageable_va;
-    return reinterpret_cast<uint8_t*>(host_va);
+  uint8_t* fixed_device_ptr() const { return device.ptr(); }
+  size_t mapped_bytes() const { return device.backed_bytes(); }
+
+  const BackedRange& own_host() const { return host_tier == HostTier::pageable ? pageable : pinned; }
+  uint8_t* host_ptr() const { return host_base ? host_base + host_span.offset : own_host().ptr(); }
+  const uint8_t* host_alloc_base() const { return host_base ? host_base : own_host().ptr(); }
+  size_t host_backed_bytes() const {
+    return host_base ? host_span.bytes : pinned.backed_bytes() + pageable.backed_bytes();
   }
-  const uint8_t* host_alloc_base() const {
-    if (host_span_base) return host_span_base;
-    if (host_tier == HostTier::pageable) return pageable_va;
-    return reinterpret_cast<const uint8_t*>(host_va);
-  }
-  bool is_host_span_backed() const { return host_span_ptr != nullptr; }
-  bool is_transient_host_span() const {
-    return host_span_ptr != nullptr && host_span.lifetime == HostSpanLifetime::transient;
-  }
-  bool has_host_backing() const {
-    return host_span_ptr != nullptr || host_mapped_bytes > 0 || pageable_committed_bytes > 0;
-  }
+  bool has_host_backing() const { return host_base != nullptr || host_backed_bytes() > 0; }
+  bool is_host_span_backed() const { return host_base != nullptr; }
+  bool is_transient_host_span() const { return host_base && host_span.lifetime == HostSpanLifetime::transient; }
   HostTier effective_host_tier() const noexcept {
     if (host_tier != HostTier::none) return host_tier;
     return planned_host_tier == HostTier::pageable ? HostTier::pageable : HostTier::pinned;
   }
   bool is_host_pageable() const noexcept { return effective_host_tier() == HostTier::pageable; }
-  bool is_host_gpu_accessible() const {
-    return has_host_backing() && host_tier == HostTier::pinned;
-  }
+  bool is_host_gpu_accessible() const { return has_host_backing() && host_tier == HostTier::pinned; }
   bool is_arena_bound() const { return !arena_bindings.empty(); }
   bool is_pool_resident() const { return resident_pool_offset != kNoPoolOffset && resident_pool_bytes > 0; }
   bool has_host_copy() const { return !host_valid.empty() && host_ptr() != nullptr; }
@@ -208,6 +138,8 @@ struct ObjectRecord {
   bool host_range_valid(size_t offset, size_t bytes) const;
   bool device_range_mapped(size_t offset, size_t bytes) const;
   bool has_dirty_in(size_t offset, size_t bytes) const;
+  // Throws std::out_of_range, naming `op`, where the range leaves the object's addresses.
+  void check_range(size_t offset, size_t bytes, const char* op) const;
 };
 
 class ObjectTable {
@@ -236,10 +168,10 @@ class ObjectTable {
   // Two such objects that swap their places in the host pool (one may have none), with what is valid there.
   void exchange_host_places(int a, int b);
 
-  // O(1) lookup by stable key or (kind, owner_kind, owner_index, part) tuple (returns lowest matching tid, or -1).
+  // The object of a stable key, or the lowest id with this kind, owner and part; -1 where none is.
   int find_by_key(uint64_t key) const noexcept;
   int find_by_owner(ObjectClass kind, int owner_kind, int owner_index, int part) const noexcept;
-  // O(1) check whether any active object with the given (kind, owner_kind) has a non-empty VA reservation.
+  // Whether any active object with the given (kind, owner_kind) has a non-empty VA reservation.
   bool has_backed_va_object(ObjectClass kind, int owner_kind) const noexcept;
   // O(log N) reverse lookup from a device pointer (shared phase-pool slot or per-object fixed VA) to object id + offset.
   int find_device_address(const void* ptr, size_t* out_offset = nullptr, bool* out_in_pool = nullptr) const noexcept;
@@ -248,83 +180,64 @@ class ObjectTable {
   // (between passes): load-time reservation publishes may arrive smallest-first, so the span grows to the grid max.
   void grow_device_va(int id, size_t new_va_bytes);
 
-  // Ensure host backing covers [offset, offset + bytes) in the requested tier (host_pool_ for pinned or
-  // pageable_pool_ for pageable). The 4-arg overload selects rec.effective_host_tier().
+  // --- Host copies (object_host.cpp) ---
+  // Ensure host backing covers [offset, offset + bytes) in the requested tier. The 4-arg overload selects
+  // rec.effective_host_tier().
   void ensure_host_backing_range(int id, size_t offset, size_t bytes, HostTier tier, VmmStats* stats = nullptr);
-  void ensure_host_backing_range(int id, size_t offset, size_t bytes, VmmStats* stats = nullptr);
+  void ensure_host_backing_range(int id, size_t offset, size_t bytes, VmmStats* stats = nullptr) {
+    ensure_host_backing_range(id, offset, bytes, get(id).effective_host_tier(), stats);
+  }
   void ensure_host_backing(int id, size_t bytes, HostTier tier, VmmStats* stats = nullptr) {
     ensure_host_backing_range(id, 0, bytes, tier, stats);
   }
   void ensure_host_backing(int id, size_t bytes, VmmStats* stats = nullptr) {
     ensure_host_backing_range(id, 0, bytes, stats);
   }
-  // Batch-allocate host spans in PinnedPool or PageablePool (all weights & transient scratch share one VA per tier,
-  // collapsing per-object cuMemSetAccess / VirtualAlloc calls into one per contiguous run).
-  // When `out_deferred_access` is non-null (pinned tier only), skips vmm::access() and appends newly mapped granule
-  // runs so the caller can run apply_pinned_arena_access() concurrently with disk I/O before writing.
+  // The same for many objects (each with its bytes), the spans of all in one call: one driver call a contiguous run.
+  // `unopened`: HostArena::alloc's.
   void ensure_host_backing_batch(const std::vector<std::pair<int, size_t>>& items, HostTier tier,
-                                 VmmStats* stats = nullptr,
-                                 std::vector<GranuleRange>* out_deferred_access = nullptr);
-  void apply_pinned_arena_access(const GranuleRange& range, VmmStats* stats = nullptr);
+                                 VmmStats* stats = nullptr, std::vector<GranuleRange>* unopened = nullptr);
 
-  // Re-tier an object's host backing (with its currently valid ranges) cleanly between HostTier::pinned and
-  // HostTier::pageable. Allocates destination backing before releasing the old backing so OOM leaves state untouched.
-  // Optional `copy_fn` overrides the host memcpy (e.g. HostTransferEngine::parallel_memcpy for multi-GB transitions).
-  void retier_host_backing(int id, HostTier dst_tier, VmmStats* stats = nullptr,
-                           const std::function<void(uint8_t*, const uint8_t*, size_t)>& copy_fn = {});
-
-  struct HostCopySpan {
-    uint8_t* dst = nullptr;
-    const uint8_t* src = nullptr;
-    size_t bytes = 0;
-  };
-  // Batch re-tier multiple objects in bounded-RAM waves (default 256 MiB) using a single work-stealing parallel
-  // copy callback per wave, saturating host DDR bandwidth even for small expert_group objects.
+  // Moves host copies, with what is valid in them, to another tier (none: releases them).  The new place is taken
+  // before the old one is given up, so where memory is short nothing has changed.  The batch goes in waves of
+  // max_batch_bytes, the copies of a wave in one call of `copy` (none: memcpy).
+  using CopyHost = std::function<void(const HostCopySpan*, size_t)>;
+  void retier_host_backing(int id, HostTier dst_tier, VmmStats* stats = nullptr, const CopyHost& copy = {});
   void retier_host_backing_batch(const std::vector<int>& ids, HostTier dst_tier, VmmStats* stats = nullptr,
-                                 const std::function<void(const HostCopySpan*, size_t)>& batch_copy = {},
-                                 size_t max_batch_bytes = size_t(256) << 20);
+                                 const CopyHost& copy = {}, size_t max_batch_bytes = size_t(256) << 20);
 
-  // Release pool-backed host pages (pinned or pageable) for `id` back to their pool.
-  // Span-backed objects return their span to HostSpanPool (chunks stay warm until trim_host_span_pool);
-  // sparse fixed-VA KV/state objects unmap/decommit their granules directly. Clears host_valid.
+  // Gives up `id`'s host copy.  A span's memory stays with its arena (HostArena::trim); a range of its own goes back to
+  // the pool.
   void release_host_backing(int id, VmmStats* stats = nullptr);
-
-  // Explicit budget/reclaim controls on the two unified HostSpanPools (pinned & pageable):
-  // - trim_host_span_pool: unmaps empty top chunks via HostSpanPool::trim_to(), then reclaims whole interior free
-  //   granules, the highest first, only if backed bytes still exceed `target_backed_bytes`. Returns bytes reclaimed.
-  // - reclaim_host_span_pool: reclaims up to `need_bytes` of idle backed granules (used by the pinned PagePool's
-  //   reclaim callback too).
-  size_t trim_host_span_pool(HostTier tier, size_t target_backed_bytes, VmmStats* stats = nullptr) noexcept;
-  size_t reclaim_host_span_pool(HostTier tier, size_t need_bytes, VmmStats* stats = nullptr) noexcept;
-  void free_transient_host_spans() noexcept;
-
-  size_t pinned_span_mapped_bytes() const noexcept { return pinned_span_.backed_bytes; }
-  size_t pinned_span_live_bytes() const noexcept { return pinned_span_.live_bytes(); }
-  size_t pinned_span_free_bytes() const noexcept;
-  size_t pinned_span_idle_bytes() const noexcept;
-  size_t pageable_span_live_bytes() const noexcept { return pageable_span_.live_bytes(); }
-  size_t pageable_span_idle_bytes() const noexcept;
-
   // Release a granule-aligned sub-range [offset, offset + bytes) of a sparse fixed-VA host backing (KV/state),
   // subtracting it from host_valid.
   void release_host_granule_range(int id, size_t offset, size_t bytes, VmmStats* stats = nullptr);
+  void free_transient_host_spans() noexcept;
 
   // Lock committed pageable backing ranges into the OS working set up to `lock_budget` bytes (Windows balance-set
   // protection; unlocked automatically when ranges decommit or on teardown). Returns locked bytes.
   size_t lock_pageable_working_set(size_t lock_budget, WorkingSetFloorResult* out_floor = nullptr);
-
-  // Enumerate contiguous readable host memory runs backing active expert_group objects (for HybridPool registration).
-  void for_each_readable_expert_host_run(const std::function<void(const uint8_t* base, size_t bytes)>& fn) const;
-
-  // Accounting helpers for unified 3-tier pools (weight objects vs total).
-  size_t weight_pinned_host_bytes() const;
-  size_t weight_pageable_host_bytes() const;
 
   // Pre-warm transient pinned scratch space at the top of the pinned HostSpanPool so per-step row_result write-backs
   // allocate/free spans in O(log N) CPU time with zero WDDM map/access/unmap calls during the pass.
   void prewarm_transient_pinned_scratch(size_t target_bytes, VmmStats* stats = nullptr);
   void set_host_scratch_hint(int id, size_t bytes);
 
+  void add_host_valid_range(int id, size_t offset, size_t bytes);
+  void clear_host_valid_range(int id, size_t offset, size_t bytes);
+  void clear_host_valid(int id);
+  void mark_dirty_range(int id, size_t offset, size_t bytes);
+  void clear_dirty_range(int id, size_t offset, size_t bytes);
+  void mark_dirty(int id, bool dirty = true);
+
+  // The arena the weights and the steps' rows lie in, in a tier of host memory.
+  HostArena& host_arena(HostTier tier) noexcept { return tier == HostTier::pinned ? pinned_arena_ : pageable_arena_; }
+  const HostArena& host_arena(HostTier tier) const noexcept {
+    return tier == HostTier::pinned ? pinned_arena_ : pageable_arena_;
+  }
+  size_t weight_host_bytes(HostTier tier) const noexcept { return host_arena(tier).persistent_live_bytes(); }
+
+  // --- Device memory at an object's own addresses (object_table.cpp) ---
   // Interval-granular device mapping with per-granule refcounts (for pieces / slices). Puts the object in interval
   // mode: map_device on the same object throws while it is in that mode. Fully releasing every range returns the
   // object to mode none, where either mode may start again.
@@ -350,32 +263,13 @@ class ObjectTable {
   // Precondition: no GPU stream is accessing `id`.
   void rest_device(int id);
 
-  void add_host_valid_range(int id, size_t offset, size_t bytes);
-  void clear_host_valid_range(int id, size_t offset, size_t bytes);
-  void clear_host_valid(int id);
-  void mark_dirty_range(int id, size_t offset, size_t bytes);
-  void clear_dirty_range(int id, size_t offset, size_t bytes);
-  void mark_dirty(int id, bool dirty = true);
+  // Unmap all objects' device pages and the streaming arena, returning every handle to device_pool_.
+  // Precondition: all GPU streams accessing any object have been drained.
+  void release_all_device(VmmStats* stats = nullptr);
 
-  // --- Streaming arena (DESIGN_paged-inkling.md §12.2) ---
-  // One pre-mapped device range holding all Keep::streamed lifetimes across a pass so streamed pulls and releases
-  // perform zero VMM map/unmap/set-access calls. Reserved at load, mapped/grown only at plan publish, never unmapped
-  // during a pass.
-  void reserve_stream_arena_va(size_t va_bytes);
-  // Mapped bytes (stream_arena_mapped_bytes) up to `target_bytes`: the held granules first, none of them a mapping
-  // call, then new ones.
-  void ensure_stream_arena(size_t target_bytes, VmmStats* stats = nullptr);
-  // The plans use no more than `keep_mapped_bytes` of the arena: the granules past them leave the mapped bytes and are
-  // held for the device pool (PagePool::hold), still mapped, until the pool asks for them back or a publish's
-  // ensure_stream_arena takes them again (a prompt's arena between two decode layouts: no mapping calls either way).
-  void shrink_stream_arena(size_t keep_mapped_bytes) noexcept;
-
-  uint8_t* stream_arena_ptr() const { return reinterpret_cast<uint8_t*>(stream_arena_va_); }
-  size_t stream_arena_va_bytes() const { return stream_arena_va_bytes_; }
-  size_t stream_arena_mapped_bytes() const { return stream_arena_mapped_bytes_; }
-  // The granules held past the mapped bytes, [mapped, mapped + held).
-  size_t stream_arena_held_bytes() const;
-  size_t stream_arena_live_bytes() const { return stream_arena_live_bytes_; }
+  // --- Places in the streaming arena (object_arena.cpp), none of which overlaps another ---
+  StreamArena& arena() noexcept { return arena_; }
+  const StreamArena& arena() const noexcept { return arena_; }
 
   // Bind/unbind a streamed object's logical range [piece_offset, piece_offset + bytes) at arena_offset inside the
   // pre-mapped streaming arena. Pure metadata updates: zero VMM calls.
@@ -383,9 +277,7 @@ class ObjectTable {
   void unbind_arena_range(int id, size_t piece_offset, size_t bytes, size_t arena_offset);
   void clear_all_arena_bindings() noexcept;
 
-  // Bind/unbind a phase-switching resident object at [pool_offset, pool_offset + bytes) inside the shared pre-mapped
-  // phase pool (stream_arena_va_). Pure metadata updates: zero VMM calls, mutually disjoint from all other active
-  // resident pool bindings and per-step arena_bindings.
+  // Bind/unbind a phase-switching resident object at [pool_offset, pool_offset + bytes) of the arena.
   void bind_resident_pool_range(int id, size_t pool_offset, size_t bytes);
   void unbind_resident_pool_range(int id) noexcept;
   void clear_all_resident_pool_bindings() noexcept;
@@ -393,19 +285,15 @@ class ObjectTable {
   // Canonical current device address lookup for step callers: returns the live streaming-arena address when `id` has
   // an active arena binding covering [offset, offset + bytes), or the object's fixed VA + offset otherwise.
   uint8_t* current_device_ptr(int id, size_t offset = 0, size_t bytes = 0) const;
-  // Logical base pointer (address of logical offset 0) for kernels that index `base + pos * row`: returns
-  // `stream_arena_ptr() + arena_offset - piece_offset` when arena-bound, or `fixed_device_ptr()` otherwise.
+  // Logical base pointer (address of logical offset 0) for kernels that index `base + pos * row`: the arena's address
+  // for it when arena-bound, or `fixed_device_ptr()` otherwise.
   uint8_t* current_device_base_ptr(int id) const;
   bool device_range_resident_or_bound(int id, size_t offset, size_t bytes) const;
-
-  // Unmap all objects' device pages and the streaming arena, returning every handle to device_pool_.
-  // Precondition: all GPU streams accessing any object have been drained.
-  void release_all_device(VmmStats* stats = nullptr);
 
   const ObjectRecord& get(int id) const;
   size_t size() const { return objects_.size(); }
   // The streaming arena's mapped bytes and every object's own mapped pages.
-  size_t total_mapped_device_bytes() const { return stream_arena_mapped_bytes_ + object_mapped_bytes_; }
+  size_t total_mapped_device_bytes() const { return arena_.mapped_bytes() + object_mapped_bytes_; }
   // Counts every change to a weight object's record: what was read of the weights at one value holds while it stays.
   uint64_t weight_changes() const noexcept { return weight_changes_; }
   // The other objects (K/V, state, workspace, row results, taps) in id order: a few hundred where a model with many
@@ -418,90 +306,56 @@ class ObjectTable {
   PageablePool& pageable_pool() { return *pageable_pool_; }
 
  private:
-  struct HostSpanArena {
-    HostTier tier = HostTier::none;
-    uintptr_t va_base = 0;
-    size_t va_bytes = 0;
-    size_t granule = 0;
-    size_t backed_bytes = 0;  // physical granules currently mapped (pinned) or committed (pageable)
-    std::vector<uint64_t> pinned_handles;
-    std::vector<uint8_t> pageable_committed;
-    std::vector<uint8_t> pageable_ws_locked;
-    std::unique_ptr<HostSpanPool> pool;
-    bool in_op = false;
-    VmmStats* active_stats = nullptr;
-    std::vector<size_t> pending_access_granules;
-
-    size_t live_bytes() const noexcept { return pool ? pool->stats().live_bytes : 0; }
-    size_t persistent_live_bytes() const noexcept { return pool ? pool->stats().persistent_live_bytes : 0; }
-  };
-
-  static bool uses_host_span_pool(const ObjectRecord& rec) noexcept;
-  static HostSpanLifetime host_span_lifetime_for(const ObjectRecord& rec) noexcept;
-  HostSpanArena& span_arena_for(HostTier tier) noexcept {
-    return tier == HostTier::pinned ? pinned_span_ : pageable_span_;
-  }
-  const HostSpanArena& span_arena_for(HostTier tier) const noexcept {
-    return tier == HostTier::pinned ? pinned_span_ : pageable_span_;
-  }
-  void ensure_span_arena_initialized(HostTier tier, size_t min_bytes);
-  void ensure_span_granules_backed(HostSpanArena& arena, const std::vector<HostSpan>& spans, VmmStats* stats);
-  void flush_pending_pinned_access(VmmStats* stats, std::vector<GranuleRange>* out_deferred);
-  size_t reclaim_interior_free_granules(HostSpanArena& arena, size_t need_bytes, VmmStats* stats) noexcept;
-  HostSpan alloc_host_span_one(size_t want_bytes, HostTier tier, HostSpanLifetime lifetime, uint32_t tag,
-                               VmmStats* stats, std::vector<GranuleRange>* out_deferred = nullptr);
-  std::vector<HostSpan> alloc_host_span_batch(const std::vector<HostSpanRequest>& reqs, HostTier tier,
-                                              VmmStats* stats,
-                                              std::vector<GranuleRange>* out_deferred = nullptr);
-  void free_host_span(HostTier tier, const HostSpan& span) noexcept;
-  void release_all_host_span_arenas() noexcept;
-
-  // Coarse cuMemAddressReserve slabs sub-allocated into granule-aligned per-object VAs. Collapses thousands of
-  // individual cuMemAddressReserve/Free driver calls (which degrade to ~100 ms each on WDDM once thousands of VMM
-  // ranges exist) into O(1) slabs reserved in <0.1 ms with zero physical backing until mapped.
-  struct VaSlab {
-    uintptr_t base = 0;
-    size_t bytes = 0;
-    std::map<size_t, size_t> free_ranges;  // disjoint coalesced [offset -> length] spans
-  };
-  uintptr_t alloc_object_va(size_t bytes);
-  void free_object_va(uintptr_t ptr, size_t bytes) noexcept;
-  void release_all_object_va_slabs() noexcept;
-
-  void map_host_granule_slots(ObjectRecord& rec, const std::vector<size_t>& slots, VmmStats* stats);
-  void unmap_all_host_granules(ObjectRecord& rec, VmmStats* stats);
-  void ensure_pageable_backing_range(ObjectRecord& rec, size_t offset, size_t bytes);
-  void release_pageable_backing(ObjectRecord& rec) noexcept;
-
   // The record of `id` for a change: one to a weight object counts in weight_changes(), as the walks that clear every
   // object's bindings do.
   ObjectRecord& change(int id);
-  // Keeps object_mapped_bytes_ equal to the records' mapped_bytes over a call that maps or unmaps `rec`'s pages,
+  // Gives `rec` addresses on the device; takes back those it has anywhere.
+  void reserve_addresses(ObjectRecord& rec, size_t va_bytes);
+  void free_addresses(ObjectRecord& rec) noexcept;
+  void register_audit_for(int id);
+
+  // Maps the granules of `range` that are not, and counts one more use of each; unmaps those of `range` that are, and
+  // forgets their uses.
+  void map_granules(ObjectRecord& rec, const GranuleRange& range, VmmStats* stats);
+  void unmap_granules(ObjectRecord& rec, const GranuleRange& range, VmmStats* stats);
+  // Keeps object_mapped_bytes_ equal to the records' mapped_bytes() over a call that maps or unmaps `rec`'s pages,
   // whichever way it leaves.
   struct MappedBytesScope {
     ObjectTable& table;
     const ObjectRecord& rec;
     const size_t before;
-    MappedBytesScope(ObjectTable& t, const ObjectRecord& r) : table(t), rec(r), before(r.mapped_bytes) {}
+    MappedBytesScope(ObjectTable& t, const ObjectRecord& r) : table(t), rec(r), before(r.mapped_bytes()) {}
     MappedBytesScope(const MappedBytesScope&) = delete;
     MappedBytesScope& operator=(const MappedBytesScope&) = delete;
-    ~MappedBytesScope() { table.object_mapped_bytes_ = table.object_mapped_bytes_ - before + rec.mapped_bytes; }
+    ~MappedBytesScope() { table.object_mapped_bytes_ = table.object_mapped_bytes_ - before + rec.mapped_bytes(); }
   };
 
-  void register_audit_for(int id);
-  void ensure_stream_arena_audit();
-  // The device pool's ask (PagePool::GiveBackHeld): unmaps the last held granules, at least `need_bytes` of them (all
-  // there are, if fewer), and gives them back.
-  void give_back_stream_arena_held(size_t need_bytes, VmmStats* stats) noexcept;
-  // Unmap mapped runs within granule range [first_g, end_g), returning each run's pool handles right after its unmap
-  // (so a throwing unmap cannot strand handles), and zeroing their slots/refcounts. Updates mapped_bytes per run.
-  void force_unmap_granule_range(ObjectRecord& rec, size_t first_g, size_t end_g, VmmStats* stats);
+  // The arena of `tier`, its addresses reserved, for spans of `bytes` in all.
+  HostArena& ready_host_arena(HostTier tier, size_t bytes);
+  void place_host(ObjectRecord& rec, HostTier tier, const HostSpan& span);
+  void forget_host(ObjectRecord& rec) noexcept;
+  // The host copies in spans, each of `bytes`, to new spans of `tier`.
+  struct SpanMove {
+    int id = -1;
+    size_t bytes = 0;
+  };
+  void move_host_spans(const std::vector<SpanMove>& moves, HostTier tier, VmmStats* stats, const CopyHost& copy);
+  // Memory of `tier` for the granules under `ranges` of an object with host ranges of its own.
+  void back_own_host(ObjectRecord& rec, HostTier tier, const Intervals& ranges, VmmStats* stats);
+
+  // Throws where [offset, offset + bytes) of the arena is not mapped or another binding than `own`'s holds some of it.
+  // `op`, `rec`: whose binding, for the message.
+  void check_arena_range(const char* op, const ObjectRecord& rec, int own, size_t offset, size_t bytes) const;
 
   PagePool& device_pool_;
   PagePool& host_pool_;
   std::unique_ptr<PageablePool> owned_pageable_pool_;
   PageablePool* pageable_pool_ = nullptr;
   bool register_audit_ = true;
+  VaSlabs addresses_;
+  StreamArena arena_;
+  HostArena pinned_arena_;
+  HostArena pageable_arena_;
   std::vector<ObjectRecord> objects_;
   std::vector<int> non_weight_ids_;  // sorted
   uint64_t weight_changes_ = 0;
@@ -509,62 +363,13 @@ class ObjectTable {
   // Stable audit identity tokens (pointer addresses remain valid across vector growth).
   std::vector<std::unique_ptr<int>> audit_tokens_;
 
-  uintptr_t stream_arena_va_ = 0;
-  size_t stream_arena_va_bytes_ = 0;
-  size_t stream_arena_mapped_bytes_ = 0;
-  size_t stream_arena_live_bytes_ = 0;
-  std::vector<uint64_t> stream_arena_granules_;
-  // The held granules: a publish's (residency_mu exclusive) against an acquire's on a round's thread (shared).
-  mutable std::mutex stream_arena_held_mu_;
-  size_t stream_arena_held_bytes_ = 0;
-  std::unique_ptr<int> stream_arena_audit_token_;
-  struct PoolSpanEntry {
-    size_t end = 0;
-    int id = -1;
-    bool is_resident = false;
-  };
-  // Disjoint active [lo, end) spans in stream_arena_va_ (both streaming arena bindings and resident pool bindings)
-  // for O(log N) overlap guards instead of O(N) scans over every ObjectRecord.
-  std::map<size_t, PoolSpanEntry> pool_spans_;
-  size_t pool_arena_span_count_ = 0;
-  size_t pool_resident_span_count_ = 0;
-
-  struct OwnerKey {
-    ObjectClass kind = ObjectClass::dense_weights;
-    int owner_kind = 0;
-    int owner_index = 0;
-    int part = 0;
-    bool operator==(const OwnerKey& o) const noexcept {
-      return kind == o.kind && owner_kind == o.owner_kind && owner_index == o.owner_index && part == o.part;
-    }
-  };
-  struct OwnerKeyHash {
-    size_t operator()(const OwnerKey& k) const noexcept {
-      uint64_t h = (uint64_t(uint8_t(k.kind)) << 56) ^ (uint64_t(uint32_t(k.owner_kind)) << 40) ^
-                   (uint64_t(uint32_t(k.owner_index)) << 16) ^ uint64_t(uint32_t(k.part));
-      h ^= h >> 33;
-      h *= 0xff51afd7ed558ccdULL;
-      h ^= h >> 33;
-      return size_t(h);
-    }
-  };
-  struct KindOwnerKey {
-    ObjectClass kind = ObjectClass::dense_weights;
-    int owner_kind = 0;
-    bool operator==(const KindOwnerKey& o) const noexcept { return kind == o.kind && owner_kind == o.owner_kind; }
-  };
-  struct KindOwnerKeyHash {
-    size_t operator()(const KindOwnerKey& k) const noexcept {
-      return size_t((uint64_t(uint8_t(k.kind)) << 32) ^ uint64_t(uint32_t(k.owner_kind)));
-    }
-  };
-
-  HostSpanArena pinned_span_;
-  HostSpanArena pageable_span_;
-  std::vector<VaSlab> object_va_slabs_;
   std::unordered_map<uint64_t, int> key_index_;
-  std::unordered_map<OwnerKey, int, OwnerKeyHash> owner_index_;
-  std::unordered_map<KindOwnerKey, size_t, KindOwnerKeyHash> backed_va_counts_;
+  using OwnerKey = std::array<int, 4>;  // kind, owner_kind, owner_index, part
+  static OwnerKey owner_key(const ObjectName& name) {
+    return {int(name.kind), name.owner_kind, name.owner_index, name.part};
+  }
+  std::map<OwnerKey, int> owner_index_;                                 // the lowest id of each
+  std::map<std::pair<ObjectClass, int>, size_t> backed_va_counts_;      // by kind and owner_kind
   std::map<uintptr_t, int> device_va_index_;
 };
 

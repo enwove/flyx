@@ -454,8 +454,8 @@ bool detail::has_room(const std::string& repo, const std::vector<BlobFile>& file
     need = rem > UINT64_MAX - need ? UINT64_MAX : need + rem;
   }
   if (available >= need) return true;
-  return *err = "fetching " + repo + " needs " + detail::format_gb(need) + " in " + cache_dir() + ", which has " +
-                detail::format_gb(available) + " free (HF_HUB_CACHE moves the cache)", false;
+  return *err = "fetching " + repo + " needs " + format_gb(need) + " in " + cache_dir() + ", which has " +
+                format_gb(available) + " free (HF_HUB_CACHE moves the cache)", false;
 }
 
 std::string sanitize_retry_after(std::string_view raw) {
@@ -590,7 +590,7 @@ bool describe(const std::string& repo, const std::string& revision, Repo* out, s
     }
   }
   std::string untrusted;
-  if (detail::from_cache(repo, r.revision, &r, allow_path, nullptr, &untrusted)) {
+  if (detail::from_cache(repo, r.revision, &r, allow_path, {}, &untrusted)) {
     *out = std::move(r);
     return true;
   }

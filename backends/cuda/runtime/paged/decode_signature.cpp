@@ -43,21 +43,6 @@ bool moved_on(T& last, T now) {
   return true;
 }
 
-// The graph binds the device tables.  Only bank loops capture the addresses stored in them, so these have an epoch of
-// their own (a cached layer runs none).
-bool expert_addresses_changed(PagedWeightsState& st) {
-  std::vector<const uint8_t*> bases;
-  size_t groups = 0;
-  for (const ExpertLayer& el : st.expert_layers) groups += el.last_bases.size();
-  bases.reserve(groups);
-  for (size_t li = 0; li < st.expert_layers.size(); ++li) {
-    const ExpertLayer& el = st.expert_layers[li];
-    if (expert_cache_live(st, li)) bases.resize(bases.size() + el.last_bases.size());
-    else bases.insert(bases.end(), el.last_bases.begin(), el.last_bases.end());
-  }
-  return moved_on(st.last_decode_expert_bases, std::move(bases));
-}
-
 bool expert_modes_changed(const flyx_bmodel* m, PagedWeightsState& st) {
   std::vector<uint8_t> modes;
   modes.reserve(st.expert_layers.size());
@@ -84,8 +69,8 @@ bool ring_changed(PagedWeightsState& st) {
   objs.reserve(ring.objs.size());
   for (size_t idx : ring.objs) objs.emplace_back(idx, st.dense_objs[idx].cpu_split ? uint8_t(1) : uint8_t(0));
   const bool base = moved_on(st.last_decode_ring_base, ring.base);
-  const bool stride = moved_on(st.last_decode_ring_stride, ring.base ? ring.slot_stride() : size_t(0));
-  return moved_on(st.last_decode_ring_objs, std::move(objs)) || base || stride;
+  const bool slots = moved_on(st.last_decode_ring_slots, std::array<size_t, 2>{ring.slot_bytes[0], ring.slot_bytes[1]});
+  return moved_on(st.last_decode_ring_objs, std::move(objs)) || base || slots;
 }
 
 void report(const flyx_bmodel* m, const PagedWeightsState& st) {
@@ -108,7 +93,6 @@ void report(const flyx_bmodel* m, const PagedWeightsState& st) {
 void publish_decode_signature(WeightPublish& pub) {
   flyx_bmodel* const m = pub.m;
   PagedWeightsState& st = pub.st;
-  if (expert_addresses_changed(st)) m->expert_base_epoch.fetch_add(1, std::memory_order_relaxed);
   bool changed = pub.splits_changed || !st.has_decode_sig;
   changed |= dense_changed(st);
   changed |= expert_modes_changed(m, st);

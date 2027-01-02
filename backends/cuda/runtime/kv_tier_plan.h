@@ -14,15 +14,6 @@
 
 namespace flyx::cuda {
 
-// The attention blocks that read low-bit copies, the most of each: what their scratch is sized for.
-struct StrataShape {
-  int nh = 0;    // query heads; 0: no such block
-  int nkv = 0;   // K/V heads
-  int hd = 0;    // head dim
-  int g_hd = 0;  // query heads a K/V head, times the head dim
-  void take(int block_nh, int block_nkv, int block_hd);
-};
-
 struct KvTierPlan {
   // By cache of the state table.
   std::vector<int> target_ord;        // its place among the target's caches; -1: a drafter's

@@ -12,12 +12,12 @@
 #include <set>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
 #include "flyx/backend_abi.h"
+#include "models/adapter.h"
 
 namespace flyx::models {
 
@@ -90,6 +90,9 @@ struct DrafterSources {
 // none when the options say so.  EAGLE-4 and a DSpark GGUF both given are refused unless one is named.
 bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vector<Drafter>* out, std::string* err);
 
+// A norm a block does not have.
+inline constexpr flyx_norm kNoNorm{-1, 0, 0.0, 0.0};
+
 // Parameters for building a standard dense-decoder attention block via Tables::attn_block().
 struct AttnBlockSpec {
   int hidden, n_heads, n_kv, head_dim, rot_dim;
@@ -114,41 +117,13 @@ struct AttnBlockSpec {
   int kv_from = -1;
 };
 
-// A LoRA adapter given beside the model (--lora; core/modelfile/peft_dir.cpp): global rank and scale plus optional
-// per-linear overrides (rank_pattern / alpha_pattern) on the linears its description names ("attn.q", "mlp.down",
-// "gdn.qkv": the target's, layer by layer), its tensors under the companion's names (ModelFile::companion_name),
-// "target.L<i>.<linear>.lora_a" [rank, in] and ".lora_b" [out, rank], stored bf16, f16 or f32, their rows in Hugging
-// Face's order.
-struct CompanionLora {
-  struct Entry {
-    int rank = 0;
-    int rank8 = 0;
-    float scale = 1.f;
-  };
-  int companion = -1;  // -1: none
-  int rank = 0;
-  float scale = 1.f;
-  int layers = 0;  // the layers it adapts: the last one's index + 1
-  bool packed = false;
-  std::unordered_map<std::string, Entry> modules;
-  Entry for_linear(const std::string& name) const {
-    if (const auto it = modules.find(name); it != modules.end()) return it->second;
-    return {rank, 0, scale};
-  }
-  explicit operator bool() const { return companion >= 0; }
-};
-// The file's LoRA companion (none: companion -1).  Throws for more than one, an adapter on a linear not in `linears`
-// (the architecture's that take one) or past `layers`, or a rank or scale out of range.
-CompanionLora find_lora(const ModelFile& file, const std::set<std::string>& linears, int layers);
-// Whether companion i is a LoRA adapter, which the architectures' own companion readers pass by.
-bool is_lora_companion(const ModelFile& file, int i);
-
 // The tables of a description, built from a file's tensors by name.
 class Tables {
  public:
   using NameFn = std::function<std::string(const std::string&)>;
 
-  explicit Tables(const ModelFile& file) : file_(&file) {}
+  // Throws for a file with more than one adapter.
+  explicit Tables(const ModelFile& file) : file_(&file), adapter_(Adapter::find(file)) {}
   void add_view(const std::string& name, flyx_tensor_view view) {
     auto it = views_.emplace(name, view).first;
     it->second.name = it->first.c_str();
@@ -181,16 +156,11 @@ class Tables {
     const int bi = b_name.empty() ? -1 : weight(b_name, {n});
     return {kind, wi, bi, 0, offset, eps};
   }
-  // Linear `name`'s adapter from `l` ("target.L3.attn.q": [out, in]), rank 0 where it has none (CompanionLora).
-  // Packed adapters (patch-packed-1) store b transposed as B^T [rank, out] plus optional (.lora_a8, .lora_b8).
-  flyx_lora lora(const CompanionLora& l, const std::string& name, int64_t out, int64_t in) {
-    const int r = l.for_linear(name).rank;
-    if (l.packed) return lora(l, name, {r, in}, {r, out});
-    return lora(l, name, {r, in}, {out, r});
-  }
-  // The same with its lora_a and lora_b of these shapes: a routed expert stack's ("target.L3.moe.gate": a [rank, H]
-  // the experts share and b [E, I, rank]; "moe.down": a [E, rank, I] and b [H, rank]).
-  flyx_lora lora(const CompanionLora& l, const std::string& name, std::vector<int64_t> a, std::vector<int64_t> b);
+  // Gives each linear of `block` the file's adapter of it (models/adapter.h), none where it has none: its tensors'
+  // names are `prefix` ("target.L3."; the head's: "target.") and the linear's (adapter_sizing.h each_linear).
+  void adapt(int block, const std::string& prefix);
+  // Throws for an adapter that no block has taken: refused, never left unread.
+  void check_adapters_read() const;
   int state(const flyx_state& s);
   int block(const flyx_block& b);
   flyx_block& at(int i) { return blocks[size_t(i)]; }
@@ -199,6 +169,9 @@ class Tables {
   int head_block(int hidden, int vocab, int embed_block_idx, double norm_offset, double eps, const NameFn& n);
   int attn_block(const std::string& prefix, const AttnBlockSpec& s, const NameFn& n);
   int mlp_block(const std::string& prefix, int hidden, int inter, double norm_offset, double eps, const NameFn& n);
+  // An MoE block with none of its optional parts: every weight, norm, block and state it may name is none, the kept
+  // experts' weights are normalized and not scaled.  Its architecture gives it the weights and parts it has.
+  static flyx_block moe_block(int hidden, int inter, int n_experts, int top_k);
   // How weights round their inputs: `how` (ModelOptions::activations) PREFILL[/DECODE], the inputs of passes of more
   // rows then of rounds (the same where left out): "" = each format's default, "exact" = the formats' own rounding in
   // every pass, "q8" = GGML blocks' 8 bits (their default), "nvfp4/bf16" (or "nvfp4") = every 2D NVFP4 weight takes
@@ -218,7 +191,10 @@ class Tables {
   std::vector<flyx_block> blocks;
 
  private:
+  flyx_lora adapter_of(const std::string& linear, std::vector<int64_t> lora_a, std::vector<int64_t> lora_b);
+
   const ModelFile* file_;
+  Adapter adapter_;
   std::map<std::string, flyx_tensor_view> views_;  // model-owned names and slices of mapped directory tensors
   std::deque<std::vector<float>> owned_;            // add_f32's values (a deque: where they are stays)
   std::set<std::string> split_;                     // merged matrices whose parts are views already
@@ -296,7 +272,8 @@ std::vector<std::string> architectures();
 // The architectures open() opens with a vision projector (--mmproj).
 std::vector<std::string> vision_architectures();
 // The architecture whose model open() builds for a file of architecture `name` (`name` for an architecture it
-// does not know): files of one model under two names (a target and its MTP layer's file) compare by it.
-std::string canonical_architecture(std::string_view name);
+// does not know): files of one model under two names (a target and its MTP layer's file) compare by it.  A name it
+// knows is the table's own, which lasts; any other is `name` itself.
+std::string_view canonical_architecture(std::string_view name);
 
 }  // namespace flyx::models

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "tests/backends/cuda/op_test.cuh"
+#include "tests/backends/cuda/moe_calls.h"
 
 #include "backends/cuda/blocks.h"
 #include "backends/cuda/kernels/block_layout.h"
@@ -19,7 +21,7 @@
 #include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/regions/paged_gather.h"
 #include "backends/cuda/regions/paged_pass_gather.h"
-#include "core/interfaces/op_sizing.h"
+#include "backends/cuda/runtime/prefill_workspace_layout.h"
 #include "ops/dtype/ggml.h"
 
 namespace flyx::optest {
@@ -649,7 +651,7 @@ void test_relu2() {
   free_all({du, out, bw, fq, fs, frs, act, also, y1, y2, qw.data, qw.scales});
 }
 
-// The squared-ReLU MLP (regions/layers.cpp mlp_body, relu2_body: x += down(relu2(up(rmsnorm(x))))) of NemoChonk's
+// The squared-ReLU MLP (regions/mlp.cpp mlp: x += down(relu2(up(rmsnorm(x))))) of NemoChonk's
 // widths (3,072 wide, 4,096 inner, act_limit 16) on Q8_0 up and down in 8 bits.  F: fusion=0's rmsnorm, gemm, relu2,
 // gemm onto x and the fused rmsnorm_split, gemm_presplit, swiglu_split, gemm_presplit give the same bits, in 1, 4, 16,
 // 17 and 300 rows, and in 520 with q8_tma on (on sm_120 both GEMMs on per-row INT8 from float32 rows, fused too).
@@ -693,7 +695,7 @@ void test_mlp_relu2() {
   // fusion=0 writes them)
   auto run = [&](bool fused, const float* x0, int rows, float* xo, float* proj) {
     CK(cuda_copy(xo, x0, size_t(rows) * H * sizeof(float), cudaMemcpyDeviceToDevice));
-    region_mlp_body(xo, mlp, rows, h, proj, I, act, I, TL, fused);
+    region_mlp(xo, mlp, rows, h, proj, I, act, I, TL, fused);
   };
   auto unfused = [&](const float* x0, int rows, float* xo, float* proj) { run(false, x0, rows, xo, proj); };
   auto fused = [&](const float* x0, int rows, float* xo, float* proj) { run(true, x0, rows, xo, proj); };
@@ -783,7 +785,7 @@ void test_mlp_relu2() {
   float* wact = poisoned(size_t(kWide) * I);
   for (const bool f : {false, true}) {
     CK(cuda_copy(f ? wb : wa, dxw, size_t(kWide) * H * sizeof(float), cudaMemcpyDeviceToDevice));
-    region_mlp_body(f ? wb : wa, mlp, kWide, wh, f ? wpb : wpa, I, wact, I, wide, f);
+    region_mlp(f ? wb : wa, mlp, kWide, wh, f ? wpb : wpa, I, wact, I, wide, f);
   }
   expect_device_bits("mlp_relu2 fused up = fusion=0's rows 520 (q8_tma)", wpb, wpa, size_t(kWide) * I);
   expect_device_bits("mlp_relu2 fused = fusion=0 rows 520 (q8_tma)", wb, wa, size_t(kWide) * H);
@@ -1021,9 +1023,9 @@ void poison_moe_q8(const MoeScratch& sc, int rows, int K) {
   CK(cudaMemset(sc.q8_s, 0x55, size_t(rows) * K / 16 * sizeof(float)));
 }
 
-// The fused 8-bit outputs of gateless experts where they take them (Q8_0 here: kNoLocalTable and moe_q8_fast's types),
-// relu2 of the limit in their epilogues: the dp4a GEMM's in rounds of 1, 4 and 16 rows (moe_bank_gate_up_q8out,
-// moe_dp4a_q8out_takes) and the prompt kernel's in a pass of 40 (moe_bank_gate_up_mmq_q8out, moe_mmq_fast_q8out_takes,
+// The fused 8-bit outputs of gateless experts (Q8_0 in rounds and passes, MXFP4 in rounds),
+// relu2 of the limit in their epilogues: the dp4a GEMM's in rounds of 1–4 and 16 rows (moe_gate_up with out_q8,
+// moe_dp4a_q8out_takes) and the prompt kernel's in a pass of 40 (moe_mmq_fast_q8out_takes,
 // moe_q8_fast) give the bits of the raw up GEMM, then swiglu_moe_q8 of the same limit, with and without minima; limit
 // 0 (the plain square) gives other rows, so the limit is not dropped.
 void q8out_limit_case(const ExpertSet& wu, const float* d_x, const int* d_eidx, float* raw, const MoeScratch& msc,
@@ -1036,7 +1038,7 @@ void q8out_limit_case(const ExpertSet& wu, const float* d_x, const int* d_eidx, 
   Launch Lfast = TL;
   Lfast.opt = &opt_fast;
   const MoeAct act{FLYX_MOE_RELU2, 0.f, kLimit, nullptr}, square{FLYX_MOE_RELU2, 0.f, 0.f, nullptr};
-  for (const int rows : {1, 4, 16, 40}) {
+  for (const int rows : {1, 2, 3, 4, 16, 40}) {
     const bool pass = rows > FLYX_MAX_ROWS;
     const Launch& L = pass ? Lfast : TL;
     const bool takes = pass ? moe_mmq_fast_q8out_takes(wu.w, rows, top_k, I, H, &msc, L, FLYX_MOE_RELU2)
@@ -1044,6 +1046,8 @@ void q8out_limit_case(const ExpertSet& wu, const float* d_x, const int* d_eidx, 
     const std::string rt = tag + " rows " + std::to_string(rows);
     const std::string kernel = pass ? "mmq_q8out" : "dp4a_q8out";
     if (fast_type) expect_true("gateless " + kernel + " takes the RELU2 experts" + rt, takes);
+    if (!pass && wu.dtype == FLYX_DT_GGML_MXFP4)
+      expect_true("gateless MXFP4 q8out needs whole octets within a warp" + rt, takes == (H % 256 == 0 && H <= 1024));
     if (!takes) continue;
     const int M = rows * top_k;
     moe_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, L);
@@ -1056,8 +1060,8 @@ void q8out_limit_case(const ExpertSet& wu, const float* d_x, const int* d_eidx, 
       auto fused = [&](const MoeAct& a) {
         poison(buf, size_t(M) * I);
         const MoeQ8Out qo = moe_q8_out_in(buf, M, I, mins);
-        if (pass) moe_bank_gate_up_mmq_q8out(d_x, H, wu.w, d_eidx, rows, top_k, I, H, qo, &msc, L, nullptr, 0, a.b);
-        else moe_bank_gate_up_q8out(d_x, H, wu.w, d_eidx, rows, top_k, I, H, a, qo, &msc, L, false);
+        moe_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, a, true, nullptr, I, &msc, L,
+                    [&](MoeGateUp& p) { p.out_q8 = qo; });
         sc.q8_a = qo.q8_a, sc.q8_d = qo.q8_d, sc.q8_s = qo.q8_s;
         return moe_q8_planes(sc, M, I, mins);
       };
@@ -1066,6 +1070,28 @@ void q8out_limit_case(const ExpertSet& wu, const float* d_x, const int* d_eidx, 
       expect_true("gateless " + kernel + " of limit 0 differs" + m + rt, !(fused(square) == want));
     }
     CK(cudaFree(buf));
+  }
+}
+
+// The layer tests cover three octets and an input wider than a warp. Exercise the remaining
+// MXFP4 layouts on small matrices, including a partial octet that must keep the separate epilogue.
+void mxfp4_q8out_widths() {
+  constexpr int E = 4, R = 40, top = 2, I = 128;
+  for (int H : {96, 256, 512, 1024}) {
+    seed("mxfp4_q8out", H);
+    const ExpertSet wu = expert_set(FLYX_DT_GGML_MXFP4, E, I, H);
+    const double scale = pow2_near(2 * kLimit / (std::sqrt(double(H)) * rms_of(wu.f64)));
+    float* x = up(randv(R * H, scale));
+    std::vector<int> ids;
+    Vec ew;
+    route_rows(R, E, top, &ids, &ew);
+    int* d_ids = up_i(ids);
+    float* raw = dev<float>(R * top * I);
+    MoeScratch sc = moe_scratch(R, top, E, H, I);
+    q8out_limit_case(wu, x, d_ids, raw, sc, " MXFP4 H " + std::to_string(H));
+    free_all({x, d_ids, raw});
+    free_scratch(sc);
+    free_mat(wu.w, false);
   }
 }
 
@@ -1108,7 +1134,7 @@ void relu2_mxfp8_pass_case(int E, int top_k, int H, int I, int rows, int tile, f
     const int g = moe_gate_up(d_x + size_t(r0) * H, H, wu.w, ids, R, top_k, I, H, act, false, u, I, &msc, TL);
     moe_act_rows(u, I, I, act, ids, a, I, R * top_k, 0);
     moe_down(a, I, wd.w, ids, d_ew + size_t(r0) * top_k, R, top_k, H, I, y + size_t(r0) * H, H, false, &msc, TL,
-             nullptr, g);
+             [&](MoeDown& p) { p.grouped = g; });
   };
   auto result = [&] {
     const ExpertRun r{down(raw, size_t(M) * I), down(av, size_t(M) * I), down(y, size_t(rows) * H)};
@@ -1121,9 +1147,9 @@ void relu2_mxfp8_pass_case(int E, int top_k, int H, int I, int rows, int tile, f
   const ExpertRun run = result();
   // The unfused down GEMM staged all rows in one chunk. Save its codes and exponents before the
   // narrow passes reuse the scratch. The read margin, unused capacity and a guard must stay untouched.
-  interfaces::op_sizing::MoePairWidths widths{};
+  MoePairWidths widths{};
   widths.take(H, 0, I, /*gateless=*/true, /*stages_up=*/true);
-  const size_t capacity = interfaces::op_sizing::moe_activation_bytes(rows, top_k, I, widths, /*prefill=*/true);
+  const size_t capacity = moe_activation_bytes(rows, top_k, I, widths, /*prefill=*/true);
   const size_t codes = size_t(M) * I, scales = codes / 32;
   if (capacity < codes + scales + 20) throw std::logic_error("MXFP8 activation buffer lacks its read margin");
   std::vector<uint8_t> staged(capacity + 32, 0xff), got(staged.size());
@@ -1159,23 +1185,23 @@ void relu2_mxfp8_pass_case(int E, int top_k, int H, int I, int rows, int tile, f
   for (const bool paged : {false, true}) {
     const std::string rt = (paged ? ", paged groups" : "") + tag;
     CK(cudaMemsetAsync(act8, 0xff, staged.size(), TL.st));
-    const int g = moe_bank_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, true, nullptr, I, &msc, TL, false,
-                                   nullptr, BankRange{}, act8, nullptr, paged ? &up_gt : nullptr);
-    moe_bank_down(nan_act, I, wd.w, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, g,
-                  {BankRange{}, false}, nullptr, false, paged ? &dn_gt : nullptr, act8);
+    const MoeQ8Out rows8 = moe_act8_in(act8, M, I);
+    const int g = moe_gate_up(d_x, H, paged ? with_table(wu.w, up_gt) : wu.w, d_eidx, rows, top_k, I, H, act, true,
+                              nullptr, I, &msc, TL, [&](MoeGateUp& p) { p.out_q8 = rows8; });
+    moe_down(nan_act, I, paged ? with_table(wd.w, dn_gt) : wd.w, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL,
+             [&](MoeDown& p) { p.act_q8 = rows8; p.grouped = g; });
     expect_bits("RELU2 experts with MXFP8 inputs: up staging relu2 into the down GEMM" + rt,
                 down(y, size_t(rows) * H), run.y);
     CK(cuda_copy(got.data(), act8, got.size(), cudaMemcpyDeviceToHost));
     expect_true("RELU2 experts with MXFP8 inputs: staged bytes and guard" + rt, got == staged);
     poison(y, size_t(rows) * H);
     if (!paged) continue;
-    moe_bank_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, TL, false, nullptr,
-                     BankRange{}, nullptr, nullptr, &up_gt);
+    moe_gate_up(d_x, H, with_table(wu.w, up_gt), d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, TL);
     expect_bits("RELU2 experts with MXFP8 inputs: up" + rt, down(raw, size_t(M) * I), run.u);
   }
   expect_true("RELU2 experts with MXFP8 inputs: int8 rows staged for the down GEMM refused" + tag, refused([&] {
-                moe_down(nan_act, I, wd.w, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, 0, nullptr,
-                         nullptr, NextNorm{}, true);
+                moe_down(nan_act, I, wd.w, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL,
+                         [&](MoeDown& p) { p.q8_ready = true; });
               }));
   free_paged(pg);
   free_all({d_x, d_ew, d_eidx, raw, av, y, nan_act, act8});
@@ -1200,6 +1226,9 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
   std::vector<int> eidx;
   Vec ew;
   route_rows(kRows, E, top_k, &eidx, &ew);
+  // The same MXFP4 down rows must agree in a singleton, a full two-row tile and a four-row tile.
+  if (dn_dtype == FLYX_DT_GGML_MXFP4)
+    for (int r = 1; r < 4; ++r) std::copy_n(eidx.begin(), top_k, eidx.begin() + r * top_k);
   float* d_x = up(x);
   float* d_ew = up(ew);
   int* d_eidx = up_i(eidx);
@@ -1218,18 +1247,19 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     const size_t M = size_t(rows) * top_k;
     return ExpertRun{down(raw, M * I), down(av, M * I), down(y, size_t(rows) * H)};
   };
-  // moe_layer on resident experts (MoeRun::resident_experts): the raw up rows, relu2 after them, the down GEMM and its
+  // moe_layer on experts of one matrix: the raw up rows, relu2 after them, the down GEMM and its
   // sum
   auto unified = [&](const ExpertMat& u_m, const ExpertMat& d_m, int rows, int r0) {
     poison_all();
     const int* ids = d_eidx + size_t(r0) * top_k;
     const int g = moe_gate_up(d_x + size_t(r0) * H, H, u_m, ids, rows, top_k, I, H, act, false, raw, I, &msc, TL);
     moe_act_rows(raw, I, I, act, ids, av, I, rows * top_k, 0);
-    moe_down(av, I, d_m, ids, d_ew + size_t(r0) * top_k, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, g);
+    moe_down(av, I, d_m, ids, d_ew + size_t(r0) * top_k, rows, top_k, H, I, y, H, false, &msc, TL,
+             [&](MoeDown& p) { p.grouped = g; });
     return result(rows);
   };
   std::vector<ExpertRun> res(size_t(kRows) + 1);
-  for (const int rows : {1, 4, 8, 16, kRows}) res[size_t(rows)] = unified(wu.w, wd.w, rows, 0);
+  for (const int rows : {1, 2, 4, 8, 16, kRows}) res[size_t(rows)] = unified(wu.w, wd.w, rows, 0);
 
   // float64, each GEMM on the 8-bit rows it takes of its input
   auto against_f64 = [&](const ExpertRun& run, int rows, const std::string& how, bool mxfp8 = false) {
@@ -1272,25 +1302,24 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     const int g = moe_gate_up(d_x, H, wu.w, d_eidx, kRows, top_k, I, H, act, false, raw, I, &msc, TL);
     swiglu_moe_q8(raw, I, I, M, msc, false, 0, FLYX_MOE_RELU2, kLimit);
     const Q8Rows want = moe_q8_planes(msc, M, I, false);
-    moe_down(nan_act, I, wd.w, d_eidx, d_ew, kRows, top_k, H, I, y, H, false, &msc, TL, nullptr, g, nullptr, nullptr,
-             NextNorm{}, true);
+    moe_down(nan_act, I, wd.w, d_eidx, d_ew, kRows, top_k, H, I, y, H, false, &msc, TL,
+             [&](MoeDown& p) { p.q8_ready = true; p.grouped = g; });
     expect_bits("RELU2 experts on the 8-bit pass kernel: swiglu_moe_q8 into the down GEMM" + rt,
                 down(y, size_t(kRows) * H), res[kRows].y);
     // up's activations staged by its own GEMM (act8)
     const bool staged = moe_mxfp4_act8_staged(wu.w, kRows, TL, &msc) && moe_mxfp4_act8_staged(wd.w, kRows, TL, &msc);
     expect_true("moe_mxfp4_act8_staged takes MXFP4 experts alone" + rt, staged == (up_dtype == FLYX_DT_GGML_MXFP4));
     if (staged) {
-      auto* act8 = reinterpret_cast<uint8_t*>(av);
+      const MoeQ8Out rows8 = moe_q8_out_in(av, M, I, /*mins=*/false);
       poison_all();
       poison_moe_q8(msc, M, I);
-      const int ga = moe_gate_up(d_x, H, wu.w, d_eidx, kRows, top_k, I, H, act, true, nullptr, I, &msc, TL, false,
-                                 nullptr, act8);
-      MoeScratch got = msc;
-      got.q8_a = reinterpret_cast<int8_t*>(act8);
-      got.q8_d = reinterpret_cast<float*>(act8 + size_t(M) * I);
+      const int ga = moe_gate_up(d_x, H, wu.w, d_eidx, kRows, top_k, I, H, act, true, nullptr, I, &msc, TL,
+                                 [&](MoeGateUp& p) { p.out_q8 = rows8; });
+      const MoeScratch got = moe_down_scratch(msc, rows8, M, I);
       expect_true("RELU2 experts' up staging relu2 = up GEMM, swiglu_moe_q8" + rt,
                   moe_q8_planes(got, M, I, false) == want);
-      moe_down(nan_act, I, wd.w, d_eidx, d_ew, kRows, top_k, H, I, y, H, false, &msc, TL, nullptr, ga, nullptr, act8);
+      moe_down(nan_act, I, wd.w, d_eidx, d_ew, kRows, top_k, H, I, y, H, false, &msc, TL,
+               [&](MoeDown& p) { p.act_q8 = rows8; p.grouped = ga; });
       expect_bits("RELU2 experts' up staging relu2 into the down GEMM = the MMQ kernels'" + rt,
                   down(y, size_t(kRows) * H), res[kRows].y);
     }
@@ -1320,7 +1349,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     float* r2 = poisoned(size_t(M) * I);
     swiglu(du, I, I, r2, I, M, 0, FLYX_MOE_RELU2, false, kLimit);
     expect_bits("RELU2 experts' moe_act_rows = relu2" + tag, down(r2, size_t(M) * I), res[16].a);
-    for (const int rows : {1, 4, 8}) {
+    for (const int rows : {1, 2, 4, 8}) {
       const size_t m = size_t(rows) * top_k;
       const std::string rt = tag + ": rows " + std::to_string(rows) + " = among 16";
       expect_bits("RELU2 experts' up" + rt, res[size_t(rows)].u, slice(res[16].u, 0, m * I));
@@ -1364,17 +1393,22 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     for (float* p : {du, r2, da, wide}) CK(cudaFree(p));
   }
   // rounds: relu2 into the down GEMM's 8-bit rows (swiglu_moe_q8, q8_ready) where moe_round_q8_down takes them, the
-  // bits of moe_act_rows' path
-  for (const int rows : {1, 4, 16}) {
+  // bits of moe_act_rows' path even when the next launch can start before its producer finishes
+  KernelOptions dependent = opts(TL);
+  dependent.pdl = true;
+  Launch round = TL;
+  round.opt = &dependent;
+  round.round_rows = true;
+  for (const int rows : {1, 2, 4, 16}) {
     const std::string rt = tag + " rows " + std::to_string(rows);
-    const bool takes = moe_round_q8_down(wd.w, rows, top_k, I, &msc, TL);
+    const bool takes = moe_round_q8_down(wd.w, rows, top_k, I, &msc, round);
     expect_true("moe_round_q8_down takes the RELU2 experts' down" + rt, takes);
     if (!takes) continue;
     poison_all();
-    const int g = moe_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, TL);
+    const int g = moe_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, round);
     swiglu_moe_q8(raw, I, I, rows * top_k, msc, moe_q8_mins(wd.w), 0, FLYX_MOE_RELU2, kLimit);
-    moe_down(nan_act, I, wd.w, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, g, nullptr, nullptr,
-             NextNorm{}, true);
+    moe_down(nan_act, I, wd.w, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, round,
+             [&](MoeDown& p) { p.q8_ready = true; p.grouped = g; });
     expect_bits("RELU2 experts' swiglu_moe_q8 into the down GEMM = moe_act_rows" + rt, down(y, size_t(rows) * H),
                 res[size_t(rows)].y);
   }
@@ -1395,8 +1429,8 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
   // paged groups: groups of G, kDevGroups of them in device memory, the others read in place from mapped host memory
   const PagedExperts pg = paged_experts(wu, wd, G, kDevGroups);
   const ExpertGroupTable up_gt = pg.up_table(), dn_gt = pg.down_table();
-  expect_true("moe_bank_gate_up_grouped refuses RELU2 fused in the GEMM" + tag, refused([&] {
-                moe_bank_gate_up_grouped(d_x, H, wu.w, up_gt, d_eidx, 4, top_k, I, H, act, true, av, I, &msc, TL);
+  expect_true("moe_gate_up refuses RELU2 fused in the GEMM of experts in groups" + tag, refused([&] {
+                moe_gate_up(d_x, H, with_table(wu.w, up_gt), d_eidx, 4, top_k, I, H, act, true, av, I, &msc, TL);
               }));
   for (const int rows : {1, 4, 16}) {  // rounds: the grouped dp4a GEMMs (GroupedMoe::dp4a)
     const int M = rows * top_k;
@@ -1407,16 +1441,17 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     if (!takes) continue;
     poison_all();
     const int g =
-        moe_bank_gate_up_grouped(d_x, H, wu.w, up_gt, d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, TL);
+        moe_gate_up(d_x, H, with_table(wu.w, up_gt), d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, TL);
     moe_act_rows(raw, I, I, act, d_eidx, av, I, M, 0);
-    moe_bank_down_grouped(av, I, wd.w, dn_gt, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, g);
+    moe_down(av, I, with_table(wd.w, dn_gt), d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL,
+             [&](MoeDown& p) { p.grouped = g; });
     const ExpertRun p = result(rows);
     expect_bits("RELU2 experts in paged groups: up = resident" + rt, p.u, res[size_t(rows)].u);
     expect_bits("RELU2 experts in paged groups: output = resident" + rt, p.y, res[size_t(rows)].y);
     poison(y, size_t(rows) * H);
     swiglu_moe_q8(raw, I, I, M, msc, moe_q8_mins(wd.w), 0, FLYX_MOE_RELU2, kLimit);
-    moe_bank_down_grouped(nan_act, I, wd.w, dn_gt, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, g,
-                          {}, true);
+    moe_down(nan_act, I, with_table(wd.w, dn_gt), d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL,
+             [&](MoeDown& p) { p.q8_ready = true; p.grouped = g; });
     expect_bits("RELU2 experts in paged groups: swiglu_moe_q8 into the down GEMM" + rt, down(y, size_t(rows) * H),
                 res[size_t(rows)].y);
   }
@@ -1429,23 +1464,22 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     const int rows = kRows, M = rows * top_k;
     poison_all();
     int grouped = 0;
-    const bool up_table = moe_grouped_blocks_takes(wu.w, rows, top_k, H, &msc, TL, true);
+    const bool up_table = moe_grouped_blocks_takes(wu.w, rows, top_k, &msc, true);
     if (up_table)
-      grouped = moe_bank_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, TL, false, nullptr,
-                                 BankRange{}, nullptr, nullptr, &up_gt);
+      grouped = moe_gate_up(d_x, H, with_table(wu.w, up_gt), d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, TL);
     else
       for (int g = 0; g < pg.groups; ++g)
-        moe_bank_gate_up(d_x, H, pg.group(wu.w, g, false), d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, TL,
-                         false, nullptr, BankRange{g * G, G});
+        moe_gate_up(d_x, H, pg.group(wu.w, g, false), d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, TL,
+                    [&](MoeGateUp& p) { p.bank = {g * G, G}; });
     moe_act_rows(raw, I, I, act, d_eidx, av, I, M, 0);
-    const bool dn_table = moe_grouped_blocks_takes(wd.w, rows, top_k, I, &msc, TL, true);
+    const bool dn_table = moe_grouped_blocks_takes(wd.w, rows, top_k, &msc, true);
     if (dn_table) {
-      moe_bank_down(av, I, wd.w, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, grouped,
-                    {BankRange{}, false}, nullptr, false, &dn_gt);
+      moe_down(av, I, with_table(wd.w, dn_gt), d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL,
+               [&](MoeDown& p) { p.grouped = grouped; });
     } else {
       for (int g = 0; g < pg.groups; ++g)
-        moe_bank_down(av, I, pg.group(wd.w, g, true), d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr,
-                      0, {BankRange{g * G, G}, true});
+        moe_down(av, I, pg.group(wd.w, g, true), d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL,
+                 [&](MoeDown& p) { p.bank = {g * G, G}; p.defer_reduce = true; });
       moe_sum_slots(msc.down_buf, d_ew, rows, top_k, H, y, false, 0, true, msc.down16, d_eidx, nullptr);
     }
     const ExpertRun p = result(rows);
@@ -1456,11 +1490,11 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     expect_bits("RELU2 experts in paged groups, a pass: output = resident" + rt, p.y, want.y);
     if (k.mxfp4 && up_table && dn_table && moe_mxfp4_act8_staged(wu.w, rows, TL, &msc)) {
       poison_all();
-      auto* act8 = reinterpret_cast<uint8_t*>(av);
-      grouped = moe_bank_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, true, nullptr, I, &msc, TL, false,
-                                 nullptr, BankRange{}, act8, nullptr, &up_gt);
-      moe_bank_down(nan_act, I, wd.w, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, grouped,
-                    {BankRange{}, false}, nullptr, false, &dn_gt, act8);
+      const MoeQ8Out rows8 = moe_q8_out_in(av, M, I, /*mins=*/false);
+      grouped = moe_gate_up(d_x, H, with_table(wu.w, up_gt), d_eidx, rows, top_k, I, H, act, true, nullptr, I, &msc, TL,
+                            [&](MoeGateUp& p) { p.out_q8 = rows8; });
+      moe_down(nan_act, I, with_table(wd.w, dn_gt), d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL,
+               [&](MoeDown& p) { p.act_q8 = rows8; p.grouped = grouped; });
       expect_bits("RELU2 experts in paged groups, a pass, up staging relu2: output = resident" + rt,
                   down(y, size_t(rows) * H), want.y);
     }
@@ -1529,7 +1563,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
             // up staging relu2 for down in act's place, no raw row written (gu null)
             poison_all();
             PassGatherSlice staged = r;
-            staged.act8 = reinterpret_cast<uint8_t*>(av);
+            staged.act_q8 = moe_q8_out_in(av, M, I, /*mins=*/false);
             staged.gu = nullptr;
             run_paged_pass_gather(l, staged);
             expect_bits("RELU2 experts in paged groups, a pass gathered, up staging relu2: output = resident" + rt,
@@ -1598,17 +1632,17 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
         const ExpertMat up_copies = gather_copies(wu.w, pg, false, copies, gathered, &planes);
         gather_copy_grouped(planes, es, d_slot, M, 0);
         poison_all();
-        moe_bank_gate_up_grouped(xs, H, wu.w, up_gt, d_ids, rows, top_k, I, H, act, false, raw, I, &msc, TL, false,
-                                 nullptr, BankRange{0, E});
-        moe_bank_gate_up(xs, H, up_copies, d_ids, rows, top_k, I, H, act, false, raw, I, &msc, TL, true, nullptr,
-                         BankRange{E, copies});
+        moe_gate_up(xs, H, with_table(wu.w, up_gt), d_ids, rows, top_k, I, H, act, false, raw, I, &msc, TL,
+                    [&](MoeGateUp& p) { p.bank = {0, E}; });
+        moe_gate_up(xs, H, up_copies, d_ids, rows, top_k, I, H, act, false, raw, I, &msc, TL,
+                    [&](MoeGateUp& p) { p.q8_ready = true; p.bank = {E, copies}; });
         const ExpertMat dn_copies = gather_copies(wd.w, pg, true, copies, gathered, &planes);
         gather_copy_grouped(planes, es, d_slot, M, 0);
         moe_act_rows(raw, I, I, act, d_ids, av, I, M, 0);
-        moe_bank_down_grouped(av, I, wd.w, dn_gt, d_ids, ws, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, 0,
-                              {BankRange{0, E}, true}, false);
-        moe_bank_down(av, I, dn_copies, d_ids, ws, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, 0,
-                      {BankRange{E, copies}, true}, nullptr, true);
+        moe_down(av, I, with_table(wd.w, dn_gt), d_ids, ws, rows, top_k, H, I, y, H, false, &msc, TL,
+                 [&](MoeDown& p) { p.bank = {0, E}; p.defer_reduce = true; });
+        moe_down(av, I, dn_copies, d_ids, ws, rows, top_k, H, I, y, H, false, &msc, TL,
+                 [&](MoeDown& p) { p.q8_ready = true; p.bank = {E, copies}; p.defer_reduce = true; });
         moe_sum_slots(msc.down_buf, ws, rows, top_k, H, y, false, 0);
         const ExpertRun got = result(rows);
         for (const int id : down_i(d_ids, size_t(M))) {
@@ -1631,7 +1665,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
   }
   {  // the gathered round as the layer runs it (paged_gather.h): the direct round and the gathered one, every cold
      // expert of the round copied and one alone, unfused and fused (fused: up's activations in 8 bits where
-     // moe_dp4a_q8out_takes them, GateUp::q8_out), the resident experts' bits
+     // moe_dp4a_q8out_takes them, MoeGateUp::out_q8), the resident experts' bits
     std::vector<uint8_t> resident(size_t(E), 0);
     std::fill_n(resident.begin(), kDevGroups * G, uint8_t(1));
     uint8_t* d_res = dev<uint8_t>(size_t(E));
@@ -1678,9 +1712,9 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
       expect_true("RELU2 experts' gathered round admitted" + rt + (why ? std::string(": ") + why : ""), !why);
       if (why) continue;
       for (const bool fuse : {false, true}) {
-        const GateUp gu = gate_up_of(l, r, fuse);
-        q8_out += gu.q8_out;
-        const std::string how = rt + (fuse ? (gu.q8_out ? ", fused, up's activations in 8 bits" : ", fused") : "");
+        const MoeGateUp gu = gate_up_of(l, r, fuse);
+        q8_out += bool(gu.out_q8);
+        const std::string how = rt + (fuse ? (gu.out_q8 ? ", fused, up's activations in 8 bits" : ", fused") : "");
         auto expect_run = [&](const std::string& what) {
           if (!gu.fuse_act) {
             expect_bits(what + ": up = resident" + how, down(raw, size_t(M) * I), want.u);
@@ -1722,6 +1756,67 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
   free_paged(pg);
   free_all({d_x, d_ew, d_eidx, raw, av, y, nan_act});
   free_scratch(msc);
+  free_mat(wu.w, false);
+  free_mat(wd.w, false);
+}
+
+// One expert per group. Experts 1 and 33 arrived this round, but both projections have already landed.
+// The tasks cross warp boundaries and split two experts across tiles. The CPU's pairs (-1) have no GPU task.
+void resident_first_case() {
+  constexpr int E = 65, R = 6, K = 3, M = R * K, H = 64, I = 64, dtype = FLYX_DT_GGML_MXFP4;
+  seed("resident_first", E);
+  const ExpertSet wu = expert_set(dtype, E, I, H, false), wd = expert_set(dtype, E, H, I, false);
+  const PagedExperts pg = paged_experts(wu, wd, 1, E);
+  ExpertGroupTable gu = pg.up_table(), dn = pg.down_table();
+  const std::vector<int> ids = {1, 32, 64, 64, -1, 1, 33, 1, 64, 1, 32, 64, 33, 64, 1, -1, 33, 64};
+  int* d_ids = up_i(ids);
+  float* x = up(randv(R * H, 1.0));
+  float* raw = dev<float>(M * I);
+  MoeScratch sc = moe_scratch(R, K, E, H, I);
+  const BankRange bank{0, E};
+  const MoeAct act{FLYX_MOE_RELU2, 0.f, kLimit, nullptr};
+  auto run = [&] {
+    CK(cudaMemset(raw, 0, M * I * sizeof(float)));  // The CPU's pairs have no up result.
+    const int grouped = moe_gate_up(x, H, with_table(wu.w, gu), d_ids, R, K, I, H, act, false, raw, I, &sc, TL,
+                                    [&](MoeGateUp& p) { p.bank = bank; });
+    swiglu_moe_q8(raw, I, I, M, sc, false, TL.st, FLYX_MOE_RELU2, kLimit);
+    poison(sc.down_buf, M * H);
+    moe_down(raw, I, with_table(wd.w, dn), d_ids, nullptr, R, K, H, I, nullptr, H, false, &sc, TL,
+             [&](MoeDown& p) { p.q8_ready = true; p.grouped = grouped; p.bank = bank; p.defer_reduce = true; });
+    return down(sc.down_buf, M * H);
+  };
+  const Vec ref = run();
+  std::vector<uint32_t> state(E + 1);  // due[E], then the landed chunk counter
+  state[1] = state[33] = kExpertInRoom;
+  uint32_t* due = up_plane(state);
+  gu.arrivals = {due, due + E, pg.hosts, kExpertAheadDue};
+  dn.arrivals = {due, due + E, pg.hosts, kExpertAheadDue | kExpertDownDue};
+  expect_bits("resident-first down slots = expert order", run(), ref);
+
+  // Down reuses up's tasks. The pair runs stay in expert order, with arbitrary order inside a run.
+  constexpr MoeTask want[] = {{32, 5, 2}, {64, 10, 4}, {64, 14, 2}, {1, 0, 4}, {1, 4, 1}, {33, 7, 3}};
+  MoeTask got[std::size(want)];
+  CK(cuda_copy(got, sc.tasks, sizeof(got), cudaMemcpyDeviceToHost));
+  const auto pairs = down_i(sc.pairs, M);
+  bool seen[M]{};
+  bool ok = down_i(sc.n_tasks, 1)[0] == int(std::size(want));
+  for (size_t i = 0; i < std::size(want); ++i) {
+    const auto& t = want[i];
+    ok &= got[i].expert == t.expert && got[i].p0 == t.p0 && got[i].nb == t.nb;
+    for (int j = 0; j < t.nb; ++j) {
+      const int p = pairs[size_t(t.p0 + j)];
+      if (p < 0 || p >= M || seen[p] || ids[size_t(p)] != t.expert) ok = false;
+      else seen[p] = true;
+    }
+  }
+  for (int p = 0; p < M; ++p) {
+    ok &= seen[p] == (ids[size_t(p)] >= 0);
+    for (int j = 0; j < H; ++j) ok &= std::isfinite(ref[size_t(p) * H + j]) == seen[p];
+  }
+  expect_true("resident-first tasks and original pair slots reused by down", ok);
+  free_all({x, raw, d_ids, due});
+  free_scratch(sc);
+  free_paged(pg);
   free_mat(wu.w, false);
   free_mat(wd.w, false);
 }
@@ -1809,7 +1904,8 @@ void pass_gather_case(int up_dtype, int dn_dtype, bool gains, int H, int I) {
       g = moe_gate_up(xs, H, wu[layer].w, ids, rows, top_k, I, H, act, false, raw, 2 * I, &msc, TL);
       moe_act_rows(raw, 2 * I, I, act, ids, av, I, rows * top_k, 0);
     }
-    moe_down(av, I, wd[layer].w, ids, ws, rows, top_k, H, I, ys, H, accumulate, &msc, TL, nullptr, g);
+    moe_down(av, I, wd[layer].w, ids, ws, rows, top_k, H, I, ys, H, accumulate, &msc, TL,
+             [&](MoeDown& p) { p.grouped = g; });
     return down(ys, size_t(rows) * H);
   };
 
@@ -2046,7 +2142,7 @@ void relu2_bf16_experts_case(int H, int I) {
     poison(y, size_t(kRows) * H);
     const int g = moe_gate_up(d_x, H, w_up, d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, TL);
     moe_act_rows(raw, I, I, act, d_eidx, av, I, M, 0);
-    moe_down(av, I, w_dn, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, g);
+    moe_down(av, I, w_dn, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, [&](MoeDown& p) { p.grouped = g; });
     res[size_t(rows)] = ExpertRun{down(raw, size_t(M) * I), down(av, size_t(M) * I), down(y, size_t(rows) * H)};
   }
   for (const int rows : {16, kRows}) {
@@ -2094,8 +2190,8 @@ void relu2_bf16_experts_case(int H, int I) {
 // moe_act_rows relu2's bits; R, the first rows of 16 and a row alone the bits they have among 16; swiglu_moe_q8 the
 // bits of moe_act_rows then moe_stage_q8 (with and without minima, rows apart off 16 bytes), and in rounds where
 // moe_round_q8_down takes the down experts the down GEMM on those rows (q8_ready, its float32 input NaN: unread) the
-// bits of moe_act_rows' path; the fused 8-bit outputs of the limit (q8out_limit_case), and moe_gate_up's and
-// moe_bank_gate_up_grouped's refusal of an activation fused in the GEMM.  Every path the bits of the resident experts':
+// bits of moe_act_rows' path; the fused 8-bit outputs of the limit (q8out_limit_case), and moe_gate_up's
+// refusal of an activation fused in the GEMM, in groups or not.  Every path the bits of the resident experts':
 // mapped (the whole matrices in mapped host memory) in 4, 16 and 40 rows; paged groups (of 4, two in device memory and
 // two read in place from mapped host memory, through ExpertGroupTable): the grouped dp4a GEMMs' rounds of 1, 4 and 16
 // rows (and swiglu_moe_q8 into the grouped down GEMM's rows), a pass of 40 on the group tables where
@@ -2111,6 +2207,8 @@ void relu2_bf16_experts_case(int H, int I) {
 // and at every task size (relu2_mxfp8_pass_case).  Then bf16 rows (bind's bf16 experts).
 void test_relu2_experts() {
   std::printf("relu2_experts\n");
+  resident_first_case();
+  mxfp4_q8out_widths();
   struct Types {
     int up, down;
   };
@@ -2147,7 +2245,7 @@ struct LatentCase {
   bool bodies;             // the MoE and its MLP bodies (an HC layer's: x = mlp(x) + routed), else x += mlp + routed
 };
 
-// Where a run's routed experts are read: one matrix in device memory (MoeRun::resident_experts: an MTP layer's MoE);
+// Where a run's routed experts are read: one matrix in device memory (an MTP layer's MoE);
 // paged groups through their ExpertGroupTable, half of them in device memory and half read in place from mapped host
 // memory (a target layer's); a gathered round: the cold experts' copies beside the table.
 enum class Experts { resident, paged, gathered };
@@ -2256,17 +2354,17 @@ void latent_case(const LatentCase& c) {
       const ExpertMat up_copies = gather_copies(wu.w, pg, false, M, gathered, &planes);
       gather_copy_grouped(planes, idx, g_slot, M, 0);
       MoeStaged gu_staged = MoeStaged::none, dn_staged = MoeStaged::none;
-      moe_bank_gate_up_grouped(lin, Lt, wu.w, up_gt, g_ids, R, K, F, Lt, act, false, raw, F, &msc, TL, false, nullptr,
-                               BankRange{0, E, &gu_staged});
-      moe_bank_gate_up(lin, Lt, up_copies, g_ids, R, K, F, Lt, act, false, raw, F, &msc, TL, true, nullptr,
-                       BankRange{E, M, &gu_staged});
+      moe_gate_up(lin, Lt, with_table(wu.w, up_gt), g_ids, R, K, F, Lt, act, false, raw, F, &msc, TL,
+                  [&](MoeGateUp& p) { p.staged = &gu_staged; p.bank = {0, E}; });
+      moe_gate_up(lin, Lt, up_copies, g_ids, R, K, F, Lt, act, false, raw, F, &msc, TL,
+                  [&](MoeGateUp& p) { p.q8_ready = true; p.staged = &gu_staged; p.bank = {E, M}; });
       const ExpertMat dn_copies = gather_copies(wd.w, pg, true, M, gathered, &planes);
       gather_copy_grouped(planes, idx, g_slot, M, 0);
       moe_act_rows(raw, F, F, act, g_ids, av, F, M, 0);
-      moe_bank_down_grouped(av, F, wd.w, dn_gt, g_ids, w, R, K, Lt, F, lout, Lt, false, &msc, TL, nullptr, 0,
-                            {BankRange{0, E, &dn_staged}, true}, false);
-      moe_bank_down(av, F, dn_copies, g_ids, w, R, K, Lt, F, lout, Lt, false, &msc, TL, nullptr, 0,
-                    {BankRange{E, M, &dn_staged}, true}, nullptr, true);
+      moe_down(av, F, with_table(wd.w, dn_gt), g_ids, w, R, K, Lt, F, lout, Lt, false, &msc, TL,
+               [&](MoeDown& p) { p.staged = &dn_staged; p.bank = {0, E}; p.defer_reduce = true; });
+      moe_down(av, F, dn_copies, g_ids, w, R, K, Lt, F, lout, Lt, false, &msc, TL,
+               [&](MoeDown& p) { p.q8_ready = true; p.staged = &dn_staged; p.bank = {E, M}; p.defer_reduce = true; });
       moe_sum_slots(msc.down_buf, w, R, K, Lt, lout, false, 0);
       for (const int id : down_i(g_ids, size_t(M))) {
         if (id >= E) ++copied;
@@ -2278,24 +2376,23 @@ void latent_case(const LatentCase& c) {
     int g = 0;
     if (run.ex == Experts::resident) g = moe_gate_up(lin, Lt, wu.w, idx, R, K, F, Lt, act, false, raw, F, &msc, TL);
     else if (run.round)  // the grouped dp4a GEMMs on the tables (GroupedMoe::dp4a)
-      g = moe_bank_gate_up_grouped(lin, Lt, wu.w, up_gt, idx, R, K, F, Lt, act, false, raw, F, &msc, TL);
+      g = moe_gate_up(lin, Lt, with_table(wu.w, up_gt), idx, R, K, F, Lt, act, false, raw, F, &msc, TL);
     else  // GroupedMoe::blocks: the group tables (moe_grouped_blocks_takes (MXFP4 too))
-      g = moe_bank_gate_up(lin, Lt, wu.w, idx, R, K, F, Lt, act, false, raw, F, &msc, TL, false, nullptr, BankRange{},
-                           nullptr, nullptr, &up_gt);
+      g = moe_gate_up(lin, Lt, with_table(wu.w, up_gt), idx, R, K, F, Lt, act, false, raw, F, &msc, TL);
     if (q8_down) swiglu_moe_q8(raw, F, F, M, msc, moe_q8_mins(wd.w), 0, FLYX_MOE_RELU2, kLimit);
     else moe_act_rows(raw, F, F, act, idx, av, F, M, 0);
     const float* a = q8_down ? nan_act : av;
     if (run.ex == Experts::resident)
-      moe_down(a, F, wd.w, idx, w, R, K, Lt, F, lout, Lt, false, &msc, TL, nullptr, g, nullptr, nullptr, NextNorm{},
-               q8_down);
+      moe_down(a, F, wd.w, idx, w, R, K, Lt, F, lout, Lt, false, &msc, TL,
+               [&](MoeDown& p) { p.q8_ready = q8_down; p.grouped = g; });
     else if (run.round)
-      moe_bank_down_grouped(a, F, wd.w, dn_gt, idx, w, R, K, Lt, F, lout, Lt, false, &msc, TL, nullptr, g,
-                            {BankRange{}, false}, q8_down);
+      moe_down(a, F, with_table(wd.w, dn_gt), idx, w, R, K, Lt, F, lout, Lt, false, &msc, TL,
+               [&](MoeDown& p) { p.q8_ready = q8_down; p.grouped = g; });
     else
-      moe_bank_down(a, F, wd.w, idx, w, R, K, Lt, F, lout, Lt, false, &msc, TL, nullptr, g, {BankRange{}, false},
-                    nullptr, false, &dn_gt);
+      moe_down(a, F, with_table(wd.w, dn_gt), idx, w, R, K, Lt, F, lout, Lt, false, &msc, TL,
+               [&](MoeDown& p) { p.grouped = g; });
   };
-  // The MLP beside the experts (regions/layers.cpp mlp_body: relu2_body): a body (x = mlp(x)) or normed
+  // The MLP beside the experts (regions/mlp.cpp mlp): a body (x = mlp(x)) or normed
   MlpBlock mlp_block;
   mlp_block.hidden = H;
   mlp_block.inter = I;
@@ -2319,7 +2416,7 @@ void latent_case(const LatentCase& c) {
     const bool fused = run.fused;
     // the MLP: normed rows into post_raw first (its branch), or a body's x = mlp(x) after latent_down
     auto mlp = [&](float* branch) {
-      region_mlp_body(xo, mlp_block, R, mh, proj, I, mact, I, TL, fused, branch);
+      region_mlp(xo, mlp_block, R, mh, proj, I, mact, I, TL, fused, branch);
       if (st) {
         st->mlp = down(branch ? branch : xo, size_t(R) * H);
         st->mlp_act = down(mact, size_t(R) * I);
@@ -2487,8 +2584,8 @@ void latent_case(const LatentCase& c) {
 
   // The tables (no per-expert addresses baked on the host): the grouped dp4a GEMMs take every round, the group tables
   // every pass (moe_grouped_blocks_takes (MXFP4 too)), the bits of the resident experts'
-  bool tables = moe_grouped_blocks_takes(wu.w, kRows, K, Lt, &msc, TL, true) &&
-                moe_grouped_blocks_takes(wd.w, kRows, K, F, &msc, TL, true);
+  bool tables = moe_grouped_blocks_takes(wu.w, kRows, K, &msc, true) &&
+                moe_grouped_blocks_takes(wd.w, kRows, K, &msc, true);
   for (const int R : {1, 4, 16})
     tables = tables && moe_grouped_dp4a_takes(wu.w, R, K, Lt, &msc, TL) &&
              moe_grouped_dp4a_takes(wd.w, R, K, F, &msc, TL);
@@ -2525,7 +2622,7 @@ void latent_case(const LatentCase& c) {
 }  // namespace
 
 // A latent MoE layer (latent experts, NemoChonk's: moe_layer's latent path) in the launchers moe_layer calls
-// (it runs on a whole Pass) and the MLP's region (mlp_body): the router (FLYX_ACT_F32, sigmoid gating, the bias on the
+// (it runs on a whole Pass) and the MLP's region (mlp): the router (FLYX_ACT_F32, sigmoid gating, the bias on the
 // scores or the logits) and latent_down on side rows (routed_from_side) or the block's normed rows; RELU2 experts
 // latent wide (MXFP4 up and down, in 8 bits) into their sum; latent_norm and latent_up added to x beside a squared-ReLU
 // MLP (Q8_0): both bodies (an HC layer's, x = mlp(x) + routed, the MLP after latent_down) or not (the MLP first into

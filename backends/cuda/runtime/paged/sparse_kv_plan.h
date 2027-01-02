@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace flyx::cuda::paged {
@@ -136,6 +137,30 @@ inline PageDrainBytes page_drain_bytes(int ring_entries, int wide_rows, size_t r
   d.scale = fp8 ? sparse_align(size_t(ring_entries) * size_t(wide_rows) * size_t(nkv) * sizeof(float)) : 0;
   return d;
 }
+
+// The whole mapped block: the head, then the drain of each layer added, in turn.
+struct PageGatherBlock {
+  struct Drain {
+    size_t k = 0, v = 0, ks = 0, vs = 0;  // ks, vs 0: a cache without scales
+  };
+  size_t max_misses = 0;
+  PageGatherLayout head;
+  std::vector<Drain> drains;
+  size_t bytes = 0;
+
+  PageGatherBlock() = default;
+  PageGatherBlock(size_t misses, size_t head_bytes_most)
+      : max_misses(misses), head(page_gather_layout_head(misses, head_bytes_most)), bytes(head.drains_at) {}
+  void add(const PageDrainBytes& d) {
+    const auto take = [this](size_t n) { return n ? std::exchange(bytes, bytes + n) : 0; };
+    Drain at;
+    at.k = take(d.kv);
+    at.v = take(d.kv);
+    at.ks = take(d.scale);
+    at.vs = take(d.scale);
+    drains.push_back(at);
+  }
+};
 
 // The VRAM tail ring SparseKvFetcher gives a pageable_staged layer: `slots` positions of K and of V (and scales).
 struct TailRingBytes {
@@ -262,7 +287,7 @@ inline QsaStageLayout qsa_stage_layout(int slots, size_t kv_bytes, size_t scale_
 
 // ---- A QSA layer's group and kept groups: the planner's spec -----------------------------------------
 // The selection a QSA attention block makes, as the planner describes it: KvIndexerSpec::grouped_indexer_of_budget of
-// the block's group and token budget (the model's manifest, models/qwen4exp/model_tree.cpp, and the step work model,
+// the block's group and token budget (the model's manifest, models/common/tree_steps.cpp, and the step work model,
 // core/plan/step_work.cpp, build it from the flyx_block fields bind copies into AttnBlock::group / budget).  The
 // backend's sink (kv_storage::qsa_sink == the spec's sparse_from_tokens), a packed store's exact window and a
 // checkpoint's window (keep * group == budget_tokens) and the staging's sizing read group and keep here, so they are

@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Kernel tests: DSpine (dspine.cu) as regions/layers.cpp's dspine_block runs it, its GEMMs between the kernels, against
+// Kernel tests: DSpine (dspine.cu) as dspine_block (regions/drafters.cpp) runs it, GEMMs between the kernels, against
 // ops/dspine/ref.h in float64 on the same bf16 weights: the bridge's write (the rows after it, their rms, their gate
 // projections, the rows before it), and the walk (each candidate's base score and its head row through the last
 // write, every sender's pick, the chain; the test's oracle tokens in its place).

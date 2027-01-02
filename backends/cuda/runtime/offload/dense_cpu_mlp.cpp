@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Pure-CPU dense Q4_K SwiGLU MLP execution (dense_cpu_mlp.h).
 // Built for baseline x86-64 (or any other CPU) with -ffp-contract=off on GCC/Clang (FLYX_COLD_Q8_SOURCES) so
-// situ_exact::situ matches CUDA __f*_rn 0-ULP; enters per-ISA SIMD kernels only through q4k_panel.h dispatch.
+// cold_situ_exact matches CUDA __f*_rn 0-ULP; enters per-ISA SIMD kernels only through q4k_panel.h dispatch.
 #include "backends/cuda/runtime/offload/dense_cpu_mlp.h"
 
 #include <algorithm>
@@ -11,8 +11,8 @@
 #include <stdexcept>
 #include <string>
 
-#include "backends/cuda/kernels/common/situ_exact.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
+#include "backends/cuda/runtime/offload/expert_store.h"
 #include "ops/dtype/ggml.h"
 
 namespace flyx::cuda {
@@ -203,7 +203,7 @@ void dense_cpu_mlp_run(const DenseCpuMlpLayer& layer, const float* x_norm, int l
     project(gu_stacked, 1, H, in_ptrs, in_t, rows, scratch.gu_out.data(), size_t(ld_gu), pool, resolved);
   }
 
-  // 3 & 4. Bit-exact binary32 SwiGLU (situ_exact::situ) + Q8CudaSB quantization per 256-wide super-block.
+  // 3 & 4. Bit-exact binary32 SwiGLU (cold_situ_exact) + Q8CudaSB quantization per 256-wide super-block.
   auto act_and_quant_sb = [&](int r, int sb0, int sb1) {
     const float* g_row = scratch.gu_out.data() + size_t(r) * size_t(ld_gu);
     const float* u_row = g_row + I;
@@ -212,9 +212,7 @@ void dense_cpu_mlp_run(const DenseCpuMlpLayer& layer, const float* x_norm, int l
     Q8CudaT8* t = side_by_side ? scratch.act_t + size_t(r / 8) * size_t(n_sb_i) : nullptr;
     for (int sb = sb0; sb < sb1; ++sb) {
       const int base = sb * 256;
-      for (int j = 0; j < 256; ++j) {
-        a_row[base + j] = situ_exact::situ(g_row[base + j], u_row[base + j], 0.f, 0.f);
-      }
+      cold_situ_exact(g_row + base, u_row + base, 256, 0.f, 0.f, a_row + base, q8_isa);
       quantize_q8_cuda(a_row + base, q_row + sb, 256, q8_isa);
       if (t) q4k_rows_transpose_row(q_row[sb], r % 8, t[sb]);
     }
@@ -272,21 +270,11 @@ Q4KPanelRates measure_dense_cpu_mlp_rates(int threads, CpuIsa limit, size_t stre
   }
   ColdPool pool(threads, 200);
   auto fill_q4k = [&](uint8_t* dst, int rows, int n_sb) {
-    const size_t rb = size_t(n_sb) * sizeof(ops::ggml::block_q4_K);
     const int tasks = std::min(rows, threads * 4);
     auto range = [&](int t) {
       const int r0 = int(size_t(rows) * size_t(t) / size_t(tasks));
       const int r1 = int(size_t(rows) * size_t(t + 1) / size_t(tasks));
-      for (int r = r0; r < r1; ++r) {
-        for (int sb = 0; sb < n_sb; ++sb) {
-          ops::ggml::block_q4_K b{};
-          b.data.data.d = uint16_t(0x2800u | ((r + sb) & 0x01FFu));
-          b.data.data.dmin = uint16_t(0x2400u | ((r * 3 + sb) & 0x01FFu));
-          std::memset(b.scales, 17, sizeof(b.scales));
-          std::memset(b.qs, 0x5a, sizeof(b.qs));
-          std::memcpy(dst + size_t(r) * rb + size_t(sb) * sizeof(b), &b, sizeof(b));
-        }
-      }
+      q4k_rows_to_time(dst, r0, r1, n_sb);
     };
     if (threads > 1 && tasks > 1) pool.run(tasks, range);
     else range(0);

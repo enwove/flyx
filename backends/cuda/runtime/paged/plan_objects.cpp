@@ -22,8 +22,8 @@ void check_placement(const flyx_res_object& fo, const PlanInput& plan, uint32_t 
   }
   const auto kind = static_cast<ObjectClass>(fo.kind);
   // Of a decode plan's objects only dense layer weights may be streamed: the decode rounds copy them into the dense
-  // decode ring a layer ahead and run without captured graphs (bind_weights.h decode_dense_*).  The head's weights do
-  // not go through that ring.
+  // decode ring ahead of their reads, between the segments of their graph (bind_weights.h decode_dense_*).  The head's
+  // weights do not go through that ring.
   if (plan.decodes() && (active_classes & object_class_bit(kind)) != 0 && fo.keep == FLYX_RES_KEEP_STREAMED &&
       kind != ObjectClass::dense_weights) {
     refuse_plan<std::invalid_argument>("decode plan marks active object '", name_of(fo),
@@ -109,7 +109,7 @@ PlanObjectIds register_plan_objects(const PlanInput& plan, std::vector<int> tabl
       d.release_host_on_move = release_host;
       d.planned_host_tier = tier;
       d.compute_target = int8_t(fo.compute_target);
-      d.bytes = size_t(fo.bytes);
+      d.logical_bytes = size_t(fo.bytes);
       d.va_bytes = size_t(std::max(fo.max_bytes, fo.bytes));
       tid = table->add_object(d);
     } else {

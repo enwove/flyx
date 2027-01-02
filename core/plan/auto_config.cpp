@@ -230,9 +230,9 @@ std::vector<SetupOption> load_setups(const SetupFacts& facts, std::span<const Pr
   const bool offered = facts.block_drafters_offered, twins = offered && facts.mtp_layer_offered;
   const auto add = [&](KvSetup kv, bool fallback, const std::string& why) {
     // With the block drafters, and where the MTP layer beside them is offered, its twin without it right after.
-    const auto drafted = [&](bool trees, bool needs_weights) {
-      out.push_back({{kv, trees}, fallback, needs_weights, offered, why});
-      if (twins) out.push_back({{kv, trees, true, false}, fallback, needs_weights, offered, why});
+    const auto drafted = [&](bool trees, bool trees_offered) {
+      out.push_back({{kv, trees}, fallback, trees_offered, offered, why});
+      if (twins) out.push_back({{kv, trees, true, false}, fallback, trees_offered, offered, why});
     };
     // A tree round reads its context exactly.
     if (facts.draft_trees && !kv.copy) drafted(true, trees_optional);
@@ -310,20 +310,24 @@ double SetupSearch::tokens(const Tried& t) const {
 }
 
 double SetupSearch::tokens_a_ms(const Tried& t) const {
-  const double ms = mean_ms(t.quote);
+  const SetupQuote& q = t.quote;
+  if (tokens_.with == 0) return q.start_rate > 0 && q.end_rate > 0 ? 2 / (1 / q.start_rate + 1 / q.end_rate) : 0;
+  const double ms = mean_ms(q);
   return ms > 0 ? tokens(t) / ms : 0;
 }
+
+bool SetupSearch::rated(const Tried& a, const Tried& b) const { return tokens_a_ms(a) > 0 && tokens_a_ms(b) > 0; }
 
 bool SetupSearch::beats(const Tried& later, const Tried& best) const {
   const double ctx = later.quote.ctx, held = best.quote.ctx;
   if (ctx > held * (1 + kLongerCtx)) return true;
   if (held > ctx * (1 + kLongerCtx)) return false;
   // A round of other drafters is no round of these: the one that gives more tokens a second, and where the block
-  // drafters' rounds were not measured, the one that drafts with them (kept where they cost the model nothing and it
-  // drafts nothing without them, or where the same caches do not load without them).
+  // drafters' rounds were neither measured nor rated, the one that drafts with them (kept where they cost the model
+  // nothing and it drafts nothing without them, or where the same caches do not load without them).
   const LoadSetup &l = options_[later.option].setup, &b = options_[best.option].setup;
   if (l.block_drafters != b.block_drafters || l.mtp_layer != b.mtp_layer)
-    return tokens_.with > 0 ? tokens_a_ms(later) > tokens_a_ms(best) * (1 + kFasterRound) : l.block_drafters;
+    return rated(later, best) ? tokens_a_ms(later) > tokens_a_ms(best) * (1 + kFasterRound) : l.block_drafters;
   // Past a setup that holds everything without the block drafters, the lossier caches are opened for their room alone:
   // one that leaves them out too is not taken for its rounds.
   if (!l.block_drafters && holds_all(best.quote)) return false;
@@ -357,11 +361,6 @@ SetupSearch::Tried SetupSearch::choose_twin(const Tried& with, Tried without) co
 bool SetupSearch::take(const SetupQuote& quote) {
   open_ = false;
   if (state_ == State::kReopening) return state_ = State::kChosen, true;
-  if (options_[at_].needs_weights && quote.start_off_gpu && !twin_) {
-    left_out_ = "draft trees left out: beside them part of the model is read over the link";
-    ++at_;
-    return false;
-  }
   // Beside the block drafters, the MTP layer: the same caches are quoted without it, its twin next.
   if (twin_next()) {
     twin_ = Tried{at_++, quote, ""};
@@ -380,25 +379,40 @@ bool SetupSearch::take(const SetupQuote& quote) {
   return settle(std::move(tried));
 }
 
+bool SetupSearch::chains_next() const {
+  if (at_ + 1 >= options_.size()) return false;
+  const LoadSetup &s = options_[at_].setup, &next = options_[at_ + 1].setup;
+  return next.block_drafters && !next.draft_trees && next.kv == s.kv;
+}
+
+SetupSearch::Tried SetupSearch::choose_trees(Tried trees, const Tried& chains) {
+  if (!holds_all(chains.quote) && !beats(chains, trees)) return trees;
+  const std::string cost = drafters_cost(trees.quote, chains.quote);
+  left_out_ = "draft trees left out: " +
+              (!cost.empty()              ? "with them " + cost
+               : holds_all(chains.quote) ? std::string("with them not all of the model and its context on the GPU")
+                                         : text("rounds of %.1f ms with chains against %.1f", mean_ms(chains.quote),
+                                                mean_ms(trees.quote)));
+  return chains;
+}
+
 bool SetupSearch::settle(Tried tried) {
-  const SetupOption& option = options_[tried.option];
-  const bool holds = holds_all(tried.quote);
-  // Draft trees nobody asked for that leave something off the GPU beside the block drafters: the same caches with
-  // them in chains are taken where those leave nothing.
-  if (drafted_ && option.drafters_offered && holds) {
-    const std::string cost = drafters_cost(drafted_->quote, tried.quote);
-    left_out_ = "draft trees left out: with them " +
-                (cost.empty() ? std::string("not all of the model and its context on the GPU") : cost);
-    drafted_.reset();
+  if (options_[tried.option].trees_offered && !holds_all(tried.quote) && chains_next()) {
+    trees_ = std::move(tried);
+    ++at_;
+    return false;
   }
+  return settle_drafters(trees_ ? choose_trees(*std::exchange(trees_, std::nullopt), tried) : std::move(tried));
+}
+
+bool SetupSearch::settle_drafters(Tried tried) {
+  const SetupOption& option = options_[tried.option];
   // Block drafters that leave anything off the GPU, or that stand beside the model's MTP layer: the same caches are
-  // quoted without them, the next of them (beside draft trees nobody asked for that leave something off the GPU, the
-  // same caches with them in chains first, and the better of the two is weighed against the caches without them).
-  if (option.drafters_offered && (!holds || tokens_.mtp_layer)) {
-    if (!drafted_ || beats(tried, *drafted_)) drafted_ = std::move(tried);
+  // quoted without them, the next of them.
+  if (option.drafters_offered && (!holds_all(tried.quote) || tokens_.mtp_layer)) {
+    drafted_ = std::move(tried);
     do ++at_;
-    while (at_ < options_.size() && options_[at_].drafters_offered &&
-           (holds || options_[at_].needs_weights || !option.needs_weights));
+    while (at_ < options_.size() && options_[at_].drafters_offered);
     return false;
   }
   // The block drafters held everything and were weighed by their rounds: a lossier setup holds them no better.
@@ -430,10 +444,16 @@ void SetupSearch::enter(Tried tried) {
     const bool shorter = drafted_->quote.ctx * (1 + kLongerCtx) < tried.quote.ctx;
     // Beside the model's MTP layer, the rounds they would draft in are no plain decoding's: theirs, measured, decide.
     const bool only_adds = cost.empty() && !tokens_.mtp_layer;
-    const bool pays = !shorter && tokens_.with > 0 && tokens_a_ms(*drafted_) > tokens_a_ms(tried) * (1 + kFasterRound);
+    const bool both_rated = rated(*drafted_, tried);
+    const bool pays =
+        !shorter && both_rated && tokens_a_ms(*drafted_) > tokens_a_ms(tried) * (1 + kFasterRound);
     const std::string what = cost.empty() ? std::string("they cost the model nothing") : "with them " + cost;
-    const std::string rates = text(", %.2f tokens a round in %.1f ms against %.2f in %.1f", tokens(*drafted_),
-                                   mean_ms(drafted_->quote), tokens(tried), mean_ms(tried.quote));
+    const std::string rates =
+        !both_rated         ? std::string(", their rounds not measured on the model")
+        : tokens_.with > 0 ? text(", %.2f tokens a round in %.1f ms against %.2f in %.1f", tokens(*drafted_),
+                                  mean_ms(drafted_->quote), tokens(tried), mean_ms(tried.quote))
+                           : text(", %.0f tokens/s against %.0f by the acceptance a session starts from",
+                                  1000 * tokens_a_ms(*drafted_), 1000 * tokens_a_ms(tried));
     if (only_adds) {
       tried = *drafted_;
     } else if (pays) {
@@ -441,8 +461,7 @@ void SetupSearch::enter(Tried tried) {
       tried = *drafted_;
       tried.drafters = tried.drafters.empty() ? why : tried.drafters + ", " + why;
     } else {
-      tried.drafters = "block drafters left out: " + what +
-                       (tokens_.with > 0 ? rates : std::string(", their rounds not measured on the model"));
+      tried.drafters = "block drafters left out: " + what + rates;
     }
     drafted_.reset();
   }
@@ -472,9 +491,13 @@ void SetupSearch::refuse(Refusal kind, std::string why) {
     settle(*std::exchange(twin_, std::nullopt));
     return;
   }
-  // The same caches without the block drafters do not load: the setup with them stands (draft trees, where their
-  // chains with the block drafters do not load, are weighed against the same caches without them next), and where it
-  // holds everything and is the best so far, the search stops there as settle() stops it: next() opens it again.
+  // The same caches with chains do not load, in any of their setups: the draft trees stand.
+  if (trees_ && (kind == Refusal::kFormat || !chains_next())) {
+    settle_drafters(*std::exchange(trees_, std::nullopt));
+    return;
+  }
+  // The same caches without the block drafters do not load: the setup with them stands, and where it holds everything
+  // and is the best so far, the search stops there as settle() stops it: next() opens it again.
   if (!options_[at_].drafters_offered && drafted_) {
     keep_drafted();
     if (best_ + 1 == quoted_.size() && holds_all(quoted_.back().quote)) {

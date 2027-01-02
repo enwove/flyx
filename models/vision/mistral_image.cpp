@@ -8,6 +8,8 @@
 #include <cfloat>
 #include <cmath>
 
+#include "models/vision/patches.h"
+
 namespace flyx::models::vision {
 namespace {
 
@@ -220,43 +222,25 @@ MistralGrid MistralVisionAdapter::grid(int w, int h, int max_tokens_budget) cons
 
 bool MistralVisionAdapter::preprocess(const interfaces::RgbImage& img, int max_tokens_budget,
                                       interfaces::PreparedMedia* out, std::string* err) const {
-  *out = {};
-  if (img.width <= 0 || img.height <= 0 || img.rgb.size() / 3 < size_t(img.width) * size_t(img.height)) {
-    if (err) *err = "invalid RGB image buffer";
-    return false;
-  }
+  if (!begin_image(img, out, err)) return false;
   const int P = p_.patch_size, M = p_.merge_size, tile = P * M;
   const MistralGrid g = grid(img.width, img.height, max_tokens_budget);
   const int dw = g.cols * tile, dh = g.rows * tile;
   const std::vector<float> pixels = resize_area_rgb(img.rgb.data(), img.width, img.height, dw, dh);
 
-  const int n_embeds = g.rows * g.cols;
-  const int patch_dim = kChannels * P * P;
-  out->n_embeds = n_embeds;
-  out->n_patches = n_embeds * M * M;
-  out->patch_dim = patch_dim;
-  out->patches.resize(size_t(out->n_patches) * size_t(patch_dim));
   // mistral_common's normalize in float32: v / 255, minus the mean, divided by the std (not times its inverse).
-  float* dst = out->patches.data();
-  for (int by = 0; by < g.rows; ++by)
-    for (int bx = 0; bx < g.cols; ++bx)
-      for (int my = 0; my < M; ++my)
-        for (int mx = 0; mx < M; ++mx, dst += patch_dim) {
-          const int y0 = (by * M + my) * P, x0 = (bx * M + mx) * P;
-          for (int c = 0; c < kChannels; ++c)
-            for (int ky = 0; ky < P; ++ky) {
-              const float* src = pixels.data() + (size_t(y0 + ky) * size_t(dw) + size_t(x0)) * kChannels + size_t(c);
-              float* d = dst + (size_t(c) * P + size_t(ky)) * P;
-              for (int kx = 0; kx < P; ++kx) {
-                const float v = src[size_t(kx) * kChannels] / 255.f;
-                d[kx] = (v - p_.mean[size_t(c)]) / p_.std[size_t(c)];
-              }
-            }
-        }
-  out->grid_thw = {1, g.rows * M, g.cols * M};
-  out->cu_seqlens = {0, out->n_patches};
+  write_patches({.rows = g.rows, .cols = g.cols, .merge = M, .patch = P}, out,
+                [&](int y, int x, float* red, float* green, float* blue) {
+                  const float* src = pixels.data() + (size_t(y) * size_t(dw) + size_t(x)) * kChannels;
+                  float* const planes[kChannels] = {red, green, blue};
+                  for (int px = 0; px < P; ++px)
+                    for (int c = 0; c < kChannels; ++c) {
+                      const float v = *src++ / 255.f;
+                      planes[c][px] = (v - p_.mean[size_t(c)]) / p_.std[size_t(c)];
+                    }
+                });
   out->tokens.reserve(size_t(g.rows) * size_t(g.cols + 1));
-  out->embed_offsets.reserve(size_t(n_embeds));
+  out->embed_offsets.reserve(size_t(out->n_embeds));
   for (int r = 0; r < g.rows; ++r) {
     for (int c = 0; c < g.cols; ++c) {
       out->embed_offsets.push_back(int32_t(out->tokens.size()));

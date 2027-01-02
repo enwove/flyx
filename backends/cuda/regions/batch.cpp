@@ -9,6 +9,8 @@
 // convolutions stage directly into their slice of the shared presplit buffer before one batched output GEMM (same bits
 // as the generic path, Gate 2).  A model's stack of a shared round (SharedStack, regions/layers.h) takes its own
 // nodes on every row: regions/batch_rel.cpp, regions/batch_hc.cpp.
+#include <optional>
+
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
@@ -39,9 +41,9 @@ void abreast(const BatchPass& bp, size_t n, bool beside, const std::function<voi
     const cudaStream_t own = j == 0 ? st : B.seq_sides[j - 1].st;
     if (j > 0) CK(cudaStreamWaitEvent(own, B.seq_sides[0].fork, 0));
     each(j, own);
-    if (j > 0) CK(cudaEventRecord(B.seq_sides[j - 1].join, own));
+    if (j > 0) end_side(B.seq_sides[j - 1]);
   }
-  for (size_t j = 1; j < n; ++j) CK(cudaStreamWaitEvent(st, B.seq_sides[j - 1].join, 0));
+  for (size_t j = 1; j < n; ++j) join_side(B.seq_sides[j - 1], st);
 }
 
 bool gdn_rounds_fit(const BatchPass& bp, const GdnBlock& g) {
@@ -97,20 +99,6 @@ void own_node(const Pass& ps, size_t k, cudaStream_t st) {
 
 namespace {
 
-// A Launch whose scratch points at a row-offset slice of base.scratch when enabled (non-copyable so L.scratch never dangles).
-struct SlicedLaunch {
-  Scratch sc;
-  Launch L;
-  SlicedLaunch(const Launch& base, bool enable, int row_offset, int K, bool q8) : L(base) {
-    if (enable) {
-      sc = slice_scratch(*base.scratch, row_offset, K, q8);
-      L.scratch = &sc;
-    }
-  }
-  SlicedLaunch(const SlicedLaunch&) = delete;
-  SlicedLaunch& operator=(const SlicedLaunch&) = delete;
-};
-
 // Each sequence's rows' tokens (its anchor and its drafts), which each sequence launches itself ahead of the
 // embedding of every row.
 void row_tokens(const BatchPass& bp) {
@@ -125,51 +113,33 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
   const bool fused_mixer = fused;  // adapters beside the generic producers, the mixer gdn_round's (gdn_layer)
   if (g.lora) fused = false;
   const RowView& v = bp.v;
-  const GdnDims gd = g.gd;
-  const int H = g.hidden, R = bp.rows, C = gd.C(), vd = g.v_width();
-  const int ldu = bp.seq[0].s->m->need.lora;
-  if (g.lora.in_rank > 0) {  // the producer's float32 rows (beside a fused one's staged ones) for the adapters (gdn_layer)
-    norm_project_adapted(v, R, g.norm, g.w_in, g.n_in(), H, fused_mixer, g.lora, ldu);
-    const int out[4] = {C, vd, gd.nv, gd.nv};
-    lora_in_end(v, g.lora, 4, out, v.b.h, H, H, R, ldu, v.L);
-  } else {
-    norm_and_project(v, R, g.norm, g.w_in, g.n_in(), H, fused_mixer);
-  }
+  const int R = bp.rows;
+  gdn_in_project(v, g, R, fused_mixer);
   if (fused_mixer && gdn_rounds_fit(bp, g)) {
     for (size_t i = 0; i < bp.seq.size(); ++i) gdn_seq(bp, i, g, true, v.L);
-    if (g.lora.out_rank > 0) lora_begin(v, g.lora.down_out(), g.lora.out_rank, v.b.act, vd, vd, R, ldu, v.L);
-    gemm_presplit(g.w_out, H, vd, v.b.x, H, R, true, lora_base_launch(v.L, g.lora.out_rank, R));
-    if (g.lora.out_rank > 0) lora_out_end(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
-    return;
+    return last_linear(v, gdn_last(v, g), R, true, v.b.x, true, v.L);
   }
   // each sequence's convolution and recurrence, as in a round of its own
   for (size_t i = 0; i < bp.seq.size(); ++i) gdn_seq(bp, i, g, false, v.L, fused_mixer);
   gdn_out_project(v, g, R, fused);
-  if (g.lora.out_rank > 0) lora_out(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
 }
 
-void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused, ResState* res, const Block* next_block,
-               bool next_fused, bool next_streamed) {
+// all: the round as one pass over every row (run_batch).
+void attn_rows(const BatchPass& bp, const Pass& all, const AttnBlock& a, bool fused) {
   const RowView& v = bp.v;
   const int H = a.hidden, R = bp.rows, nh = a.nh, hd = a.hd, w = nh * hd;
-  const flyx_bmodel* m = bp.seq[0].s->m;
-  const int ldu = m->need.lora;
-  if (fused && res && res->normed == &a && !a.lora && !a.body_only)
+  if (fused && all.res->normed == &a && !a.lora && !a.body_only)
     gemm_presplit(a.w_in, a.n_in(), H, v.b.proj, v.ld_proj, R, false, v.L);
   else
-    attn_in_project(v, a, R, ldu, fused);
-  if (res) res->clear_staged();
+    attn_in_project(v, a, R, fused);
+  all.res->clear_staged();
   bool any_reads_copy = false;
   for (const Pass& ps : bp.seq)
     if (ps.reads_copy(ps.s->kv[size_t(a.kv)])) {
       any_reads_copy = true;
       break;
     }
-  const bool split_q8 = fused && !any_reads_copy && a.w_out.q8_inputs() && hd % 32 == 0 &&
-                        can_stage_lin(a.w_out, w, R, v.L);
-  const bool split =
-      (fused && !a.w_out.q8_inputs() && (!a.lora || (!any_reads_copy && can_stage_lin(a.w_out, w, R, v.L)))) ||
-      split_q8;
+  const auto [split, split_q8] = attn_round_out_rows(a, R, v.L, fused, any_reads_copy);
   for (size_t i = 0; i < bp.seq.size(); ++i) {  // rotary, the K/V append and attention: each sequence's own
     const Pass& ps = bp.seq[i];
     const float* proj = v.b.proj + size_t(bp.first[i]) * v.ld_proj;
@@ -179,41 +149,7 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused, ResState* re
     const SlicedLaunch seq(v.L, split, bp.first[i], w, split_q8);
     attn_round_seq(ps, a, proj, v.ld_proj, q, out, v.b.part, seq.L, split_q8, also);
   }
-  if (fused && res && v.L.scratch && a.post_norm.w && !a.lora && !a.body_only && next_block && next_fused &&
-      !next_streamed && !(v.L.round_rows && R > FLYX_MAX_ROWS)) {
-    const MlpBlock* nf = std::get_if<MlpBlock>(next_block);
-    if (!nf) {
-      const auto* nm = std::get_if<MoeBlock>(next_block);
-      if (nm && !nm->body_only && !nm->post_conv && !nm->res_query && nm->loop_rank == 0 && !nm->lora && nm->mlp >= 0 &&
-          (!paged::has_paged_weights(m) || paged::is_paged_block_dense_resident(m, nm->mlp))) {
-        const auto& sm = block<MlpBlock>(m, nm->mlp);
-        if (sm.hidden % 64 == 0 && sm.inter % 64 == 0) nf = &sm;
-      }
-    }
-    if (nf && !nf->body_only && !nf->lora && !nf->paged_cpu_mlp && nf->hidden == H && nf->norm.w &&
-        !(nf->w_gu.q8_inputs() && !sandwich_q8_takes(H, 0, 0))) {
-      const bool next_q8 = nf->w_gu.q8_inputs();
-      const bool next_hi = lin_hi_only(nf->w_gu);
-      if (split) gemm_presplit(a.w_out, H, w, v.b.h, H, R, false, v.L, a.o_b);
-      else gemm(v.b.act, w, a.w_out, H, w, v.b.h, H, R, false, v.L, a.o_b);
-      norm_add_rmsnorm_split(v.b.x, H, v.b.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr,
-                             nf->norm.w, nf->norm.offset, nf->norm.eps, R, H, v.L, next_q8, nullptr, next_hi);
-      res->x_staged = true;
-      res->x_staged_q8 = next_q8;
-      res->x_staged_moe_q8 = false;
-      return;
-    }
-  }
-  attn_out_project(v, a, R, ldu, split);
-}
-
-// The head's logits of every row.
-void head_logits_rows(const BatchPass& bp, const HeadBlock& h) {
-  const RowView& v = bp.v;
-  flyx_bmodel* m = bp.seq[0].s->m;
-  head_logits(h, v, 0, bp.rows, false, m->opt.fusion);
-  if (h.softcap > 0.f || h.logit_scale != 1.f)
-    softcap_rows(v.logits, h.vocab, h.vocab, bp.rows, h.softcap, v.L.st, h.logit_scale);
+  attn_out_project(all, a, R, split, fused);
 }
 
 // Each sequence's penalties and choice among its rows of those logits, which each sequence launches itself: side by
@@ -266,11 +202,8 @@ void mtp_draft_rows(const BatchPass& bp, const MtpBlock& b, const std::vector<si
     for (int j = 0; j < A; ++j) {
       flyx_seq* s = bp.seq[active[size_t(j)]].s;
       auto& sd = s->drafter.step;
-      float* hj = v.b.h + size_t(j) * H;
-      if (E.blk.data) embed_blocks(sd.mtok + i, E.blk, H, hj, 1, st);
-      mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : sd.mg, s->ring, nullptr, 0, sd.mtok + i, E.table, hj,
-                 b.norm_emb.w, b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, 1,
-                 v.b.mcat + size_t(j) * 2 * H, st);
+      draft_pairs(s, E, sd.mtok + i, i == 0 ? nullptr : sd.mg, b.norm_emb, b.norm_hidden, H, 1, 1,
+                  v.b.h + size_t(j) * H, v.b.mcat + size_t(j) * 2 * H, st);
     }
     gemm(v.b.mcat, 2 * H, b.fc, H, 2 * H, v.b.mx, H, A, false, L);
     norm_project(v.b.mx, v.b.h, v.b.proj, v.ld_proj, A, a.norm, a.w_in, a.n_in(), H, L, fused);
@@ -288,32 +221,21 @@ void mtp_draft_rows(const BatchPass& bp, const MtpBlock& b, const std::vector<si
     }
     if (split_o) gemm_presplit(a.w_out, H, q_w, v.b.mx, H, A, true, L);
     else gemm(v.b.act, q_w, a.w_out, H, q_w, v.b.mx, H, A, true, L);
-    mlp_body(v.b.mx, f, A, v.b.h, v.b.proj, v.ld_proj, v.b.act, v.ld_act, L, fused);
+    RowView step = v;
+    step.b.x = v.b.mx;
+    mlp(step, f, A, fused);
     rmsnorm(v.b.mx, H, b.norm.w, b.norm.offset, b.norm.eps, v.b.h, H, A, H, st);
-    if (A >= 2) {
-      // Read the 1-bit or full draft head once across all A active sequences while keeping rough scores bit-identical
-      // to 1-row solo mtp_draft() (exact_1row = true).
-      draft_head_pick(head, v.b.h, A, K, v.b.mcand, v.b.mval, pick_scratch(bp.seq[active[0]].s, v.logits), L, true);
-      for (int j = 0; j < A; ++j) {
-        const Pass& ps = bp.seq[active[size_t(j)]];
-        flyx_seq* s = ps.s;
-        auto& sd = s->drafter.step;
-        if (i + 1 < ps.p->nodes[0].arg0)
-          CK(cudaMemcpyAsync(sd.mg, v.b.h + size_t(j) * H, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
-        // each sequence's own sampling and position
-        mtp_choose(s->P, s->G, s->reply.count, v.b.mcand + size_t(j) * K, v.b.mval + size_t(j) * K, K, head.vocab, i,
-                   sd.mtok, st);
-        mtp_oracle(s->P, s->oracle, i, sd.mtok, st);
-      }
-    } else {
-      const Pass& ps = bp.seq[active[0]];
+    // Read the 1-bit or full draft head once across all A active sequences while keeping rough scores bit-identical
+    // to 1-row solo mtp_draft() (exact_1row = true).
+    draft_head_pick(head, v.b.h, A, K, v.b.mcand, v.b.mval, pick_scratch(bp.seq[active[0]].s, v.logits), L, true);
+    for (int j = 0; j < A; ++j) {
+      const Pass& ps = bp.seq[active[size_t(j)]];
       flyx_seq* s = ps.s;
-      auto& sd = s->drafter.step;
       if (i + 1 < ps.p->nodes[0].arg0)
-        CK(cudaMemcpyAsync(sd.mg, v.b.h, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
-      draft_head_pick(head, v.b.h, 1, K, sd.mcand, sd.mval, s, L);
-      mtp_choose(s->P, s->G, s->reply.count, sd.mcand, sd.mval, K, head.vocab, i, sd.mtok, st);
-      mtp_oracle(s->P, s->oracle, i, sd.mtok, st);
+        CK(cudaMemcpyAsync(s->drafter.step.mg, v.b.h + size_t(j) * H, size_t(H) * sizeof(float),
+                           cudaMemcpyDeviceToDevice, st));
+      // each sequence's own sampling and position
+      choose_draft(s, v.b.mcand + size_t(j) * K, v.b.mval + size_t(j) * K, K, head.vocab, i, st);
     }
   }
   for (size_t idx : members) {
@@ -332,8 +254,7 @@ void draft_block_rows(const BatchPass& bp, const DFlashBlock& b, const std::vect
   const BatchDFlash& df = m->batch->dflash;
   const auto& E = block<EmbedBlock>(m, b.embed);
   const auto& head = block<HeadBlock>(m, b.head);
-  const int B = b.block, H = b.hidden, nh = b.nh, nkv = b.nkv, hd = b.hd, I = b.inter;
-  const int Tp = b.conv_taps, G = H / b.conv_group, TG = Tp * G, nqkv = (nh + 2 * nkv) * hd;
+  const int B = b.block, H = b.hidden;
   const size_t max_group = static_cast<size_t>(FLYX_MAX_ROWS / B);
   cudaStream_t st = v.L.st;
   const Launch& L = v.L;
@@ -366,125 +287,27 @@ void draft_block_rows(const BatchPass& bp, const DFlashBlock& b, const std::vect
         total_nr += nr;
       }
     }
-    const bool sel_presplit = fused && b.layers() > 0 && n_batched >= 2 && can_stage_lin(b.sel_hid, H, total_nr, L);
+    const bool sel_presplit = fused && n_batched >= 2 && can_stage_lin(b.sel_hid, H, total_nr, L);
     for (size_t g = 0; g < n; ++g) {
       flyx_seq* s = bp.seq[members[off + g]].s;
       build_rows(s->P, nullptr, b.mask_token, df.dtok + g * B, B, st);
     }
     embed_block_rows(E, df.dtok, df.dh, df.dx, H, R, st, b.embed_raw);
-    bool final_norm_done = false;
-    auto conv_in = [&](const float* base_w, const Lin& next_w) {
-      const bool staged = fused && can_stage_lin(next_w, H, R, L);
-      if (staged) {
-        const bool q8 = next_w.q8_inputs(), hi = lin_hi_only(next_w);
-        for (size_t g = 0; g < n; ++g) {
-          const SlicedLaunch seq(L, true, int(g * B), H, q8);
-          grouped_conv_split(df.dh + g * B * H, H, df.ddelta + g * B * 2 * TG, 2 * TG, base_w, H, Tp, b.conv_group, B,
-                             seq.L, q8, hi);
-        }
-      } else {
-        for (size_t g = 0; g < n; ++g)
-          grouped_conv(df.dh + g * B * H, H, df.ddelta + g * B * 2 * TG, 2 * TG, base_w, H, Tp, b.conv_group,
-                       df.dhc + g * B * H, H, B, false, st);
-      }
-      return staged;
-    };
-    auto conv_add_norm = [&](const float* base_w, const Norm& norm, const Lin& next_w) {
-      const bool stage = can_stage_lin(next_w, H, R, L);
-      const bool q8 = next_w.q8_inputs(), hi = lin_hi_only(next_w);
-      for (size_t g = 0; g < n; ++g) {
-        const SlicedLaunch seq(L, stage, int(g * B), H, q8);
-        grouped_conv_add_rmsnorm(df.dtmp + g * B * H, H, df.ddelta + g * B * 2 * TG + TG, 2 * TG, base_w, H, Tp,
-                                 b.conv_group, df.dx + g * B * H, H, B, norm.w, norm.offset, norm.eps, 0, B,
-                                 df.dh + g * B * H, H, seq.L, stage, q8, hi);
-      }
-      return stage;
-    };
-    for (int j = 0; j < b.layers(); ++j) {
-      const auto& l = block<DFlashLayer>(m, b.first_layer + j);
-      const bool norm_ready = fused && j > 0;
-      if (fused && can_stage_lin(l.attn_proj, H, R, L)) {
-        if (!norm_ready)
-          rmsnorm_split(df.dx, H, l.norm.w, l.norm.offset, l.norm.eps, R, H, L, l.attn_proj.q8_inputs(), df.dh,
-                        lin_hi_only(l.attn_proj));
-        gemm_presplit(l.attn_proj, 2 * TG, H, df.ddelta, 2 * TG, R, false, L);
-      } else {
-        if (!norm_ready) rmsnorm(df.dx, H, l.norm.w, l.norm.offset, l.norm.eps, df.dh, H, R, H, st);
-        gemm(df.dh, H, l.attn_proj, 2 * TG, H, df.ddelta, 2 * TG, R, false, L);
-      }
-      if (conv_in(l.attn_base, l.w_qkv)) gemm_presplit(l.w_qkv, nqkv, H, df.dproj, df.ld_dproj, R, false, L);
-      else gemm(df.dhc, H, l.w_qkv, nqkv, H, df.dproj, df.ld_dproj, R, false, L);
-      const bool split_o_q8 = fused && l.w_o.q8_inputs() && hd % 32 == 0 && can_stage_lin(l.w_o, nh * hd, R, L);
-      const bool split_o = (fused && !l.w_o.q8_inputs() && (nh * hd) % 64 == 0) || split_o_q8;
-      for (size_t g = 0; g < n; ++g) {
-        flyx_seq* s = bp.seq[members[off + g]].s;
-        const KvBuf& kv = s->kv[size_t(b.kv)];
-        const KvRef kvr = kv.draft_ref(j);
-        float* q_g = df.dq + g * B * nh * hd;
-        attn_prep(df.dproj + g * B * df.ld_dproj, df.ld_dproj, 0, nh * hd, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w,
-                  l.q_norm.offset, l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, q_g, kvr, st,
-                  0, nullptr, 0, MRoPE{}, nullptr, nullptr, 0.f, nullptr, &L);
-        const SlicedLaunch seq(L, split_o, int(g * B), nh * hd, split_o_q8);
-        attention(q_g, kvr, nh, nkv, hd, B, b.causal, b.causal ? 0 : B, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0,
-                  split_o ? nullptr : df.dact + g * B * df.ld_dact, df.ld_dact, v.b.part, kRoundSplits, seq.L, 0,
-                  b.window, nullptr, nullptr, FlashForms{}, split_o_q8);
-      }
-      if (split_o) gemm_presplit(l.w_o, H, nh * hd, df.dtmp, H, R, false, L);
-      else gemm(df.dact, df.ld_dact, l.w_o, H, nh * hd, df.dtmp, H, R, false, L);
-      if (fused) {
-        if (conv_add_norm(l.attn_base + size_t(Tp) * H, l.post_norm, l.mlp_proj))
-          gemm_presplit(l.mlp_proj, 2 * TG, H, df.ddelta, 2 * TG, R, false, L);
-        else gemm(df.dh, H, l.mlp_proj, 2 * TG, H, df.ddelta, 2 * TG, R, false, L);
-      } else {
-        for (size_t g = 0; g < n; ++g)
-          grouped_conv(df.dtmp + g * B * H, H, df.ddelta + g * B * 2 * TG + TG, 2 * TG, l.attn_base + size_t(Tp) * H, H,
-                       Tp, b.conv_group, df.dx + g * B * H, H, B, true, st);
-        rmsnorm(df.dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, df.dh, H, R, H, st);
-        gemm(df.dh, H, l.mlp_proj, 2 * TG, H, df.ddelta, 2 * TG, R, false, L);
-      }
-      const bool gu_staged = conv_in(l.mlp_base, l.w_gu);
-      if (fused) {  // (mlp_glu_down: the GLU in the gate|up GEMM's epilogue where it takes the rows)
-        mlp_glu_down(gu_staged ? nullptr : df.dhc, H, l.w_gu, l.w_down, H, I, df.dproj, df.ld_dproj, df.dtmp, H, R,
-                     false, FLYX_MOE_SWIGLU, false, L);
-      } else {
-        gemm(df.dhc, H, l.w_gu, 2 * I, H, df.dproj, df.ld_dproj, R, false, L);
-        swiglu(df.dproj, df.ld_dproj, I, df.dact, df.ld_dact, R, st);
-        gemm(df.dact, df.ld_dact, l.w_down, H, I, df.dtmp, H, R, false, L);
-      }
-      if (fused && j + 1 < b.layers()) {
-        const auto& nl = block<DFlashLayer>(m, b.first_layer + j + 1);
-        conv_add_norm(l.mlp_base + size_t(Tp) * H, nl.norm, nl.attn_proj);
-      } else if (fused) {
-        final_norm_done = true;
-        const bool sel_q8 = sel_presplit && b.sel_hid.q8_inputs();
-        const bool sel_hi = sel_presplit && lin_hi_only(b.sel_hid);
-        for (size_t g = 0; g < n; ++g) {
-          const Pass& ps = bp.seq[members[off + g]];
-          const int nr = std::min(ps.p->nodes[0].arg0, B - 1);
-          const int bi = n_batched >= 2 ? batch_idx[g] : -1;
-          float* norm_dst = bi >= 0 ? df.dh + size_t(batch_off[bi]) * H : ps.s->drafter.block.dflash.dh;
-          const bool stage_sel = bi >= 0 && sel_presplit;
-          const SlicedLaunch seq(L, stage_sel, stage_sel ? batch_off[bi] : 0, H, sel_q8);
-          grouped_conv_add_rmsnorm(df.dtmp + g * B * H, H, df.ddelta + g * B * 2 * TG + TG, 2 * TG,
-                                   l.mlp_base + size_t(Tp) * H, H, Tp, b.conv_group, df.dx + g * B * H, H, B, b.norm.w,
-                                   b.norm.offset, b.norm.eps, 1, nr, norm_dst, H, seq.L, stage_sel, sel_q8, sel_hi);
-        }
-      } else {
-        for (size_t g = 0; g < n; ++g)
-          grouped_conv(df.dtmp + g * B * H, H, df.ddelta + g * B * 2 * TG + TG, 2 * TG, l.mlp_base + size_t(Tp) * H, H,
-                       Tp, b.conv_group, df.dx + g * B * H, H, B, true, st);
-      }
+    // The norm after the layers: a batched sequence's rows beside the others', the rest in the sequence's own.
+    flyx_seq* seq[FLYX_MAX_ROWS];
+    DraftNorm drafts[FLYX_MAX_ROWS];
+    std::optional<SlicedLaunch> stage[FLYX_MAX_ROWS];
+    for (size_t g = 0; g < n; ++g) {
+      const Pass& ps = bp.seq[members[off + g]];
+      const int bi = n_batched >= 2 ? batch_idx[g] : -1;
+      seq[g] = ps.s;
+      if (bi >= 0 && sel_presplit) stage[g].emplace(L, true, batch_off[bi], H, b.sel_hid.q8_inputs());
+      drafts[g] = {b.draft_from, std::min(ps.p->nodes[0].arg0, B - 1),
+                   bi >= 0 ? df.dh + size_t(batch_off[bi]) * H : ps.s->drafter.block.dflash.dh,
+                   stage[g] ? &stage[g]->L : nullptr};
     }
+    for (int j = 0; j < b.layers(); ++j) block_layer({{seq, n}, B, df, v.b.part}, b, j, L, fused, {drafts, n});
     if (n_batched >= 2) {
-      if (!final_norm_done) {
-        for (size_t bi = 0; bi < n_batched; ++bi) {
-          const size_t g = batched[bi];
-          const Pass& ps = bp.seq[members[off + g]];
-          const int nr = std::min(ps.p->nodes[0].arg0, B - 1);
-          rmsnorm(df.dx + (g * B + 1) * H, H, b.norm.w, b.norm.offset, b.norm.eps, df.dh + size_t(batch_off[bi]) * H, H,
-                  nr, H, st);
-        }
-      }
       if (sel_presplit) gemm_presplit(b.sel_hid, b.sel_rank, H, df.hid, b.sel_rank, total_nr, false, L);
       draft_head_pick(head, df.dh, total_nr, b.sel_topk, df.cand, df.unary,
                       pick_scratch(bp.seq[members[off]].s, v.logits), L);
@@ -507,8 +330,6 @@ void draft_block_rows(const BatchPass& bp, const DFlashBlock& b, const std::vect
       const int width = ps.p->nodes[0].arg0;
       const int nr = std::min(width, B - 1);
       float* own_dh = s->drafter.block.dflash.dh;
-      if (!final_norm_done)
-        rmsnorm(df.dx + (g * B + 1) * H, H, b.norm.w, b.norm.offset, b.norm.eps, own_dh, H, nr, H, st);
       draft_head_pick(head, own_dh, nr, b.sel_topk, s->cand, s->unary, s, L);
       gemm(own_dh, H, b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, L);
       selector_walk(s->P, s->cand, s->unary, b.sel_topk, s->hid, b.sel_rank, b.sel_pred, b.sel_succ, width, s->oracle,
@@ -594,8 +415,7 @@ bool batch_takes(const flyx_plan* p, bool check_residency) {
       // CPU/hybrid/pageable cold paths.
       if (e->body_only || e->post_conv || e->sconv >= 0 || e->res_query || e->loop_rank > 0) return false;
       if (check_residency && (e->paged_any_cpu_compute || e->paged_any_pageable_cold)) return false;
-    } else if (!std::holds_alternative<EmbedBlock>(*b) && !std::holds_alternative<PerLayerInputBlock>(*b) &&
-               !std::holds_alternative<HeadBlock>(*b)) {
+    } else if (!is_a<EmbedBlock, PerLayerInputBlock, HeadBlock>(b)) {
       return false;
     }
   }
@@ -661,7 +481,6 @@ DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
   shared.draft();
   // The target's nodes: the first sequence's plan names them (launch_batch checked the others run the same).
   const flyx_plan* p0 = bp.seq[0].p;
-  const flyx_bmodel* bm = bp.seq[0].s->m;
   const size_t t0 = target_start(p0);
   ResState res_state{};
   for (size_t k = t0; k < p0->nodes.size(); ++k) {
@@ -670,7 +489,7 @@ DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
     const bool fused = !generic_impl(p0->impl[k]);
     // The rows' pass runs the rows' nodes (rows_node), the other nodes come after it.  The embedding's and the
     // head's are each sequence's own launches around the rows': its rows' tokens before, its choice after.
-    if (const auto* e = n.kind == FLYX_NODE_RUN ? std::get_if<EmbedBlock>(b) : nullptr) {
+    if (const auto* e = std::get_if<EmbedBlock>(p0->run_block(k))) {
       if (before) row_tokens(bp);
       if (rows) {
         shared.before(k);
@@ -678,10 +497,10 @@ DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
       }
       continue;
     }
-    if (const auto* h = n.kind == FLYX_NODE_RUN && !n.arg0 ? std::get_if<HeadBlock>(b) : nullptr) {
+    if (const auto* h = std::get_if<HeadBlock>(p0->run_block(k)); h && !n.arg0) {
       if (rows) {
         shared.before(k);
-        head_logits_rows(bp, *h);
+        head_logits(*h, bp.v, 0, bp.rows, false, bp.seq[0].s->m->opt.fusion);
       }
       if (after) choose_tokens(bp, *h);
       continue;
@@ -689,46 +508,27 @@ DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
     if (!(rows_node(n) ? rows : after)) continue;
     shared.before(k);
     if (shared.node(k)) continue;  // (the stack's own node, on every row)
-    const bool next_is_run =
-        k + 1 < p0->nodes.size() && p0->nodes[k + 1].kind == FLYX_NODE_RUN && p0->block[k + 1] != nullptr;
-    const bool next_streamed =
-        next_is_run && paged::has_paged_weights(bm) && !paged::is_paged_block_dense_resident(bm, p0->nodes[k + 1].block);
-    const Block* next_blk = next_is_run ? p0->block[k + 1] : nullptr;
-    const bool next_fused = next_is_run && !generic_impl(p0->impl[k + 1]);
-    const AttnBlock* next_fused_attn =
-        (next_is_run && !next_streamed && next_fused && std::holds_alternative<AttnBlock>(*next_blk))
-            ? &std::get<AttnBlock>(*next_blk)
-            : nullptr;
     if (n.kind == FLYX_NODE_RUN) {
+      Pass all = bp.seq[0];  // every row at once, and the block after this one, whose norm it may write
+      all.rows = bp.rows;
+      all.v = bp.v;
+      all.res = &res_state;
+      if (k + 1 < p0->nodes.size() && p0->run_block(k + 1)) {
+        all.next_block = p0->run_block(k + 1);
+        all.next_fused = !generic_impl(p0->impl[k + 1]);
+        if (all.next_fused) all.next_fused_attn = std::get_if<AttnBlock>(all.next_block);
+      }
       if (const auto* a = std::get_if<AttnBlock>(b)) {
-        attn_rows(bp, *a, fused, &res_state, next_blk, next_fused, next_streamed);
-        continue;
-      }
-      auto batch_pass = [&](bool with_next) {
-        Pass all = bp.seq[0];  // row by row: every row at once
-        all.rows = bp.rows;
-        all.v = bp.v;
-        if (with_next) {
-          all.res = &res_state;
-          all.next_block = next_blk;
-          all.next_fused = next_fused;
-          all.next_fused_attn = next_fused_attn;
-        }
-        return all;
-      };
-      if (const auto* f = std::get_if<MlpBlock>(b)) {
-        mlp_layer(batch_pass(true), *f, fused);
-        continue;
-      }
-      if (const auto* me = std::get_if<MoeBlock>(b)) {
-        Pass all = batch_pass(true);
-        all.direct_expert_epoch = bp.direct_expert_epoch;
+        attn_rows(bp, all, *a, fused);
+      } else if (const auto* f = std::get_if<MlpBlock>(b)) {
+        mlp_layer(all, *f, fused);
+      } else if (const auto* me = std::get_if<MoeBlock>(b)) {
         moe_layer(all, *me, fused);
-        continue;
+      } else {
+        res_state.clear_staged();
+        if (const auto* q = std::get_if<PerLayerInputBlock>(b)) per_layer_input_layer(all, *q);
+        else if (const auto* g = std::get_if<GdnBlock>(b)) gdn_rows(bp, *g, fused);
       }
-      res_state.clear_staged();
-      if (const auto* q = std::get_if<PerLayerInputBlock>(b)) per_layer_input_layer(batch_pass(false), *q);
-      else if (const auto* g = std::get_if<GdnBlock>(b)) gdn_rows(bp, *g, fused);
       continue;
     }
     res_state.clear_staged();
@@ -775,7 +575,7 @@ bool needs_stack(const flyx_bmodel* m) {
 // Whether the model's paged weights are on the device under the live decode plan, for a round of several sequences:
 // every block's object and every expert group, whether a member's plan runs the block or not.  shared_round_rows asks
 // first, at each launch, under launch_batch's shared hold of the model's residency lock; the plan operations place
-// the weights and bind them under that lock held exclusive (enter_pass_plan's outer handler, without the lock,
+// the weights and bind them under that lock held exclusive (enter_plan's outer handler, without the lock,
 // may move weights' pinned copies to pageable memory and binds nothing).  The terms, each with what it stands for:
 //   decode_plan, first: the other terms read what a bind wrote (paged::bind_paged_weights), and that is the decode
 //     plan's only while it is the live plan of a model whose weights are paged objects (paged::has_paged_weights).
@@ -801,8 +601,8 @@ static bool round_weights_on_device(const flyx_bmodel* m) {
   const auto placed = [m](size_t i) { return paged::is_paged_block_dense_resident(m, int(i)); };
   const auto experts_on_device = [](const Block& b) {
     const auto* f = std::get_if<MoeBlock>(&b);
-    const bool paged_experts = f && (f->described_experts || !f->paged_groups.empty());
-    return !paged_experts || (!f->paged_groups.empty() && f->paged_all_resident);
+    const bool paged_experts = f && (f->described_experts || f->in_groups());
+    return !paged_experts || (f->in_groups() && f->paged_all_resident);
   };
   for (size_t i = 0; i < m->blocks.size(); ++i)
     if (!placed(i) || !experts_on_device(m->blocks[i])) return false;
@@ -863,11 +663,9 @@ bool rows_apart(const flyx_plan* p, const SharedStack& stack) {
       continue;
     }
     if (head || own) return false;  // (a node of the rows after the head, or after one of a sequence's own)
-    const Block* b = p->block[k];
-    if (n.kind != FLYX_NODE_RUN || !b) continue;
-    if (std::holds_alternative<HeadBlock>(*b)) head = true;
-    else if (!std::holds_alternative<EmbedBlock>(*b) && (generic_impl(p->impl[k]) || !stack.takes(n, b)))
-      return false;
+    const Block* b = p->run_block(k);
+    if (is_a<HeadBlock>(b)) head = true;
+    else if (b && !is_a<EmbedBlock>(b) && (generic_impl(p->impl[k]) || !stack.takes(n, b))) return false;
   }
   return head;
 }
@@ -876,7 +674,6 @@ SharedRows::SharedRows(const BatchPass& round)
     : bp(round), stack(round.seq[0].s->m->batch->stack), all(round.seq[0]) {
   all.rows = bp.rows;
   all.v = bp.v;
-  all.direct_expert_epoch = bp.direct_expert_epoch;
   all.strata = kStrataNone;
   all.batch = &bp;
   res.x_cur = bp.v.b.x;

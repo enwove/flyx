@@ -12,8 +12,10 @@
 #include <vector>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "bench/microbench/bench.cuh"
+#include "tests/backends/cuda/moe_calls.h"
 
 namespace flyx::bench {
 namespace {
@@ -40,6 +42,9 @@ struct MoeShape {
   const char* label;
   int E, top, H, I;
 };
+
+constexpr MoeShape kNano{"NemoChonk Nano", 512, 10, 768, 4096};
+constexpr MoeAct kNanoAct{FLYX_MOE_RELU2, 0.f, 16.f};
 
 int bench_moe_projection(int dtype, bool down, const MoeShape& shape, const std::vector<int>& rows_list) {
   const int E = shape.E, top = shape.top, H = shape.H, I = shape.I;
@@ -176,6 +181,28 @@ int bench_moe_projection(int dtype, bool down, const MoeShape& shape, const std:
       std::fflush(stdout);
       continue;
     }
+    // gate|up's activations straight into down's 8 bits, as a round whose down stays on the dp4a kernels takes them
+    auto run_q8out = [&] {
+      if (nvfp4) options.moe_nvfp4_rounds = kNvfp4RoundsQ8;
+      options.moe_dp4a = options.moe_down_half = -1;
+      if (!moe_dp4a_q8out_takes(W, rows, top, I, K, &sc, launch)) return;
+      const float* in = nvfp4 ? act_f32 : x;
+      moe_stage_q8(in, K, K, rows, sc, moe_q8_mins(W), st);
+      const size_t n = size_t(rows) * size_t(top) * size_t(I);
+      const MoeQ8Out q8 = moe_q8_out_in(gu_out, rows * top, I, moe_q8_mins(W));
+      auto call = [&](const int* eidx) {
+        moe_gate_up(in, K, W, eidx, rows, top, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, nullptr, I, &sc, launch,
+                    [&](MoeGateUp& p) { p.out_q8 = q8; p.q8_ready = true; });
+      };
+      call(indices);
+      std::vector<int8_t> host(n);
+      CK(cudaStreamSynchronize(st));
+      CK(cudaMemcpy(host.data(), q8.q8_a, n, cudaMemcpyDeviceToHost));
+      report(
+          "q8out", [&] { for (int i = 0; i < kMoeRouteSets; ++i) call(indices + size_t(i) * rows * top); },
+          fnv1a(host.data(), n), "ok");
+    };
+    if (!down) run_q8out();
     std::optional<uint64_t> ref_hash;
     auto run_case = [&](int rounds_kind, int dp4a_cfg, int down_half, const char* label, bool check_ref) {
       if (nvfp4) options.moe_nvfp4_rounds = rounds_kind;
@@ -190,15 +217,15 @@ int bench_moe_projection(int dtype, bool down, const MoeShape& shape, const std:
       auto invoke_one = [&](const int* eidx) {
         if (nvfp4 && down)
           moe_down(rounds_kind == kNvfp4RoundsMma ? x : act_f32, K, W, eidx, ew, rows, top, H, K, y, H, false, &sc,
-                   launch, rounds_kind == kNvfp4RoundsMma ? act : nullptr);
+                   launch, [&](MoeDown& p) { p.act16 = rounds_kind == kNvfp4RoundsMma ? act : nullptr; });
         else if (nvfp4)
           moe_gate_up(act_f32, K, W, eidx, rows, top, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, gu_out, I, &sc,
-                      launch, q8, nullptr);
+                      launch, [&](MoeGateUp& p) { p.q8_ready = q8; });
         else if (down)
-          moe_down(x, K, W, eidx, ew, rows, top, H, K, y, H, false, &sc, launch, nullptr);
+          moe_down(x, K, W, eidx, ew, rows, top, H, K, y, H, false, &sc, launch);
         else
           moe_gate_up(x, K, W, eidx, rows, top, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, nullptr, I, &sc, launch,
-                      true, act);
+                      [&](MoeGateUp& p) { p.out16 = act; p.q8_ready = true; });
       };
       if (down)
         CK(cudaMemsetAsync(y, 0xFF, size_t(rows) * size_t(H) * sizeof(float), st));
@@ -342,7 +369,8 @@ void bench_moe(int argc, char** argv) {
   std::printf("%s, E=%d top=%d H=%d I=%d, CUDA driver API %d\n"
               "32 calls per graph, rotating expert sets, 3 warmup replays and 5 timed replays. "
               "Effective GB/s uses the distinct packed expert bytes per call.\n"
-              "Gate|up reads pre-staged Q8 and writes fused SiTU in BF16 (NVFP4: float32). Down includes the weighted "
+              "Gate|up reads pre-staged Q8 and writes fused SiTU in BF16 (NVFP4: float32), `q8out` in the 8 bits down "
+              "reads, as most rounds do. Down includes the weighted "
               "sum and reads staged BF16 (NVFP4 mma) or stages Q8 (packed / NVFP4 q8). Each call builds its grouping "
               "when rows > 1.\n"
               "Rows past 16 are a wide round's (the rounds' kernels as the generic layer runs them: gate|up and its "
@@ -565,7 +593,7 @@ void bench_moe_prefill_models(int argc, char** argv) {
   g_bench_opts.moe_tc = -1;
 }
 
-// MXFP4 experts' exponents as the loader keeps them for the passes: a byte a block on rows of `pitch` (e8), and the
+// MXFP4 experts' exponents as the loader keeps them: a byte a block on rows of `pitch` (e8), and the
 // bf16 scales 2^(e - 128) (scales); either null.  e in 118..123: scales 2^-10 to 2^-5.
 __global__ void k_fill_mxfp4_exps(uint8_t* e8, int pitch, uint16_t* scales, size_t rows, int units, uint32_t seed) {
   const size_t n = rows * units;
@@ -574,6 +602,139 @@ __global__ void k_fill_mxfp4_exps(uint8_t* e8, int pitch, uint16_t* scales, size
     if (e8) e8[(i / units) * pitch + i % units] = uint8_t(e);
     if (scales) scales[i] = uint16_t((e - 1u) << 7);
   }
+}
+
+// The GPU projections of MoeRun::split_products with all experts resident. One group per expert, its two MXFP4
+// projections and their bf16 scales. Each call keeps its own tasks so down alone can reuse up's grouping.
+int bench_moe_nano(int argc, char** argv) {
+  const auto rows = argc > 2 ? parse_rows_csv(argv[2], 1, FLYX_MAX_ROWS, "moe_nano") : std::vector<int>{1, 2, 4, 8, 16};
+  constexpr int E = kNano.E, K = kNano.top, H = kNano.H, I = kNano.I;
+  constexpr size_t units = size_t(H) * I / 32, codes = units * 16, scales = units * sizeof(uint16_t);
+  constexpr size_t plane = codes + scales;
+  header();
+  blocks_init();
+  Buffers mem;
+  auto* weights = mem.bytes(E * 2 * plane, 101u);
+  {
+    Buffers tmp;
+    auto* d = tmp.alloc<uint16_t>(2 * E * units);
+    k_fill_mxfp4_exps<<<1024, 256>>>(nullptr, 0, d, 2 * E, int(units), 102u);
+    CK(cudaMemcpy2D(weights + codes, plane, d, scales, scales, 2 * E, cudaMemcpyDeviceToDevice));
+  }
+  std::vector<const uint8_t*> groups(E);
+  for (int e = 0; e < E; ++e) groups[e] = weights + e * 2 * plane;
+  const auto* bases = mem.copy(groups);
+  const auto* due = mem.zeroed<uint32_t>(E);
+  ExpertGroupTable gu{bases, 0, codes, 0, 1}, dn{bases, plane, plane + codes, 0, 1};
+  gu.arrivals.due = dn.arrivals.due = due;
+  auto matrix = [&](int n, size_t offset) {
+    ExpertMat w{};
+    w.n_experts = E;
+    w.N = n;
+    w.blk = {weights + offset, reinterpret_cast<const uint16_t*>(weights + offset + codes), FLYX_DT_GGML_MXFP4,
+             E * n, true};
+    return w;
+  };
+  const ExpertMat up = matrix(I, 0), down = matrix(H, plane);
+  cudaStream_t st;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  const Launch L{st, nullptr, &g_bench_opts};
+  std::printf("%s resident MXFP4, E=%d top=%d H=%d I=%d, %d calls per graph, us/call\n"
+              "Up includes grouping. Both chains include input staging and end before the weighted sum.\n"
+              "rows experts       up   relu2_q8     down    chain  chain_q8out  down pairs hash   vs separate ReLU2\n",
+              kNano.label, E, K, H, I, kMoeRouteSets);
+  bool ok = true;
+  for (int R : rows) {
+    Buffers batch;
+    const int M = R * K;
+    const size_t outputs = size_t(kMoeRouteSets) * M * H;
+    const float* x = batch.floats(R * H, 31u, -8.f, 16.f);
+    auto* ids = batch.alloc<int>(kMoeRouteSets * M);
+    const int distinct = make_moe_routes(ids, R, E, K);
+    float* out = batch.filled<float>(outputs, 0xff);
+    float* activated = batch.alloc<float>(M * I);
+    const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
+    struct Call {
+      MoeScratch sc{};
+      const int* ids;
+      float* raw;
+      int grouped = 0;
+    };
+    Call calls[kMoeRouteSets];
+    for (int i = 0; i < kMoeRouteSets; ++i) {
+      Call& c = calls[i];
+      c.ids = ids + i * M;
+      c.raw = batch.alloc<float>(M * I);
+      c.sc.chunk_rows = R;
+      c.sc.max_experts = E;
+      c.sc.max_top_k = K;
+      c.sc.pairs = batch.alloc<int>(M);
+      c.sc.tasks = batch.alloc<MoeTask>(moe_task_room(g_bench_opts.tuning, M, E, R));
+      c.sc.n_tasks = batch.alloc<int>(kMoeTaskClasses);
+      c.sc.stage_elems = M * I;
+      c.sc.q8_a = batch.alloc<int8_t>(M * I);
+      c.sc.q8_d = batch.alloc<float>(M * I / 32);
+      c.sc.down_buf = out + i * M * H;
+    }
+    CK(cudaDeviceSynchronize());  // the input and weights were filled on the default stream
+    auto stage = [&](Call& c) { moe_stage_q8(x, H, H, R, c.sc, false, st); };
+    auto project = [&](Call& c) {
+      c.grouped = moe_gate_up(x, H, with_table(up, gu), c.ids, R, K, I, H, kNanoAct, false, c.raw, I, &c.sc, L,
+                              [&](MoeGateUp& p) { p.q8_ready = true; p.bank = every; });
+    };
+    auto activate = [&](Call& c) { swiglu_moe_q8(c.raw, I, I, M, c.sc, false, st, kNanoAct.kind, kNanoAct.b); };
+    auto finish = [&](Call& c) {
+      moe_down(nullptr, I, with_table(down, dn), c.ids, nullptr, R, K, H, I, nullptr, H, false, &c.sc, L,
+               [&](MoeDown& p) { p.q8_ready = true; p.grouped = c.grouped; p.bank = every; p.defer_reduce = true; });
+    };
+    for (Call& c : calls) {
+      stage(c);
+      project(c);
+      swiglu(c.raw, I, I, activated, I, M, st, kNanoAct.kind, false, kNanoAct.b);
+      moe_stage_q8(activated, I, I, M, c.sc, false, st);
+      finish(c);
+      stage(c);  // leave the input staged for up alone
+    }
+    const size_t bytes = outputs * sizeof(float);
+    std::vector<float> reference(outputs), got(outputs);
+    CK(cudaStreamSynchronize(st));
+    CK(cudaMemcpy(reference.data(), out, bytes, cudaMemcpyDeviceToHost));
+    bool match = std::all_of(reference.begin(), reference.end(), [](float v) { return std::isfinite(v); });
+    auto measure = [&](auto&& call) {
+      return graph_us(st, [&] { for (Call& c : calls) call(c); }, 5) / kMoeRouteSets;
+    };
+    auto chain = [&](auto&& call) {
+      CK(cudaMemsetAsync(out, 0xff, bytes, st));
+      const double us = measure(call);
+      CK(cudaMemcpy(got.data(), out, bytes, cudaMemcpyDeviceToHost));
+      match &= std::memcmp(got.data(), reference.data(), bytes) == 0;
+      return us;
+    };
+    const double gu_us = measure(project), act_us = measure(activate), dn_us = measure(finish);
+    const double chain_us = chain([&](Call& c) {
+      stage(c);
+      project(c);
+      activate(c);
+      finish(c);
+    });
+    char fused[24] = "-";
+    if (moe_dp4a_q8out_takes(up, R, K, I, H, &calls[0].sc, L, nullptr, kNanoAct.kind)) {
+      const double us = chain([&](Call c) {  // only this chain's down reads Q8 from the up output
+        stage(c);
+        const MoeQ8Out q8 = moe_q8_out_in(c.raw, M, I, false);
+        c.grouped = moe_gate_up(x, H, with_table(up, gu), c.ids, R, K, I, H, kNanoAct, true, nullptr, I, &c.sc, L,
+                                [&](MoeGateUp& p) { p.out_q8 = q8; p.q8_ready = true; p.bank = every; });
+        c.sc = moe_down_scratch(c.sc, q8, M, I);
+        finish(c);
+      });
+      std::snprintf(fused, sizeof(fused), "%.2f", us);
+    }
+    std::printf("%4d %7d %8.2f %10.2f %8.2f %8.2f %12s  %016llx  %s\n", R, distinct, gu_us, act_us, dn_us, chain_us,
+                fused, static_cast<unsigned long long>(fnv1a(reference.data(), bytes)), match ? "ok" : "DIFF!");
+    ok &= match;
+  }
+  CK(cudaStreamDestroy(st));
+  return ok ? 0 : 1;
 }
 
 // gpt-oss's expert GEMMs in a prefill pass on every tile of a mode's pass kernels, the numbers behind
@@ -589,9 +750,9 @@ void bench_moe_pass(int argc, char** argv) {
   const std::string shape_mode = argc > 2 ? argv[2] : "";
   const bool latent = shape_mode.rfind("latent-", 0) == 0;
   const std::string mode = latent ? shape_mode.substr(7) : shape_mode;
-  const int E = argc > 3 ? std::atoi(argv[3]) : latent ? 512 : 32;
+  const int E = argc > 3 ? std::atoi(argv[3]) : latent ? kNano.E : 32;
   const std::vector<int> per = ints_from(argc, argv, 4, {16, 20, 24, 32, 64, 72, 80, 96, 128, 192, 256});
-  const int top_k = latent ? 10 : 4, H = latent ? 768 : 2880, I = latent ? 4096 : 2880;
+  const int top_k = latent ? kNano.top : 4, H = latent ? kNano.H : 2880, I = latent ? kNano.I : 2880;
   const bool mx = mode == "mxfp8", b16 = mode == "bf16", q8 = mode == "q8";
   const int most = *std::max_element(per.begin(), per.end());
   bool rows_ok = size_t(most) * E / top_k <= 16384;  // a prefill pass's rows (kMaxPrefillRows), more than 16
@@ -628,8 +789,7 @@ void bench_moe_pass(int argc, char** argv) {
   };
   const ExpertMat w_gu = experts(latent ? I : 2 * I, H, 101u), w_dn = experts(H, I, 201u);
   auto* bias = mem.floats(size_t(E) * 2 * I, 7u, -0.5f, 1.f);
-  const MoeAct act =
-      latent ? MoeAct{FLYX_MOE_RELU2, 0.f, 16.f, nullptr} : MoeAct{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, bias};
+  const MoeAct act = latent ? kNanoAct : MoeAct{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, bias};
   const int R_max = most * E / top_k, M_max = R_max * top_k;
   MoeScratch sc{};
   sc.pairs = mem.zeroed<int>(size_t(M_max));
@@ -674,7 +834,8 @@ void bench_moe_pass(int argc, char** argv) {
     // the rows staged where the passes read them (and a pass as the engine runs it)
     uint8_t* a8 = q8 || mx ? staged : nullptr;
     bf16* a16 = b16 ? reinterpret_cast<bf16*>(staged) : nullptr;
-    moe_gate_up(x, H, w_gu, eidx, R, top_k, I, H, act, true, nullptr, I, &sc, L, false, a16, a8);
+    moe_gate_up(x, H, w_gu, eidx, R, top_k, I, H, act, true, nullptr, I, &sc, L,
+                [&](MoeGateUp& p) { p.out16 = a16; p.out_q8 = moe_act8_in(a8, M, I); });
     const int rule = mx ? moe_mxfp4_mxfp8_pass_rows(M, E) : q8 ? moe_mxfp4_q8_pass_rows(M, E, false) : 0;
     std::vector<int> cnt(static_cast<size_t>(E), 0);
     for (int e : route) ++cnt[size_t(e)];
@@ -842,6 +1003,8 @@ std::vector<Benchmark> moe_benchmarks() {
       {"moe", "[TYPE[,TYPE...]|all|all_blocks] [gu|down|both] [inkling|qwen4|E:top:H:I] [ROWS,...]",
        "fused gate|up and down projections in rounds by dp4a variant and rows, each variant's bits checked",
        kOwnMemory, [](int c, char** v) { return bench_moe(c, v), 0; }},
+      {"moe_nano", "[ROWS,...]", "NemoChonk Nano MXFP4 rounds: up, ReLU2 to Q8, down and the chain", kOwnMemory,
+       bench_moe_nano},
       {"moepf", "[TYPE|all] [ROWS] [gu|down|both] [mmq|mma16|fp4] [inkling|qwen4] [f32|f16]",
        "prefill MoE projections by block type and kernel", kOwnMemory,
        [](int c, char** v) { return bench_moe_prefill(c, v), 0; }},

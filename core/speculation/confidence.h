@@ -32,8 +32,27 @@ class PlattScaler {
   float h00_ = 2.f, h01_ = 0.f, h11_ = 2.f;  // exact 2x2 Fisher curvature for (bias, slope)
 };
 
+// What rounds took over what they were priced at: a moving average that starts at 1, counted as `prior` rounds.  Each
+// reading keeps `keep` of all before it, the start too, so the average ends at what the clock says however far off the
+// price was (a start that never fades holds it back for good: rounds that took 0.65 of their price read as 0.72).
+class TimeRatio {
+ public:
+  TimeRatio(double prior, double keep) : prior_(prior), keep_(keep), sum_(prior), n_(prior) {}
+  void reset() { sum_ = n_ = prior_; }
+  void observe(double ratio) {
+    sum_ = keep_ * sum_ + ratio;
+    n_ = keep_ * n_ + 1;
+  }
+  double value() const { return sum_ / n_; }
+
+ private:
+  double prior_, keep_, sum_, n_;
+};
+
 class ConfidenceStopper {
  public:
+  ConfidenceStopper();
+
   // Configure sorted verify checkpoints `widths` and their measured solo costs `costs_ms` (ms),
   // plus `plain_ms` (plain decoding round cost in ms) for scale-invariant initial lambda.  A first checkpoint of 0 (a
   // block drafter's, FLYX_STOP_BLOCK: a stop that verifies none of the block it drafted) takes plain decoding's cost
@@ -79,6 +98,7 @@ class ConfidenceStopper {
  private:
   void init_rates();
   void refresh_pos_probs();
+  void forget_costs();
   void refresh_costs();
   // costs_ms[0, n) as base_costs_, blended with any per-bucket adaptive observations into policy_.costs.
   void set_costs(const std::vector<double>& costs_ms, int n);
@@ -92,8 +112,10 @@ class ConfidenceStopper {
   PlattScaler platt_;
   // Renewal-reward throughput accumulators (lambda = lam_tok_ / lam_ms_).
   double lam_tok_ = 0.0, lam_ms_ = 0.0;
-  // Prior bucket costs (from configure / update_costs) and per-bucket adaptive EWMA observations.
+  // Prior bucket costs (from configure / update_costs), what the timed rounds took over them (a checkpoint no round has
+  // stopped at is priced by it), and per-bucket adaptive EWMA observations.
   std::array<double, FLYX_MAX_STOP_BUCKETS> base_costs_{};
+  TimeRatio cost_ratio_;
   std::array<double, FLYX_MAX_STOP_BUCKETS> cost_sum_{};
   std::array<double, FLYX_MAX_STOP_BUCKETS> cost_n_{};
   std::array<double, FLYX_MAX_STOP_BUCKETS> retry_ms_{};

@@ -1,10 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The cold dots' instruction-set kernels (backends/cuda/runtime/offload/cold_simd.h) against their scalar forms, bit
-// for bit: ggml's NVFP4 and Q8_0 dots and the GPU-ordered split-plane dots (MXFP4's too) on every set this CPU has
-// (scalar, AVX2, AVX-VNNI, AVX-512 BW, AVX-512 VNNI), every tile of 1 to 16 input rows and past it (17, 32: tiles of 8,
-// then the rest), weight-row ranges of odd lengths, rows that end inside a kernel step, the L2 strips of a long range,
-// and edge scales, ggml's Q8_0 input groups, the bfloat16 rows' sums against the GPU's order written out, and the
-// AVX2 float dots' byte tables (vpshufb) of the 4-bit types, weight by weight.
+// The cold dots' instruction-set kernels (backends/cuda/runtime/offload/cold_simd.h) against their scalar forms, bit for
+// bit: the NVFP4, Q8_0 and MXFP4 split-plane dots on every set this CPU has (scalar, AVX2, AVX-VNNI, AVX-512 BW, AVX-512
+// VNNI), every tile of 1 to 16 input rows and past it (17, 32: tiles of 8, then the rest), weight-row ranges of odd
+// lengths, rows that end inside a kernel step, the L2 strips of a long range, and edge scales; and the bfloat16 rows'
+// sums against the GPU's order written out.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -13,7 +12,6 @@
 #include <vector>
 
 #include "backends/cuda/runtime/offload/expert_store.h"
-#include "ops/dtype/ref.h"
 #include "tests/backends/cuda/bf16_round_ref.h"
 #include "tests/common/check.h"
 
@@ -53,8 +51,8 @@ uint16_t f16_scale(std::mt19937& rng) {
   }
 }
 
-// Input rows as ggml's Q8_0 groups: ordinary values, an all-zero group, a group with a subnormal binary16 scale, a
-// group at 127 (d = 1) and large values.
+// Input rows in 8-bit groups: ordinary values, an all-zero group, a group of tiny values, a group at 127 (d = 1) and
+// large values.
 std::vector<ColdQ8> make_inputs(std::mt19937& rng, int rows, int cols) {
   std::vector<float> x(size_t(rows) * cols);
   for (size_t i = 0; i < x.size(); ++i) {
@@ -68,7 +66,7 @@ std::vector<ColdQ8> make_inputs(std::mt19937& rng, int rows, int cols) {
     }
   }
   std::vector<ColdQ8> q(x.size() / 32);
-  cuda::quantize_ggml_q8_0(x.data(), q.data(), int(x.size()), CpuIsa::scalar);
+  cuda::prepare_cold_q8(x.data(), q.data(), int(x.size()), CpuIsa::scalar);
   return q;
 }
 
@@ -105,25 +103,6 @@ Planes make_planes(std::mt19937& rng, int dtype, int rows, int cols) {
     }
   }
   return p;
-}
-
-// ggml file blocks of n weight rows (NVFP4: 4 e4m3 scale bytes and 32 code bytes; Q8_0: a binary16 scale and 32 codes).
-std::vector<uint8_t> make_ggml(std::mt19937& rng, int dtype, int rows, int cols) {
-  const int per = flyx_block_values(dtype), bytes = flyx_block_bytes(dtype);
-  std::vector<uint8_t> data(size_t(rows) * (cols / per) * bytes);
-  for (auto& b : data) b = uint8_t(rng());
-  for (size_t i = 0; i < data.size(); i += size_t(bytes)) {
-    if (dtype == FLYX_DT_GGML_NVFP4) {
-      const uint8_t edges[] = {0x00, 0x80, 0x7F, 0xFF, 0x01, 0x07, 0x38};
-      for (int g = 0; g < 4; ++g)
-        data[i + g] = rng() % 3 == 0 ? edges[rng() % std::size(edges)] : uint8_t(40 + rng() % 40);
-    } else {
-      const uint16_t h = f16_scale(rng);
-      std::memcpy(data.data() + i, &h, 2);
-      if (rng() % 4 == 0) data[i + 2 + rng() % 32] = 0x80;
-    }
-  }
-  return data;
 }
 
 struct Range {
@@ -226,41 +205,6 @@ void split_planes(std::mt19937& rng) {
   }
 }
 
-void ggml_blocks(std::mt19937& rng) {
-  const std::vector<Kind> all = kinds();
-  for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0}) {
-    const bool nv = dtype == FLYX_DT_GGML_NVFP4;
-    const std::vector<int> cols_list =
-        nv ? std::vector<int>{64, 128, 256, 512, 2048, 4096} : std::vector<int>{32, 64, 96, 128, 256, 512, 2048, 4096, 4128};
-    for (int cols : cols_list) {
-      constexpr int kWeights = 13, kInputs = 32;
-      const int per = flyx_block_values(dtype), bytes = flyx_block_bytes(dtype);
-      const size_t stride = size_t(cols / per) * bytes;
-      const std::vector<uint8_t> data = make_ggml(rng, dtype, kWeights, cols);
-      const std::vector<ColdQ8> q = make_inputs(rng, kInputs, cols);
-      std::vector<float> want(size_t(kInputs) * kWeights);
-      for (int r = 0; r < kInputs; ++r)
-        for (int w = 0; w < kWeights; ++w)
-          want[size_t(r) * kWeights + w] =
-              cuda::cold_ggml_dot_scalar(dtype, data.data() + size_t(w) * stride, q.data() + size_t(r) * (cols / 32), cols);
-      const std::string name = std::string(nv ? "NVFP4" : "Q8_0") + " K=" + std::to_string(cols);
-      for (const Kind& kind : all) {
-        const cuda::QuantDot dot = cuda::cold_ggml_kernel(dtype, cols, kind.isa, kind.vnni);
-        if (!dot) {
-          test::check(false, std::string("ggml kernel for ") + kind.name + " " + name);
-          continue;
-        }
-        bool dots = true;
-        for (int r = 0; r < kInputs; ++r)
-          for (int w = 0; w < kWeights; ++w)
-            dots = dots && same_bits(dot(data.data() + size_t(w) * stride, q.data() + size_t(r) * (cols / 32), cols),
-                                     want[size_t(r) * kWeights + w]);
-        test::check(dots, std::string("ggml dot = scalar bits (") + kind.name + ") " + name);
-      }
-    }
-  }
-}
-
 // Rows held as bfloat16 (cold_bf16.cpp) against the GPU's round arithmetic written out.
 void bf16_rows(std::mt19937& rng) {
   // Magnitudes over many binades, so an order of the sums other than the GPU's shows; zeros of both signs; and rows
@@ -341,62 +285,6 @@ void bf16_rows(std::mt19937& rng) {
   }
 }
 
-// ggml's Q8_0 input groups on every set: the scalar form's bits over scales across binary16's whole range (subnormal,
-// ties at rounding, the largest), including groups that round d to zero.
-void quantize(std::mt19937& rng) {
-  std::vector<float> x(32 * 4096);
-  for (size_t g = 0; g < x.size() / 32; ++g) {
-    const int e = int(rng() % 60) - 40;  // peaks from 2^-40 to 2^19
-    for (int i = 0; i < 32; ++i) {
-      const float m = 1.f + float(rng() % 1024) / 1024.f;
-      x[32 * g + i] = (rng() % 2 ? -1.f : 1.f) * std::ldexp(m, e - int(rng() % 4));
-    }
-  }
-  std::vector<ColdQ8> want(x.size() / 32), got(x.size() / 32);
-  cuda::quantize_ggml_q8_0(x.data(), want.data(), int(x.size()), CpuIsa::scalar);
-  for (CpuIsa isa : {CpuIsa::avx2, CpuIsa::avx512}) {
-    cuda::quantize_ggml_q8_0(x.data(), got.data(), int(x.size()), isa);
-    bool same = true;
-    for (size_t g = 0; g < want.size(); ++g)
-      same = same && std::memcmp(&want[g].d, &got[g].d, 4) == 0 && std::memcmp(want[g].q, got[g].q, 32) == 0;
-    test::check(same, "ggml Q8_0 groups over binary16's range = scalar bits (ISA " + std::to_string(int(isa)) + ")");
-  }
-}
-
-// The AVX2 float dots of NVFP4, MXFP4, IQ4_NL and IQ4_XS read their codes through byte tables (vpshufb): every weight
-// of a row, one at a time (an input of one 1 and zeros, so the dot is that weight whatever the order of the sums), is
-// ops::load's value (scales of powers of two keep each weight exact in float32).
-void float_tables(std::mt19937& rng) {
-  if (!cuda::cold_cpu().avx2) return;
-  for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_MXFP4, FLYX_DT_GGML_IQ4_NL, FLYX_DT_GGML_IQ4_XS}) {
-    const int cols = 512, per = flyx_block_values(dtype), bytes = flyx_block_bytes(dtype);
-    std::vector<uint8_t> data(size_t(cols / per) * bytes);
-    for (auto& b : data) b = uint8_t(rng());
-    for (size_t i = 0; i < data.size(); i += size_t(bytes)) {
-      if (dtype == FLYX_DT_GGML_NVFP4) {
-        for (int g = 0; g < 4; ++g) data[i + g] = uint8_t(rng() % 120);
-      } else if (dtype == FLYX_DT_GGML_MXFP4) {
-        data[i] = uint8_t(100 + rng() % 50);
-      } else {
-        const uint16_t h = uint16_t((rng() % 2 ? 0x8000 : 0) | (8 + rng() % 16) << 10);  // +-2^(e-15)
-        std::memcpy(data.data() + i, &h, 2);
-      }
-    }
-    const cuda::FloatDot dot = cuda::cold_float_kernel(dtype, cols, CpuIsa::avx2);
-    flyx_tensor_view view{};
-    view.dtype = dtype;
-    view.data = data.data();
-    std::vector<float> x(size_t(cols), 0.f);
-    bool same = dot != nullptr;
-    for (int k = 0; k < cols && same; ++k) {
-      x[size_t(k)] = 1.f;
-      const float want = float(ops::load(&view, size_t(k)));
-      same = same_bits(dot(data.data(), x.data(), cols) + 0.f, want + 0.f);  // +0: a zero weight's sign is the sums'
-      x[size_t(k)] = 0.f;
-    }
-    test::check(same, "AVX2 float dot's byte tables = every weight's value: dtype " + std::to_string(dtype));
-  }
-}
 }  // namespace
 
 int main() {
@@ -404,10 +292,7 @@ int main() {
   const cuda::ColdCpu& cpu = cuda::cold_cpu();
   std::printf("cold_simd: avx2 %d avx_vnni %d avx512 %d avx512_vnni %d\n", int(cpu.avx2), int(cpu.avx_vnni),
               int(cpu.avx512), int(cpu.vnni));
-  quantize(rng);
-  ggml_blocks(rng);
   split_planes(rng);
   bf16_rows(rng);
-  float_tables(rng);
   return test::finish("cold_simd");
 }

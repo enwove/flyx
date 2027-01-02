@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Kernel tests: attention: attn_prep, the split kernel, the tensor-core kernel, the FP8 cache, strata attention.
 #include <cuda.h>
+#include <cstddef>
 #include <stdexcept>
 #include "tests/backends/cuda/op_test.cuh"
 #include "backends/cuda/blocks.h"
@@ -875,7 +876,7 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
 }
 
 // The out projection's input at head dim 512 (Gemma 4's global layers), which an attention layer has attention()
-// write itself in a pass that attention_flash_takes says the tensor-core prefill takes (regions/layers.cpp): with no
+// write itself in a pass that attention_flash_takes says the tensor-core prefill takes (regions/attention.cpp): with no
 // output attention() leaves the rows where split_out puts them, in bf16 the bits the prefill GEMM stages from its
 // float32 rows, in float32 (a scratch that keeps them for NVFP4 inputs) those rows' bits, and gemm_presplit on them
 // gives gemm's bits on those rows; passes of 17 to 100 rows (part of a tile of 64, a tile, a tile and part of the
@@ -3394,7 +3395,7 @@ void test_pageable_kv_ops() {
         CK(cudaMemset(dgot, 0, size_t(rows) * nh * hd * sizeof(float)));
         SplitWindow sw;
         int launches = 0;
-        auto swap_state = [&] {  // as regions/layers.cpp attn_windows does before every launch
+        auto swap_state = [&] {  // as regions/attention.cpp attn_windows does before every launch
           sw.state = split_st + size_t(launches & 1) * plane;
           sw.carry = split_st + size_t((launches + 1) & 1) * plane;
           ++launches;
@@ -3444,7 +3445,7 @@ void test_pageable_kv_ops() {
   }
 }
 
-// ring_publish: the pass's entry of the result ring (P->seq_no % kRing) reaches the mapped host mirror word for word,
+// ring_publish: the pass's entry of the result ring (P->seq_no % kRing) reaches the mapped host mirror with its completion time,
 // past the ring's end too, and every other entry of the mirror keeps what it held (the host may be reading it).
 void test_ring_publish() {
   constexpr size_t kEntry = sizeof(flyx_round_result), kBytes = kEntry * kRing;
@@ -3458,18 +3459,23 @@ void test_ring_publish() {
   CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&host_dev), host, 0));
   DevParams* P = params(0);
   bool ok = true;
+  uint64_t previous = 0;
   for (unsigned long long seq : {1ull, 2ull, static_cast<unsigned long long>(kRing), kRing + 5ull, 3ull * kRing - 1}) {
     std::memset(host, 0xA5, kBytes);
     CK(cuda_copy(&P->seq_no, &seq, sizeof(seq), cudaMemcpyHostToDevice));
     ring_publish(ring_dev, host_dev, P, 0);
     CK(cudaDeviceSynchronize());
     const size_t slot = size_t(seq % kRing);
+    const uint64_t completed = reinterpret_cast<flyx_round_result*>(host)[slot].completed_ns;
+    ok = ok && completed > previous;
+    previous = completed;
     for (size_t i = 0; i < kBytes; ++i) {
       const bool own = i / kEntry == slot;
+      if (own && i % kEntry >= offsetof(flyx_round_result, completed_ns)) continue;
       ok = ok && host[i] == (own ? ring[i] : 0xA5);
     }
   }
-  std::printf("  %-4s ring_publish: the pass's entry, word for word, and no other\n", ok ? "ok" : "FAIL");
+  std::printf("  %-4s ring_publish: the pass's payload and completion time, and no other entry\n", ok ? "ok" : "FAIL");
   g_fail += !ok;
   CK(cudaFreeHost(host));
   for (void* p : std::initializer_list<void*>{ring_dev, P}) CK(cudaFree(p));
@@ -3589,7 +3595,7 @@ void test_attention_tree(int hd, int nh, int nkv, int ctx) {
 namespace {
 
 // Sliding-window attention (k_attention_rows_mma for rounds R <= 16, k_flash_gqa EXT / k_flash_prefill_pipe /
-// k_flash_prefill512 for prefill R = 100): verifies Gate 1 (vs float64 ops::attend_range / ops::attend_range_sink),
+// k_flash_prefill512 for prefill R = 100): verifies Gate 1 (vs float64 ops::attend_range),
 // ring-buffer wrap-around bit-exactness (ring == window + 128 vs flat ring == 0), Gate 4 row-count independence (R = 1
 // vs R = 4, 8, 16), per-head fallback (rows_mma = false), and prefill chunk invariance (splitting R = 100 across tile
 // boundaries).
@@ -3637,11 +3643,8 @@ void swa_case(int nh, int nkv, int hd, int window, int pos, bool sinks) {
     const int from = std::max(0, qpos + 1 - window);
     for (int h = 0; h < nh; ++h) {
       double* o = &want_ref[(ri * nh + h) * hd];
-      if (sinks)
-        ops::attend_range_sink(&q[(size_t(r) * nh + h) * hd], K.data(), V.data(), from, qpos + 1, nkv, hd, h / G,
-                               scale, sink[size_t(h)], o);
-      else
-        ops::attend_range(&q[(size_t(r) * nh + h) * hd], K.data(), V.data(), from, qpos + 1, nkv, hd, h / G, scale, o);
+      ops::attend_range(&q[(size_t(r) * nh + h) * hd], K.data(), V.data(), from, qpos + 1, nkv, hd, h / G, scale, o,
+                        sinks ? sink[size_t(h)] : -INFINITY);
     }
   }
   const Vec want16(want_ref.begin(), want_ref.begin() + ptrdiff_t(size_t(R_round) * qw));
@@ -3839,11 +3842,8 @@ void swa_tree_case(int nh, int nkv, int hd, int window, int pos, bool sinks, boo
     }
     for (int h = 0; h < nh; ++h) {
       double* o = &want[(size_t(r) * nh + h) * hd];
-      if (sinks)
-        ops::attend_range_sink(&q[(size_t(r) * nh + h) * hd], Kr.data(), Vr.data(), 0, len, nkv, hd, h / G, scale,
-                               sink[size_t(h)], o);
-      else
-        ops::attend_range(&q[(size_t(r) * nh + h) * hd], Kr.data(), Vr.data(), 0, len, nkv, hd, h / G, scale, o);
+      ops::attend_range(&q[(size_t(r) * nh + h) * hd], Kr.data(), Vr.data(), 0, len, nkv, hd, h / G, scale, o,
+                        sinks ? sink[size_t(h)] : -INFINITY);
     }
   }
 
@@ -4280,11 +4280,8 @@ void flash_packed_case(int hd, int nh, int nkv, int rows, int ctx, bool fp8, int
       const int qpos = ctx + r, from = window > 0 ? std::max(0, qpos + 1 - window) : 0;
       const double* qr = &q[(size_t(r) * nh + h) * hd];
       double* o = &want[(size_t(r) * nh + h) * hd];
-      if (sinks)
-        ops::attend_range_sink(qr, cache.K.data(), cache.V.data(), from, qpos + 1, nkv, hd, h / G, scale,
-                               sink[size_t(h)], o);
-      else
-        ops::attend_range(qr, cache.K.data(), cache.V.data(), from, qpos + 1, nkv, hd, h / G, scale, o);
+      ops::attend_range(qr, cache.K.data(), cache.V.data(), from, qpos + 1, nkv, hd, h / G, scale, o,
+                        sinks ? sink[size_t(h)] : -INFINITY);
       for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(gate[(size_t(r) * nh + h) * hd + d]);
     }
   float *dq = up(q), *dgate = up(gate), *dsink = sinks ? up(sink) : nullptr;
@@ -4408,11 +4405,8 @@ void flash_tiles_case(int hd, int nh, int nkv, int rows, int ctx, bool fp8, int 
       const int qpos = ctx + r, from = window > 0 ? std::max(0, qpos + 1 - window) : 0;
       const double* qr = &q[(size_t(r) * nh + h) * hd];
       double* o = &want[(size_t(r) * nh + h) * hd];
-      if (sinks)
-        ops::attend_range_sink(qr, cache.K.data(), cache.V.data(), from, qpos + 1, nkv, hd, h / G, scale,
-                               sink[size_t(h)], o);
-      else
-        ops::attend_range(qr, cache.K.data(), cache.V.data(), from, qpos + 1, nkv, hd, h / G, scale, o);
+      ops::attend_range(qr, cache.K.data(), cache.V.data(), from, qpos + 1, nkv, hd, h / G, scale, o,
+                        sinks ? sink[size_t(h)] : -INFINITY);
       for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(gate[(size_t(r) * nh + h) * hd + d]);
     }
   float *dq = up(q), *dgate = up(gate), *dsink = sinks ? up(sink) : nullptr;
@@ -4750,10 +4744,8 @@ void rows_packed_case(int hd, int G, int nkv, int ctx, bool fp8, int window, boo
       const int n = keys_of(r, &lo), end = lo + n;
       const double* qr = &q[(size_t(r) * nh + h) * hd];
       double* o = &want[(size_t(r) * nh + h) * hd];
-      if (sinks)
-        ops::attend_range_sink(qr, cache.K.data(), cache.V.data(), lo, end, nkv, hd, h / G, scale, sv[size_t(h)], o);
-      else
-        ops::attend_range(qr, cache.K.data(), cache.V.data(), lo, end, nkv, hd, h / G, scale, o);
+      ops::attend_range(qr, cache.K.data(), cache.V.data(), lo, end, nkv, hd, h / G, scale, o,
+                        sinks ? sv[size_t(h)] : -INFINITY);
       if (gate)
         for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(gv[(size_t(r) * nh + h) * hd + d]);
     }

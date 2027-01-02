@@ -88,8 +88,6 @@ class MuseGlimmerVisionAdapter final : public interfaces::VisionAdapter {
   int32_t max_patches() const override;
   bool preprocess(const interfaces::RgbImage& img, int max_tokens_budget, interfaces::PreparedMedia* out,
                   std::string* err) const override;
-  interfaces::PromptPositions build_positions(std::span<const int32_t>, std::span<const interfaces::MediaSpan>)
-      const override { return {}; }
 
  private:
   MuseGlimmerVisionParams p_;
@@ -113,8 +111,6 @@ class Inkling2VisionAdapter final : public interfaces::VisionAdapter {
   int32_t max_patches() const override;
   bool preprocess(const interfaces::RgbImage& img, int max_tokens_budget, interfaces::PreparedMedia* out,
                   std::string* err) const override;
-  interfaces::PromptPositions build_positions(std::span<const int32_t>, std::span<const interfaces::MediaSpan>)
-      const override { return {}; }
 
  private:
   Inkling2VisionParams p_;

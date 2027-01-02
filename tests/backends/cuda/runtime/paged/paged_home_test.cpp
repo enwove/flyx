@@ -153,7 +153,7 @@ void rules() {
   check(paged_uncovered(v, 7, 7).empty(), "uncovered: an empty range");
 }
 
-// A snapshot of positions [0, pos) of one fp8 plane: data then scales, as snapshot_parts routes them.
+// A snapshot of positions [0, pos) of one fp8 plane: data then scales, as SnapshotWalk routes them.
 struct Snap {
   std::vector<uint8_t> bytes;
   int pos = 0;
@@ -411,7 +411,7 @@ void sparse_cell_runs() {
   check(home_move_lo(qsa_home, 0) == 0, "qsa: the home holds every position, the sink's included");
 }
 
-// A packed QSA layer's checkpoint (runner.cpp copy_checkpoint_state): its exact window [win_lo, pos) as a home of
+// A packed QSA layer's checkpoint (checkpoints.cpp copy_checkpoint_state): its exact window [win_lo, pos) as a home of
 // origin win_lo moves through the same copies the hand walk it replaced issued (a ring slot sink + slots * group +
 // (p - sink) % tail, a chunk up to the ring's end), its rows and scales a position each from the checkpoint's first.
 void sparse_qsa_checkpoint_window() {
@@ -492,9 +492,18 @@ void sparse_bytes_one_count() {
   // The fetcher's dry estimate (the widest layer's dims for each) covers what a bind of the same rows lays out.
   const int layers = 3;
   const size_t est = g.drains_at + layers * page_drain_bytes(8, 64, row, 4, true).total();
-  size_t live = g.drains_at;
-  for (const size_t r : {row, row / 2, row}) live += page_drain_bytes(8, 64, r, 4, true).total();
-  check(live <= est, "estimate: a bind of the round's rows lays out no more than the dry estimate counted");
+  PageGatherBlock live(misses, size_t(hd) * elem);
+  for (const size_t r : {row, row / 2, row}) live.add(page_drain_bytes(8, 64, r, 4, true));
+  check(live.bytes <= est, "estimate: a bind of the round's rows lays out no more than the dry estimate counted");
+  // The block: the head, then K's, V's and their scales' drain of each layer, back to back.
+  PageGatherBlock block(misses, size_t(hd) * elem);
+  block.add(d8);
+  block.add(d16);
+  const PageGatherBlock::Drain &a = block.drains[0], &b = block.drains[1];
+  check(a.k == g.drains_at && a.v == a.k + d8.kv && a.ks == a.v + d8.kv && a.vs == a.ks + d8.scale &&
+            b.k == a.vs + d8.scale && b.v == b.k + d16.kv && b.ks == 0 && b.vs == 0 &&
+            block.bytes == g.drains_at + d8.total() + d16.total() && block.max_misses == misses,
+        "block: each layer's drain follows the one before, without scales where the cache has none");
   const size_t wider = page_gather_layout_head(misses * 2, size_t(hd) * elem).drains_at + layers * d8.total();
   check(wider > est, "estimate: a bind of more rows than the dry count's needs more (the dry count is per rows)");
   // The fetcher's tail ring.

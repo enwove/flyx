@@ -262,14 +262,20 @@ void BackgroundLane::ensure_thread() {
   running_ = true;
 }
 
-void BackgroundLane::submit(std::vector<RestoreJob> jobs) {
-  if (jobs.empty()) return;
+uint64_t BackgroundLane::submit(std::vector<RestoreJob> jobs) {
+  if (jobs.empty()) return 0;
   ensure_thread();
+  uint64_t last;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    for (RestoreJob& job : jobs) push_by_deadline(queue_, std::move(job));
+    for (RestoreJob& job : jobs) {
+      job.id = ++last_id_;
+      push_by_deadline(queue_, std::move(job));
+    }
+    last = last_id_;
   }
   work_cv_.notify_one();
+  return last;
 }
 
 std::exception_ptr BackgroundLane::drain(bool stop_low_zone, std::vector<RestoreDone>* done) {
@@ -292,6 +298,17 @@ std::exception_ptr BackgroundLane::wait_idle() {
   flush_.store(true, std::memory_order_release);
   std::unique_lock<std::mutex> lock(mu_);
   idle_cv_.wait(lock, [&] { return queue_.empty() && in_flight_ == 0; });
+  return std::exchange(error_, nullptr);
+}
+
+std::exception_ptr BackgroundLane::wait_issued(uint64_t id) {
+  if (!running_ || id == 0) return nullptr;
+  flush_.store(true, std::memory_order_release);
+  std::unique_lock<std::mutex> lock(mu_);
+  idle_cv_.wait(lock, [&] {
+    return running_id_ != id &&
+           std::none_of(queue_.begin(), queue_.end(), [&](const RestoreJob& j) { return j.id == id; });
+  });
   return std::exchange(error_, nullptr);
 }
 
@@ -344,12 +361,14 @@ void BackgroundLane::run() {
       job = std::move(queue_.front());
       queue_.pop_front();
       ++in_flight_;
+      running_id_ = job.id;
     }
     bool whole = false;
     std::exception_ptr error;
     try {
       if (device_ok) {
         run_job(job);
+        if (job.issued) device_->bg_mark(job.issued);
         whole = job_whole_ && !cancel_.load(std::memory_order_acquire);
       }
     } catch (...) {
@@ -359,12 +378,13 @@ void BackgroundLane::run() {
     if (error && !error_) error_ = error;
     if (whole && !error && job.report) done_.push_back({job.tid, job.bytes, job.pool_offset});
     --in_flight_;
+    running_id_ = 0;
+    idle_cv_.notify_all();
     if (queue_.empty() && in_flight_ == 0) {
       // Idle: what is queued drains by itself; the next copy opens a new chunk (an open one would time the gap).
       armed_[0] = armed_[1] = false;
       open_ = 0;
       open_timed_ = true;
-      idle_cv_.notify_all();
     }
   }
 }

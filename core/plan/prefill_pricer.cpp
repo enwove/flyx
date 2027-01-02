@@ -4,7 +4,6 @@
 #include <algorithm>
 
 #include "core/plan/request_walk.h"
-#include "core/plan/run_tasks.h"
 
 namespace flyx::plan {
 
@@ -12,39 +11,14 @@ using interfaces::ManifestOrder;
 using interfaces::ManifestRequest;
 using interfaces::ResourceManifest;
 
-namespace {
-
-// A plan's decisions as PlanAllocator::prepare reads them for each pass it binds: its manifest's ids when it carries
-// one, else its layout hash, a manual plan's rules or its key sets; a manual plan's rules also with a manifest, where
-// they leave its residents' moves_off open to completion by key (walk_projection.h).  Manual is the plan's explicit
-// origin (manual_origin, set only by the hand-plan entry), never inferred from its hand_plan content: an automatic
-// winner's exported hand_plan is a serialization, and an all-default manual plan is still manual.  A quote of it
-// projects what a bind projects.
-WalkSource bind_source_of(const UnifiedPlan& p, uint32_t active_classes_mask) {
-  WalkSource s;
-  s.phase = p.phase;
-  s.walk_plan = &p.walk_plan;
-  s.manifest = p.manifest.get();
-  s.layout_hash = p.layout_hash;
-  s.shape = p.shape;
-  s.hashed_classes_mask = active_classes_mask;
-  s.kv_indexed = p.kv_indexed;
-  s.resident_keys = &p.resident_keys;
-  s.host_read_keys = &p.host_read_keys;
-  s.host_compute_keys = &p.host_compute_keys;
-  s.off_gpu_keys = &p.off_gpu_keys;
-  s.hand_plan = p.manual_origin ? &p.hand_plan : nullptr;
-  return s;
-}
-
-}  // namespace
-
 PrefillPricer::PrefillPricer(const PlanRequest& req, int rows, const UnifiedPlan& decode_plan,
-                             const MoveInSource& move_src, BudgetForShapeQueryFn budget_for_shape)
-    : req_(req), decode_plan_(decode_plan), move_src_(move_src), budget_for_shape_(std::move(budget_for_shape)) {
+                             const MoveInSource& move_src, BudgetForShapeQueryFn budget_for_shape,
+                             QuoteWorkers& workers)
+    : tasks_(workers, req.quote_threads), req_(req), decode_plan_(decode_plan), move_src_(move_src),
+      budget_for_shape_(std::move(budget_for_shape)) {
   begin_ = std::max<int64_t>(req.work.pos_begin, 0);
   end_ = begin_ + rows;
-  contract_ = walk_contract_of(req.state, 0);
+  walk_ = state_walk_options(req.state, 0);
   facts_ = host_tier_facts_of(req.state);
 }
 
@@ -82,7 +56,7 @@ std::shared_ptr<const PrefillPricing> PrefillPricer::make(const HandPlanShape& s
   };
   in.speeds = req_.speeds;
   in.estimate_step_work = req_.estimate_step_work;
-  in.contract = contract_;
+  in.walk = walk_;
   // A pass shape's budgets as every other shape's (budgets_of): the callback's nullopt refuses, never replaced.
   if (budget_for_shape_) {
     in.budget_for_shape = budget_for_shape_;
@@ -100,7 +74,7 @@ std::shared_ptr<const PrefillPricing> PrefillPricer::make(const HandPlanShape& s
   in.kv_geometry = request_kv_geometry(req_);
   in.source_manifest = own;  // the candidates of this shape are planned on it (the solver's, the stay-home walk's)
   in.pass_memo = &pass_memo_;
-  in.threads = req_.quote_threads;
+  in.tasks = tasks_;
   return std::make_shared<const PrefillPricing>(in);
 }
 
@@ -115,7 +89,7 @@ PrefillQuote PrefillPricer::quote(const UnifiedPlan& p, std::shared_ptr<const Re
     q.error = err;
     return q;
   }
-  q = pricing->quote(bind_source_of(p, req_.state.active_classes_mask), walked, walked_with);
+  q = pricing->quote(bind_source_of(p, p.shape, req_.state.active_classes_mask), walked, walked_with);
   q.first = {};
   return q;
 }
@@ -139,7 +113,7 @@ ManifestRequest PrefillPricer::pass_request(const PrefillPass& p, const HandPlan
 
 void PrefillPricer::build_pass_manifests(const PrefillPassSplit& split, const HandPlanShape& shape,
                           const ManifestRequest* own_req) const {
-  if (!req_.build_manifest_ahead || req_.quote_threads <= 1) return;
+  if (tasks_.threads() == 1) return;
   std::vector<ManifestRequest> missing;
   PrefillPassCursor at = split.start();
   PrefillPass p;
@@ -149,10 +123,9 @@ void PrefillPricer::build_pass_manifests(const PrefillPassSplit& split, const Ha
   }
   if (missing.size() <= 1) return;
   std::vector<std::shared_ptr<const ResourceManifest>> built(missing.size());
-  run_tasks(missing.size(), req_.quote_threads, [&](size_t i) {
+  tasks_.run(missing.size(), [&](size_t i) {
     try {
-      if (auto m = req_.build_manifest_ahead(missing[i]))
-        built[i] = std::make_shared<const ResourceManifest>(std::move(*m));
+      built[i] = std::make_shared<const ResourceManifest>(req_.build_manifest(missing[i]));
     } catch (...) {
     }
   });

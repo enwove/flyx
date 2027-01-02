@@ -158,6 +158,8 @@ struct SafetensorsFile {
   size_t data_start = 0, data_size = 0;
 };
 bool is_config_dir(const std::string& path, const char* config_file, const PathAllowFn& allow_path = {});
+bool read_bounded_text_file(const std::filesystem::path& file, uint64_t max_bytes, const std::string& what,
+                            const std::string& limit_desc, std::string* out, std::string* err);
 bool read_bounded_json_file(const std::filesystem::path& file, uint64_t max_bytes, const std::string& what,
                             const std::string& limit_desc, nlohmann::json* out, std::string* err);
 bool open_safetensors(const std::string& path, SafetensorsFile* out, std::string* err);
@@ -191,7 +193,7 @@ bool read_drafter_dir(const std::string& dir, std::vector<std::unique_ptr<os::Ma
 bool is_peft_dir(const std::string& path, const PathAllowFn& allow_path = {});
 bool read_peft_dir(const std::string& dir, std::vector<std::unique_ptr<os::MappedFile>>* maps,
                    ModelFile::Contents* out, std::string* err, const PathAllowFn& allow_path = {});
-// A 4-bit (+ optional 8-bit anchor) packed LoRA adapter (patch-packed-1 safetensors): either a standalone
+// A 4-bit (+ optional 8-bit anchor) packed LoRA adapter (packed_lora.cpp; patch-packed-1 safetensors): a standalone
 // .safetensors file or a directory holding a single patch-packed-1 .safetensors file, zero-copy mapped with
 // FLYX_DT_LORA_Q4_64 / FLYX_DT_LORA_Q8_64 tensor views in logical shapes [r, in] / [r, out].
 bool is_packed_lora(const std::string& path, const PathAllowFn& allow_path = {});

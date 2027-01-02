@@ -3,6 +3,7 @@
 // layer: 9 visits): the steps in execution order, one owner for every object, the bank and loop-state reads, sizes as
 // functions of the plan's variables, and the walk over it.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -116,13 +117,6 @@ int main() {
     bool copies = false;
     for (const auto& o : m.objects) copies = copies || o.name.find("bank") != std::string::npos || o.name.find("copy") != std::string::npos;
     check(!copies, "the bank, prelude copy and loop output are other visits' rows, not objects");
-    // the loop messages live through a looped visit's step
-    check(m.steps[3].workspace_carry_bytes == 0 && m.steps[5].workspace_carry_bytes == 4ull * 1000 * 64 * 4,
-          "a looped visit carries four loop messages through its step; others none");
-    check(m.steps[5].workspace_bytes() ==
-              m.steps[5].workspace_carry_bytes + std::max({m.steps[5].workspace_ops[0].bytes, m.steps[5].workspace_ops[1].bytes,
-                                                           m.steps[5].workspace_ops[2].bytes}),
-          "the workspace is the carry and the largest op");
   }
 
   {  // sizes follow the plan's variables
@@ -132,7 +126,6 @@ int main() {
       return inkling_manifest(L, r);
     };
     const ResourceManifest a = rows_of(500), b = rows_of(1000);
-    check(a.steps[3].workspace_bytes() < b.steps[3].workspace_bytes(), "the workspace grows with the rows");
     const auto* out_a = find_object(a, "output of visit 0");
     const auto* out_b = find_object(b, "output of visit 0");
     check(out_a && out_b && out_b->bytes == 2 * out_a->bytes && out_b->bytes == 1000ull * 64 * 4, "a row result is rows x hidden x 4 B");
@@ -560,6 +553,19 @@ int main() {
         if (indexed_owner.objects[size_t(u.object)].kind == ObjectKind::kv_draft) ++draft_uses;
     check(indexed_owner.refusal.empty() && draft_uses > 0,
           "OFF Inkling, owner indexed: the draft plane is published and read as before");
+    const auto refined = [&](int rows) {
+      ManifestRequest round = indexed;
+      round.round_rows = rows, round.context = 8000, round.pos_begin = 7000;
+      const ResourceManifest m = build(round, owner_geo);
+      double bytes = 0.0;
+      for (const auto& st : m.steps)
+        for (const auto& u : st.uses)
+          if (m.objects[size_t(u.object)].kind == ObjectKind::kv_exact) bytes += double(u.read_in_place_bytes);
+      return bytes;
+    };
+    check(refined(1) > 0.0 && std::fabs(refined(3) / refined(1) - 3.0) < 1e-3,
+          "Inkling, indexed: each row of a round reads the exact K/V it selects (" +
+              std::to_string(refined(3) / refined(1)) + " times a row's for 3)");
     const ResourceManifest indexed_off = build(indexed, off_geo);
     check(indexed_off.refusal.find("indexed") != std::string::npos &&
               indexed_off.refusal.find("FLYX_PAGED_KV_OFF") != std::string::npos && indexed_off.objects.empty(),

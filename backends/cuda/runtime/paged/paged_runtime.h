@@ -5,26 +5,27 @@
 
 #include "backends/cuda/runtime/device_budget.h"
 #include "backends/cuda/runtime/paged/cuda_transfer_backend.h"
-#include "backends/cuda/runtime/paged/evict_schedule.h"
+#include "backends/cuda/runtime/paged/evictions.h"
 #include "backends/cuda/runtime/paged/host_transfer_engine.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 #include "backends/cuda/runtime/paged/page_pool.h"
 #include "backends/cuda/runtime/paged/pageable_pool.h"
+#include "backends/cuda/runtime/paged/pool_contents.h"
+#include "backends/cuda/runtime/paged/resident_holds.h"
+#include "backends/cuda/runtime/paged/session_objects.h"
 #include "backends/cuda/runtime/paged/settled_weights.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
+#include "backends/cuda/runtime/paged/vmm_cost.h"
 #include "flyx/backend_abi.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
-#include <exception>
 #include <functional>
 #include <limits>
-#include <memory>
-#include <mutex>
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -83,13 +84,13 @@ class PagedRuntime {
   bool is_resident_object(int tid) const;
   bool is_host_read_object(int tid) const { return host_read_tids_.count(tid) != 0; }
   // A decode plan's streamed dense weights (dense_weights kept streamed in phase 1): the decode rounds copy each into
-  // the dense decode ring a layer ahead (bind_weights.h decode_dense_*), outside the step lists.
+  // the dense decode ring ahead of its reads (bind_weights.h decode_dense_*), outside the step lists.
   bool is_decode_streamed_object(int tid) const { return decode_streamed_tids_.count(tid) != 0; }
   uint64_t kv_draft_epoch(int tid) const {
     const auto it = kv_draft_epoch_.find(tid);
     return it != kv_draft_epoch_.end() ? it->second : 0;
   }
-  size_t resident_bytes_for_object(int tid) const;  // pinned bytes for tid (0 when not resident)
+  size_t resident_bytes_for_object(int tid) const { return holds_.bytes(tid); }
   const uint8_t* resident_device_ptr(int tid) const;  // fixed VA or shared-pool ptr (nullptr when not resident)
   // Where a copy enqueued inside a lane's work writes `bytes` from `host_src` for `tid`, checked against the pin
   // (nullptr for no bytes).
@@ -124,27 +125,12 @@ class PagedRuntime {
   }
   bool is_dual_copy_host(int tid) const { return dual_copy_host_tids_.count(tid) != 0; }
 
-  // Async reverse-layer eviction fences (Cut 3b/3c): owned by PagedRuntime so they span across
-  // enter_prefill -> bind_paged_weights -> tail_preload -> StepExecutor steps -> finish/abort/enter_decode.
-  bool has_pending_evictions() const noexcept { return evict_tracker_.pending_count() > 0; }
-  bool has_pending_eviction_for_object(int tid) const noexcept { return evict_pending_tids_.count(tid) != 0; }
-  void poll_evictions();
-  void wait_evict_fences_for_range(cudaStream_t stream, size_t lo, size_t hi);
-  void wait_evict_for_object(int tid, cudaStream_t stream, bool host_cpu_read);
-  bool poll_evict_object_ready(int tid);
-  std::vector<cudaEvent_t> collect_evict_events_for_range(size_t lo, size_t hi);
-  std::vector<cudaEvent_t> collect_evict_events_for_object(int tid);
-  void drain_evictions();
-  void record_promoted_slots(const std::vector<PromotedArenaSlot>& slots);
+  // What leaves the pool beside the pass: from the phase switch that started it to the end of the pass.
+  Evictions& evictions() { return evictions_; }
 
   // Shared pre-mapped phase pool (prefill <-> decode zero-VMM transitions): phase-switching resident objects live
-  // inside ObjectTable::stream_arena_va_ sized to max(prefill_pool_end, decode_pool_end). Decode-resident weights
-  // outside the prefill's arena survive it untouched and need zero re-copy on warm requests.
-  struct PoolSlot {
-    int tid = -1;
-    size_t offset = 0;
-    size_t bytes = 0;
-  };
+  // in the streaming arena (ObjectTable::arena), sized to max(prefill_pool_end, decode_pool_end). Decode-resident
+  // weights outside the prefill's part survive it untouched and need zero re-copy on warm requests.
   bool has_shared_phase_pool() const { return shared_phase_pool_enabled_; }
   bool is_pool_contents_valid(int tid, size_t bytes) const;
   bool is_high_zone_vram_valid(int tid, size_t bytes) const;
@@ -168,7 +154,7 @@ class PagedRuntime {
   };
   PoolSpan decode_ring_span() const {
     if (decode_ring_end_ <= decode_ring_begin_) return {};
-    return {table_.stream_arena_ptr() + decode_ring_begin_, decode_ring_end_ - decode_ring_begin_};
+    return {table_.arena().ptr() + decode_ring_begin_, decode_ring_end_ - decode_ring_begin_};
   }
 
   // Reserve (or verify) the single fixed-VA step workspace object of at least `va_bytes`.
@@ -195,14 +181,14 @@ class PagedRuntime {
   int plan_pull_ahead() const { return pull_ahead_; }
   // Every range pinned as resident at load_plan (the executor never releases one): the objects' own fixed-VA ranges,
   // and the shared pool's slots, whole objects (object, 0, bytes).
-  const std::vector<StepPiece>& fixed_resident_pieces() const { return fixed_resident_holds_; }
-  const std::vector<StepPiece>& pool_resident_pieces() const { return pool_resident_holds_; }
+  const std::vector<StepPiece>& fixed_resident_pieces() const { return holds_.fixed(); }
+  const std::vector<StepPiece>& pool_resident_pieces() const { return holds_.pool(); }
   // Weight objects pinned as resident in the last committed decode (phase 1) plan; used to preload
   // decode-resident weights asynchronously during the tail of subsequent prefill passes within VRAM headroom.
   const std::vector<StepPiece>& last_decode_resident_holds() const { return last_decode_resident_holds_; }
   int workspace_object() const { return workspace_id_; }
-  size_t stream_arena_mapped_bytes() const { return table_.stream_arena_mapped_bytes(); }
-  size_t stream_arena_live_bytes() const { return table_.stream_arena_live_bytes(); }
+  size_t stream_arena_mapped_bytes() const { return table_.arena().mapped_bytes(); }
+  size_t stream_arena_live_bytes() const { return table_.arena().live_bytes(); }
   struct LoadDiag {
     DeviceBudget device;
     double layout_ms = 0.0;
@@ -258,15 +244,8 @@ class PagedRuntime {
   int plan_rows() const { return plan_rows_; }
   int plan_sub_rows() const { return plan_sub_rows_; }
   int plan_order() const { return plan_order_; }
-  bool workspace_in_arena() const { return workspace_in_arena_; }
   size_t carried_prefill_bytes() const { return carried_prefill_bytes_; }
   size_t carried_prefill_offset() const { return prefill_arena_begin_; }  // where they begin in the pool
-  bool owns_prefill_workspace_in_arena(int rows, int sub_rows) const {
-    if (!has_plan_ || plan_phase_ != 0u || !workspace_in_arena_ || rows != plan_rows_) return false;
-    const int eff_sub = (sub_rows > 0 && sub_rows < rows) ? sub_rows : rows;
-    const int plan_eff_sub = (plan_sub_rows_ > 0 && plan_sub_rows_ < plan_rows_) ? plan_sub_rows_ : plan_rows_;
-    return eff_sub == plan_eff_sub;
-  }
   bool owns_carried_prefill_in_arena(int rows, int sub_rows) const {
     if (!has_plan_ || plan_phase_ != 0u || carried_prefill_bytes_ == 0 || rows != plan_rows_) return false;
     const int eff_sub = (sub_rows > 0 && sub_rows < rows) ? sub_rows : rows;
@@ -283,9 +262,11 @@ class PagedRuntime {
   // Each live session owns one set of fixed VAs. Retired sets can be reused only after stream drain.
   void attach_session(uint64_t id);
   void detach_session(uint64_t id);
-  int session_object(uint64_t id, int template_tid) const;
+  int session_object(uint64_t id, int template_tid) const { return sessions_.object(id, template_tid); }
   uint64_t active_session() const { return active_session_; }
-  void other_session_bytes(uint64_t id, uint64_t& device, uint64_t& pinned, uint64_t& pageable) const;
+  void other_session_bytes(uint64_t id, uint64_t& device, uint64_t& pinned, uint64_t& pageable) const {
+    sessions_.other_bytes(id, device, pinned, pageable);
+  }
 
   ObjectTable& objects() { return table_; }
   const ObjectTable& objects() const { return table_; }
@@ -298,6 +279,8 @@ class PagedRuntime {
   StepExecutor& executor() { return executor_; }
   const StepExecutor& executor() const { return executor_; }
   const StepLists& lists() const { return lists_; }
+  // Ends the executor's pass.  With `return_to_decode`, what it pulled into its decode slots is valid there.
+  void finish_pass(bool return_to_decode);
 
   // Direct-mapped K/V ranges (bind_kv.h): whole-cache ranges a sequence without a matching published
   // plan (load calibration) runs on. Held until the next load_plan, which releases them before any
@@ -352,15 +335,11 @@ class PagedRuntime {
   void unsettle() noexcept { settled_ = false; }
   // A record's host copy as fill_live_host_tier codes it.
   static uint8_t live_host_tier(const ObjectRecord& rec) noexcept;
-  void arm_async_evictions(std::vector<EvictSegment> segments);
-  void probe_vmm_cost();
   void note_backing_change() noexcept { backing_epoch_.fetch_add(1, std::memory_order_acq_rel); }
   void drain_transition_copies() noexcept;
   void release_transition_resources() noexcept;
   // Release every held resident range, newest first (best effort, never throws).
   void retire_resident_holds() noexcept;
-  // Pool contents past `mapped_bytes` were unmapped: no entry there is valid any more.
-  void drop_pool_validity_past(size_t mapped_bytes) noexcept;
 
   PagePool dev_pool_;
   PagePool host_pool_;
@@ -371,61 +350,17 @@ class PagedRuntime {
   // Between transfer_engine_ (the background lane's pageable restores use it) and executor_ (whose copies use its
   // streams): ~PagedRuntime cancels the background lane first.
   TransferLanes lanes_;
-  struct EvictBridgeImpl final : EvictFenceBridge {
-    PagedRuntime* owner = nullptr;
-    bool has_pending_eviction_for_object(int object) const noexcept override {
-      return owner->has_pending_eviction_for_object(object);
-    }
-    void wait_evict_fences_for_range(cudaStream_t stream, size_t lo, size_t hi) override {
-      owner->wait_evict_fences_for_range(stream, lo, hi);
-    }
-    void wait_evict_for_object(int object, cudaStream_t stream, bool host_cpu_read) override {
-      owner->wait_evict_for_object(object, stream, host_cpu_read);
-    }
-    bool poll_evict_object_ready(int object) override { return owner->poll_evict_object_ready(object); }
-    void poll_evictions() override { owner->poll_evictions(); }
-    void drain_evictions() override { owner->drain_evictions(); }
-    void record_promoted_slots(const std::vector<PromotedArenaSlot>& slots) override {
-      owner->record_promoted_slots(slots);
-    }
-  };
-  EvictBridgeImpl evict_bridge_;
+  Evictions evictions_;
   StepExecutor executor_;
   StepLists lists_;
   // lanes_'s kD2H and kH2DCritical streams (evictions; a phase switch's promotions, relocations, restores).
   cudaStream_t d2h_stream_ = nullptr;
   cudaStream_t h2d_stream_ = nullptr;
 
-  struct ActiveEvictSegment {
-    uint64_t epoch = 0;
-    size_t seg_idx = 0;
-    EvictSegment spec;
-    cudaEvent_t d2h_event = nullptr;
-    bool d2h_recorded = false;
-    bool d2h_done = false;
-    bool host_done = false;
-    std::unordered_set<int> host_valid_applied;
-    ~ActiveEvictSegment() {
-      if (d2h_event) (void)cudaEventDestroy(d2h_event);
-    }
-  };
-  ActiveEvictSegment* find_active_evict_seg(EvictSegmentRef ref) const noexcept;
-  void wait_segment_d2h_recorded(ActiveEvictSegment* seg);
-  mutable std::mutex evict_mu_;
-  std::condition_variable evict_cv_;
-  std::exception_ptr evict_ring_err_;
-  std::vector<std::pair<uint64_t, int>> evict_pageable_done_items_;
-  EvictFenceTracker evict_tracker_;
-  std::vector<std::unique_ptr<ActiveEvictSegment>> active_evict_segs_;
-  std::unordered_set<int> evict_pending_tids_;
-
   uint32_t active_classes_mask_ = kAllObjectClasses;
-  flyx_res_vmm_cost vmm_cost_{};
+  flyx_res_vmm_cost vmm_cost_;
 
-  using SessionObjects = std::unordered_map<int, int>;  // template tid -> private tid
-  std::unordered_map<uint64_t, SessionObjects> sessions_;
-  std::vector<SessionObjects> idle_sessions_;
-  std::unordered_map<int, uint64_t> session_of_;
+  SessionObjects sessions_;
   uint64_t active_session_ = 0;
   std::vector<int> manifest_to_table_;
   int workspace_id_ = -1;
@@ -433,25 +368,14 @@ class PagedRuntime {
   bool has_plan_ = false;
   // Read by launches under residency_mu shared while seq_free's drain gives direct holds back without it: atomic.
   std::atomic<uint64_t> backing_epoch_{1};
-  bool workspace_in_arena_ = false;
   uint32_t plan_phase_ = 2u;
   int pull_ahead_ = 1;
-  // What the plan holds resident: ranges backed by per-object fixed VAs, and shared-pool slots (or objects of classes
-  // outside the plan's, carried).  An object is in one of the two.
-  std::vector<StepPiece> fixed_resident_holds_;
-  std::vector<StepPiece> pool_resident_holds_;
-  std::vector<size_t> resident_bytes_by_tid_;               // O(1) mirror of both, indexed by table object id
-  void set_resident_bytes_index(int tid, size_t bytes);
-  void add_resident_bytes_index(const std::vector<StepPiece>& holds);
-  // The holds become these two, and the index theirs.
-  void set_resident_holds(std::vector<StepPiece> fixed, std::vector<StepPiece> pool);
-  void set_fixed_resident_holds(std::vector<StepPiece> fixed);
-  // Object `tid`'s fixed-VA holds become `pieces`.
-  void replace_fixed_holds(int tid, const std::vector<StepPiece>& pieces);
+  ResidentHolds holds_;  // the plan's (or objects of classes outside the plan's, carried)
   std::vector<StepPiece> last_decode_resident_holds_;
   SettledWeights settled_weights_;
   bool settled_ = false;
   uint64_t settled_changes_ = 0;                            // table_.weight_changes() when they settled
+  uint64_t settled_contents_ = 0;                           // contents_.changes() then
   std::unordered_set<int> host_read_tids_;                // active-class objects placed in Keep::host_read (GPU-accessible pinned host)
   std::unordered_set<int> decode_streamed_tids_;          // phase 1: dense-class weights the decode rounds stream
   std::unordered_map<int, uint64_t> kv_draft_epoch_;      // bumped whenever a kv_draft object's backing changes or is clobbered
@@ -461,9 +385,8 @@ class PagedRuntime {
   std::unordered_map<int, PoolSlot> first_pack_planned_slots_;  // core-assigned offsets from place_weights
   std::unordered_set<int> first_pack_pool_tids_;          // weights place_first_pack_in_pool put in the shared pool
   std::unordered_set<int> dual_copy_host_tids_;           // low-prefix pool weights keeping a pinned host mirror
-  size_t load_arena_bytes_ = 0;                           // the last phase-2 plan's stream_arena_bytes
   bool shared_phase_pool_enabled_ = false;
-  std::unordered_map<int, PoolSlot> decode_pool_layout_;    // deterministic offsets inside stream_arena_va_ for decode
+  std::unordered_map<int, PoolSlot> decode_pool_layout_;    // deterministic arena offsets for decode
   size_t decode_pool_end_bytes_ = 0;
   size_t prefill_pool_end_bytes_ = 0;                       // end of what the last prefill touched
   // The farthest end any prefill since the plan was cleared touched: a decode publish keeps the arena mapped that far
@@ -474,14 +397,8 @@ class PagedRuntime {
   size_t decode_ring_begin_ = 0;                            // the bound decode plan's arena: its dense ring's slots
   size_t decode_ring_end_ = 0;
   size_t carried_prefill_bytes_ = 0;                        // the arena's first bytes, for the carried prefill bufs
-  uintptr_t pool_valid_va_base_ = 0;
-  std::unordered_map<int, PoolSlot> pool_valid_contents_;   // pool-resident objects whose GPU bytes are currently valid
-  std::map<size_t, PoolSlot> pool_valid_spans_;             // pairwise-disjoint offset index for pool_valid_contents_
+  PoolContents contents_;
   std::unordered_set<int> last_promoted_tids_;              // objects promoted in-place by the last clean final prefill pass
-  void clear_pool_valid_contents() noexcept;
-  void erase_pool_valid_tid(int tid) noexcept;
-  std::unordered_map<int, PoolSlot>::iterator erase_pool_valid_it(
-      std::unordered_map<int, PoolSlot>::iterator it) noexcept;
   std::unordered_map<int, size_t> runtime_populated_;       // fixed-VA objects populated in VRAM by load_plan / single-copy move
   std::vector<StepPiece> direct_holds_;                 // ranges acquired by ensure_direct_range, in order
   std::unordered_map<int, size_t> direct_held_end_;     // object id -> mapped end held directly at offset 0

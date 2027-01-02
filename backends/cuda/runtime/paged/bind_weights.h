@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <map>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -72,7 +73,8 @@ int drafter_expert_block(const flyx_bmodel* m);
 
 // The MTP block whose layer is two drafter_weights parts (models/drafters/drafter_tree.h, mtp_weight_parts_refusal:
 // hyper-connections, the model's only embedding and head), -1 for none.  Its prefill context is a drafter context
-// step (regions/plan.cpp), whatever the weights' migration: the manifest names that step whenever it names the parts.
+// step (regions/pass_steps.cpp), whatever the weights' migration: the manifest names that step whenever it names the
+// parts.
 int paged_mtp_part_block(const flyx_bmodel* m);
 
 // Read per-logical-expert routing hits from a migrated paged MoE layer's route_histogram (prefill + decode counters).
@@ -90,8 +92,8 @@ bool paged_layer_profile_weights(const flyx_bmodel* m, int block_index, std::pai
 void profile_request_boundary(flyx_bmodel* m, const void* seq, cudaStream_t stream, bool begin) noexcept;
 
 // A migrated paged MoE block (stacked gate|up or gate and up stored apart), as paged_gather.h's functions take it (its
-// bound group tables, its projections' planes; the whole-layer matrices bind_paged_layer_mats left on it).  The layer
-// (moe_layer), the probe and the flags build it here alone.
+// bound group tables, its projections' planes, its whole-layer matrices).  The layer (moe_layer), the probe and the
+// flags build it here alone.
 PagedGatherLayer paged_gather_layer(const MoeBlock& moe);
 
 // Read-only getter for the one-time paged gather micro-probe results (returns false until measured): the rates of the
@@ -100,10 +102,13 @@ bool read_paged_gather_probe(const flyx_bmodel* m, double* r1_ovh_ms, double* r1
                              double* multi_save_ms);
 
 // Gate 4 evidence for one MoE block (plan_facts' cpu_gpu_order and cold_layer_caps' CPU_EXACT read only this): the
-// CPU's cold-expert arithmetic is the GPU kernel's bit for bit (Q8_0, or NVFP4 under q8 rounds; SwiGLU or SiTU with
-// no bias; stacked gate|up or separately stored gate and up with matching bit-exact dtypes). Reads described_experts
-// metadata when skeleton weights are not yet bound. The caller adds exact SiTU.
+// CPU's cold-expert arithmetic is the GPU kernel's bit for bit (Q8_0, or NVFP4 under q8 rounds; moe_act_base's
+// activations; stacked gate|up or separately stored gate and up with matching bit-exact dtypes). Reads
+// described_experts metadata when skeleton weights are not yet bound. The caller adds the exact activation.
 bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds);
+// Adds the number of the block's expert weights to `values`, under the type the CPU's workers take them in
+// (hybrid_mailbox.h cold_split_dot_type's); those the rounds leave to the GPU are not counted.
+void add_cold_cpu_values(const MoeBlock& moe, int rounds, std::map<int, double>* values);
 
 // The option gate for the automatic split of a decode cache's misses. Also used before weights are bound.
 bool cache_split_auto(const flyx_bmodel* m);
@@ -137,14 +142,17 @@ void release_pageable_stage(flyx_bmodel* m);
 // Holds the stage the bound decode plan's rounds take (bind_paged_weights sized it), after the publish's pool gave
 // back the pages that plan does not hold: an allocation that fails fails the publish, never a round.
 void take_pageable_stage(flyx_bmodel* m);
-// Of each of `n` layout objects, the bytes of its packing the CPU's MLP reads in place, which the decode dense ring
-// leaves in host memory (DenseObject::cpu_hi - cpu_lo; 0 for any other object): flyx_res_layout's
-// out_object_cpu_mlp_bytes, after place_weights packed the objects.
-void report_cpu_mlp_bytes(const flyx_bmodel* m, const flyx_res_object* objects, uint32_t n, uint64_t* out);
+// Of each of `n` layout objects, how the decode dense ring carries it, after place_weights packed them (either array
+// may be null; 0 for an object that is no layer's dense weights): the bytes of its packing the CPU's MLP reads in
+// place, which the ring leaves in host memory (DenseObject::cpu_hi - cpu_lo: flyx_res_layout's
+// out_object_cpu_mlp_bytes), and those of the blocks it copies apart from the rest (DenseObject::lead_bytes:
+// out_object_lead_bytes).
+void report_dense_parts(const flyx_bmodel* m, const flyx_res_object* objects, uint32_t n, uint64_t* cpu_mlp,
+                        uint64_t* lead);
 
-// Refresh streamed weight pointers (expert_group dev_bases + paged_groups, dense_weights, embed_weights,
-// head_weights) from ObjectTable for the active step on compute stream `st`. Called from PagedPassScope::begin_step
-// after StepExecutor::begin_step has bound the step's streaming-arena offsets and ordered `st` after pull_done_.
+// Refresh streamed weight pointers (expert_group dev_bases, dense_weights, embed_weights, head_weights)
+// from ObjectTable for the active step on compute stream `st`. Called from PagedPassScope::begin_step
+// after StepExecutor::begin_step has bound the step's streaming-arena offsets and ordered `st` after its pull.
 void rebind_step_weight_pointers(flyx_bmodel* m, int step_kind, int physical_layer, cudaStream_t st);
 
 // Restore every weight block pointer and expert dev_bases table to its plan-publish fixed-VA / host_read baseline
@@ -159,23 +167,26 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
                                    cudaStream_t st);
 
 // The decode dense ring (decode_dense_ring.cpp) for a round's nodes [begin, end) of `p` on compute stream `st`: begin
-// orders the round's ring objects (streamed dense layers, CPU dense layers' rests) and copies the first; acquire, ahead
-// of a node of `block`, waits for its object's copy, binds the object to its slot and copies the one after it into the
-// other; end binds the objects back to their baselines.  No-ops unless the bound decode plan streams dense weights or
-// runs dense MLPs on the CPU (paged_streamed_dense_decode).
+// orders the parts the round reads (of the streamed dense layers, and of the CPU dense layers' rests), binds their
+// objects to the ring's slots and copies the first into each; turn, ahead of a node of `block`, takes the slot of the
+// part read so far for the next one it holds and waits for the copy of the part the node reads; end binds the objects
+// back to their baselines.  No-ops unless the bound decode plan streams dense weights or runs dense MLPs on the CPU
+// (paged_streamed_dense_decode).
 void decode_dense_round_begin(flyx_bmodel* m, const flyx_plan* p, size_t begin, size_t end, cudaStream_t st);
-bool decode_dense_will_switch(const flyx_bmodel* m, int block);
-void decode_dense_acquire(flyx_bmodel* m, int block, cudaStream_t st);
-bool decode_dense_in_fallback(const flyx_bmodel* m);
+void decode_dense_turn(flyx_bmodel* m, int block, cudaStream_t st);
 void decode_dense_round_end(flyx_bmodel* m, cudaStream_t st);
+// Whether a turn ahead of a node of `block` does anything: what the nodes before it left to be launched goes first.
+bool decode_dense_turns(const flyx_bmodel* m, int block);
+// Whether a node of `next`, right after one of `block`, reads a part the ring lands for it: nothing of the next node's
+// weights may be read ahead of its turn.
+bool decode_dense_lands_at(const flyx_bmodel* m, int block, int next);
 
-// One segment of a segmented decode round (runtime/runner.cpp): partitioned at DecodeDenseRing object-entry boundaries
-// and eager CPU-MLP (MlpBlock::paged_cpu_mlp) cuts so resident prefixes, streamed layers, and tails each capture into
-// fixed-address CUDA graphs without mutating ring slots mid-capture.
+// One segment of a segmented decode round (runtime/runner.cpp): cut at the decode dense ring's turns and around eager
+// CPU MLPs (MlpBlock::paged_cpu_mlp), so that resident layers, a streamed layer's parts and tails each capture into
+// fixed-address CUDA graphs without a copy into the ring mid-capture.
 struct DecodeDenseSegment {
   size_t begin = 0, end = 0;     // [begin, end) node indices in flyx_plan
-  int acquire_block = -1;        // >= 0: call decode_dense_acquire(m, acquire_block, st) ahead of this segment
-  size_t ring_slot_step = 0;     // ordinal c in DecodeDenseRing::order (capture binds slot c % 2)
+  bool ring_turn = false;        // call decode_dense_turn ahead of it, for its first node's block
   bool eager_cpu_mlp = false;    // true: 1-node [begin, begin+1) MlpBlock with paged_cpu_mlp; executed eagerly
   bool copy_ring_tail = false;   // true on the final graphed segment (appends copy_ring(s))
 };
@@ -186,9 +197,8 @@ std::vector<DecodeDenseSegment> decode_dense_plan_segments(const flyx_bmodel* m,
 // ran release_pageable_stage() (quiescing the ring) before throwing.  Under residency_mu exclusive.
 void restore_decode_dense_ring_after_failed_publish(flyx_bmodel* m);
 
-// RAII guard for dry segmented graph capture (zero DMA, zero PassMark mutations): holds dense_ring_mu, binds each
-// segment's ring object directly to its deterministic slot address r.base + (step % 2) * slot_stride, and restores
-// baselines before releasing dense_ring_mu on destruction.
+// RAII guard for dry segmented graph capture (zero DMA, zero PassMark mutations): holds dense_ring_mu, binds the ring's
+// objects to their places in the slots, and restores baselines before releasing dense_ring_mu on destruction.
 struct DecodeDenseCaptureBindGuard {
   std::unique_lock<std::mutex> ring_lock;
   flyx_bmodel* m = nullptr;
@@ -198,7 +208,6 @@ struct DecodeDenseCaptureBindGuard {
   DecodeDenseCaptureBindGuard(const DecodeDenseCaptureBindGuard&) = delete;
   DecodeDenseCaptureBindGuard& operator=(const DecodeDenseCaptureBindGuard&) = delete;
 
-  void bind_for_segment(int block, size_t ring_slot_step);
   ~DecodeDenseCaptureBindGuard() noexcept;
 };
 

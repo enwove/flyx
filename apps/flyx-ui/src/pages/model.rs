@@ -121,6 +121,36 @@ pub fn auto_level(v: Option<&str>) -> &'static str {
     }
 }
 
+/// The `--workload` a form field or a load names; `auto`, blank and null alike name none.
+fn named_workload(v: Option<&str>) -> Option<&str> {
+    v.map(str::trim).filter(|kind| !matches!(*kind, "" | "auto"))
+}
+
+/// The `--first-output-weight` a load gives; `auto` and null alike give none.
+fn given_weight(v: Option<AutoOrF64>) -> Option<f64> {
+    match v {
+        Some(AutoOrF64::Value(weight)) => Some(weight),
+        _ => None,
+    }
+}
+
+/// The `workload` and `first_output_weight` a load posts for the form. A blank field posts `auto` beside a loaded
+/// model, which clears the setting whatever the server's flags say, and nothing before any load, which keeps them.
+pub fn posted_objective(
+    f: &LoadFormState,
+    has_loaded: bool,
+) -> (Option<String>, Option<AutoOrF64>) {
+    let workload = named_workload(Some(&f.workload))
+        .or_else(|| has_loaded.then_some("auto"))
+        .map(str::to_owned);
+    // A number goes as typed: the server says why it refuses one.
+    let first_output_weight = match f.first_output_weight.trim().parse::<f64>() {
+        Ok(v) if v.is_finite() => Some(AutoOrF64::Value(v)),
+        _ => has_loaded.then_some(AutoOrF64::Auto),
+    };
+    (workload, first_output_weight)
+}
+
 pub fn is_standalone(m: &LocalModelEntry) -> bool {
     !matches!(m.kind.as_str(), "drafter" | "mmproj" | "lora")
 }
@@ -366,6 +396,13 @@ pub fn form_of(w: &LoadWant) -> LoadFormState {
         kv_gpu,
         vram_reserve,
         ram_reserve,
+        workload: named_workload(w.workload.as_deref())
+            .unwrap_or_default()
+            .to_owned(),
+        // Every digit: a rounded weight would load as another one.
+        first_output_weight: given_weight(w.first_output_weight)
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
         name: w.name.clone().unwrap_or_default(),
         prefer,
         shards: w.shards.iter().filter(|s| !s.is_empty()).cloned().collect(),
@@ -450,6 +487,8 @@ pub fn build_load_want(model: &str, f: &LoadFormState, has_loaded: bool) -> Load
         Ok(v) if v.is_finite() && v >= 0.0 => Some(AutoOrF64::Value(v)),
         _ => has_loaded.then_some(AutoOrF64::Auto),
     };
+
+    let (workload, first_output_weight) = posted_objective(f, has_loaded);
 
     let (drafter, drafters) = if !f.spec {
         (Some(String::new()), Vec::new())
@@ -547,6 +586,8 @@ pub fn build_load_want(model: &str, f: &LoadFormState, has_loaded: bool) -> Load
         speculative: Some(f.spec),
         prefer: f.prefer.clone().filter(|s| !s.is_empty()),
         auto,
+        workload,
+        first_output_weight,
         kv,
         kv_ram,
         kv_gpu,
@@ -580,7 +621,16 @@ pub fn build_load_want_for_target(
         return build_load_want(target_model, form, false);
     };
     if target_model.trim().is_empty() || target_model.trim() == base.model {
-        return build_load_want(target_model, form, true);
+        let mut want = build_load_want(target_model, form, true);
+        // A failed first load may have left either field to the server. Retry it that way while the field
+        // stays blank. A remembered "auto", on the other hand, must still override the server's flag.
+        if base.workload.is_none() && want.workload.as_deref() == Some("auto") {
+            want.workload = None;
+        }
+        if base.first_output_weight.is_none() && want.first_output_weight == Some(AutoOrF64::Auto) {
+            want.first_output_weight = None;
+        }
+        return want;
     }
 
     let mut adjusted = form.clone();
@@ -673,6 +723,12 @@ pub fn count_form_changes(base: Option<&LoadWant>, current: &LoadFormState) -> F
         diff.general += 1;
     }
     if norm_f64(before.ram_reserve) != norm_f64(after.ram_reserve) {
+        diff.general += 1;
+    }
+    if named_workload(before.workload.as_deref()) != named_workload(after.workload.as_deref()) {
+        diff.general += 1;
+    }
+    if given_weight(before.first_output_weight) != given_weight(after.first_output_weight) {
         diff.general += 1;
     }
     if before.name.as_deref().unwrap_or("") != after.name.as_deref().unwrap_or("") {
@@ -891,6 +947,13 @@ pub fn build_cli_command(
         && !prefer.is_empty()
     {
         parts.push(format!("--prefer {prefer}"));
+    }
+
+    if let Some(workload) = named_workload(want.workload.as_deref()) {
+        parts.push(format!("--workload {workload}"));
+    }
+    if let Some(weight) = given_weight(want.first_output_weight) {
+        parts.push(format!("--first-output-weight {weight}"));
     }
 
     if want.speculative == Some(false) {
@@ -1133,11 +1196,13 @@ fn sync_state(state: &mut AppState, local: &mut ModelUiLocal) {
     };
 
     if !busy {
+        // A retry edits its own request. Keep the served form current behind the dialog.
+        let form = local.gear_stash.as_mut().unwrap_or(&mut state.model.form);
         match loaded_want {
             Some(ref lw) => {
                 let key = serde_json::to_string(lw).unwrap_or_default();
                 if state.model.synced_loaded_key.as_deref() != Some(key.as_str()) {
-                    state.model.form = form_of(lw);
+                    *form = form_of(lw);
                     state.model.synced_loaded_key = Some(key);
                     local.model_path_input = lw.model.clone();
                     local.advanced_open = None;
@@ -1145,7 +1210,7 @@ fn sync_state(state: &mut AppState, local: &mut ModelUiLocal) {
             }
             None => {
                 if state.model.synced_loaded_key.is_some() {
-                    state.model.form = LoadFormState::default();
+                    *form = LoadFormState::default();
                     state.model.synced_loaded_key = None;
                     local.advanced_open = None;
                 }
@@ -1248,6 +1313,8 @@ mod tests {
         assert_eq!(fresh.kv_gpu, None);
         assert_eq!(fresh.vram_reserve, None);
         assert_eq!(fresh.ram_reserve, None);
+        assert_eq!(fresh.workload, None);
+        assert_eq!(fresh.first_output_weight, None);
         assert_eq!(fresh.speculative, Some(true));
         assert_eq!(fresh.lookup, Some(true));
         assert_eq!(fresh.vision, Some(true));
@@ -1259,6 +1326,8 @@ mod tests {
         assert_eq!(reload.kv_gpu, Some(AutoOrU32::Auto));
         assert_eq!(reload.vram_reserve, Some(AutoOrF64::Auto));
         assert_eq!(reload.ram_reserve, Some(AutoOrF64::Auto));
+        assert_eq!(reload.workload.as_deref(), Some("auto"));
+        assert_eq!(reload.first_output_weight, Some(AutoOrF64::Auto));
         assert_eq!(reload.draft_head.as_deref(), Some("pick"));
         assert_eq!(reload.draft_weights.as_deref(), Some("auto"));
         assert_eq!(reload.vision_max_tokens, Some(0));
@@ -1274,6 +1343,8 @@ mod tests {
             kv_gpu: "16384".into(),
             vram_reserve: "1.25".into(),
             ram_reserve: "4".into(),
+            workload: "agent".into(),
+            first_output_weight: "2.5".into(),
             name: "my-qwen".into(),
             prefer: Some("quality".into()),
             shards: vec!["/models/part2.gguf".into()],
@@ -1306,6 +1377,8 @@ mod tests {
         assert_eq!(want.kv_gpu, Some(AutoOrU32::Value(16384)));
         assert_eq!(want.vram_reserve, Some(AutoOrF64::Value(1.25)));
         assert_eq!(want.ram_reserve, Some(AutoOrF64::Value(4.0)));
+        assert_eq!(want.workload.as_deref(), Some("agent"));
+        assert_eq!(want.first_output_weight, Some(AutoOrF64::Value(2.5)));
         assert_eq!(want.drafter.as_deref(), Some("dflash2"));
         assert_eq!(want.drafters, vec!["org/dflash2-draft"]);
         assert_eq!(want.width, Some(8));
@@ -1322,6 +1395,8 @@ mod tests {
 
         let roundtripped = form_of(&want);
         assert_eq!(roundtripped.auto, "aggressive");
+        assert_eq!(roundtripped.workload, "agent");
+        assert_eq!(roundtripped.first_output_weight, "2.5");
         assert_eq!(count_form_changes(Some(&want), &roundtripped).total(), 0);
 
         let mut modified = roundtripped.clone();
@@ -1368,6 +1443,8 @@ mod tests {
             kv_gpu: "8192".into(),
             vram_reserve: "1.5".into(),
             ram_reserve: "2".into(),
+            workload: "batch".into(),
+            first_output_weight: "2.5".into(),
             name: "qwen-coder".into(),
             spec: true,
             draft_source: DraftSourceMode::Custom,
@@ -1402,6 +1479,8 @@ mod tests {
         assert!(sh_full.contains("--kv-gpu 8192"));
         assert!(sh_full.contains("--vram-reserve 1.5"));
         assert!(sh_full.contains("--ram-reserve 2"));
+        assert!(sh_full.contains("--workload batch"));
+        assert!(sh_full.contains("--first-output-weight 2.5"));
         assert!(sh_full.contains("--drafter dflash2"));
         assert!(sh_full.contains("--drafter-file org/draft-model"));
         assert!(sh_full.contains("--width 6"));
@@ -1468,6 +1547,8 @@ mod tests {
             mmproj: Some("/models/model-a-mmproj.gguf".into()),
             lora: Some("/loras/model-a-lora".into()),
             name: Some("model-a-api".into()),
+            workload: Some("chat".into()),
+            first_output_weight: Some(AutoOrF64::Value(0.5)),
             prefer: Some("quality".into()),
             shards: vec!["/models/a-part2.gguf".into()],
             speculative: Some(true),
@@ -1484,11 +1565,15 @@ mod tests {
         assert_eq!(same_reload.mmproj.as_deref(), Some("/models/model-a-mmproj.gguf"));
         assert_eq!(same_reload.lora.as_deref(), Some("/loras/model-a-lora"));
         assert_eq!(same_reload.name.as_deref(), Some("model-a-api"));
+        assert_eq!(same_reload.workload.as_deref(), Some("chat"));
+        assert_eq!(same_reload.first_output_weight, Some(AutoOrF64::Value(0.5)));
 
-        // Switching to a different model keeps general settings (ctx/kv) but drops model-a companions/shards/prefer.
+        // Switching to a different model keeps general settings (ctx/kv/workload/weight) but drops model-a companions/shards/prefer.
         let switch_clean = build_load_want_for_target("org/model-b:Q4_K_M", Some(&served), &form);
         assert_eq!(switch_clean.ctx, Some(CtxSetting::Tokens(32768)));
         assert_eq!(switch_clean.kv.as_deref(), Some("fp8"));
+        assert_eq!(switch_clean.workload.as_deref(), Some("chat"));
+        assert_eq!(switch_clean.first_output_weight, Some(AutoOrF64::Value(0.5)));
         assert!(switch_clean.shards.is_empty());
         assert_eq!(switch_clean.prefer, None);
         assert!(switch_clean.drafters.is_empty());
@@ -1507,5 +1592,67 @@ mod tests {
         assert_eq!(switch_with_picks.drafter.as_deref(), Some("eagle4"));
         assert_eq!(switch_with_picks.lora.as_deref(), Some("/loras/model-b-lora"));
         assert_eq!(switch_with_picks.mmproj, None);
+    }
+
+    #[test]
+    fn workload_and_first_output_weight_are_posted_read_back_and_cleared() {
+        let with = |workload: &str, weight: &str| LoadFormState {
+            workload: workload.into(),
+            first_output_weight: weight.into(),
+            ..Default::default()
+        };
+        let body = |workload: &str, weight: &str, has_loaded: bool| {
+            serde_json::to_value(build_load_want("m", &with(workload, weight), has_loaded)).unwrap()
+        };
+
+        // Blank: absent before any load (the server's flags hold), "auto" beside a loaded model.
+        let fresh = body("", "", false);
+        assert_eq!(fresh.get("workload"), None);
+        assert_eq!(fresh.get("first_output_weight"), None);
+        let cleared = body("", "", true);
+        assert_eq!(cleared["workload"], "auto");
+        assert_eq!(cleared["first_output_weight"], "auto");
+
+        // A number goes as typed, one the server refuses too; what is no number is blank.
+        let given = body("agent", "0", false);
+        assert_eq!(given["workload"], "agent");
+        assert_eq!(given["first_output_weight"], 0.0);
+        assert_eq!(body("", " 2.5 ", true)["first_output_weight"], 2.5);
+        assert_eq!(body("", "-1", true)["first_output_weight"], -1.0);
+        assert_eq!(body("", "abc", false).get("first_output_weight"), None);
+        assert_eq!(body("", "abc", true)["first_output_weight"], "auto");
+        assert_eq!(body("", "inf", true)["first_output_weight"], "auto");
+
+        // GET /v1/load's "loaded": a workload or a weight not given is "auto", both blank here.
+        let read = |json: &str| form_of(&serde_json::from_str::<LoadWant>(json).unwrap());
+        let none = read(r#"{"model": "m", "workload": "auto", "first_output_weight": "auto"}"#);
+        assert_eq!((none.workload.as_str(), none.first_output_weight.as_str()), ("", ""));
+        let auto = read(r#"{"model": "m", "workload": "auto", "first_output_weight": 10}"#);
+        assert_eq!((auto.workload.as_str(), auto.first_output_weight.as_str()), ("", "10"));
+        let batch = read(r#"{"model": "m", "workload": "batch", "first_output_weight": 1e-4}"#);
+        assert_eq!((batch.workload.as_str(), batch.first_output_weight.as_str()), ("batch", "0.0001"));
+
+        // Each is one change of the General settings, set or cleared; a blank beside a load that gave none is none.
+        let plain: LoadWant =
+            serde_json::from_str(r#"{"model": "m", "workload": "auto", "first_output_weight": "auto"}"#)
+                .unwrap();
+        assert_eq!(count_form_changes(Some(&plain), &none).total(), 0);
+        let edited = with("chat", "0.0001");
+        assert_eq!(count_form_changes(Some(&plain), &edited).general, 2);
+        let served = build_load_want("m", &edited, true);
+        assert_eq!(count_form_changes(Some(&served), &edited).total(), 0);
+        assert_eq!(count_form_changes(Some(&served), &with("chat", "0.0002")).general, 1);
+        assert_eq!(count_form_changes(Some(&served), &with("", "")).general, 2);
+
+        // The preview names what is given, and nothing once both are cleared.
+        let preview = |form: &LoadFormState| {
+            build_cli_command(
+                &build_load_want("m", form, true),
+                ShellKind::Bash,
+                "http://127.0.0.1:8080",
+            )
+        };
+        assert_eq!(preview(&edited), "flyx serve m --workload chat --first-output-weight 0.0001");
+        assert_eq!(preview(&with("", "")), "flyx serve m");
     }
 }

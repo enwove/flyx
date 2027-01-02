@@ -46,7 +46,6 @@ struct Model {
   bool mtp;     // it has an MTP layer
   std::string sidecar;  // the file of its MTP layer (none: the model's own)
   bool shares_rounds = false;  // its rounds of several sequences run their rows together (one launch, BatchRounds)
-  bool loop_bits = true;  // its rounds through the per-group loop (moe_tables=0) give the table kernels' bits
   // Its MoE blocks run on latent rows. With expert_path=hybrid the CPU takes a share of the cache's misses
   // (expert_cache_cpu_share) alongside the cache's copies and the block's projections.
   bool latent = false;
@@ -59,6 +58,10 @@ struct Model {
 // The latent MoE blocks the backend reports it routed ahead of their mixers, counted as they launched or were captured
 // (its verbose report as the model closes; -1 where it does not say).
 long routed_ahead(const std::string& log) { return test::reported_before(log, " latent MoE blocks routed ahead"); }
+
+// The CPU's experts that the cases with expert_hybrid_wait_us=0 found late or refused, over the whole run: whether one
+// case's CPU answers all come in time is up to the machine, so only their sum is checked (main).
+long late_cases = 0, late_experts = 0;
 
 // What the backend's verbose report must say of a case's rounds, from construction to check_ran, the engines closed
 // by then.  `part` names its file, one for each that may be open at once.  A case with no checks captures nothing.
@@ -92,7 +95,9 @@ struct RoundsLog {
       const long missed = test::reported_before(said, " of them late or refused");
       const long copied = test::reported_before(said, " experts copied");
       // With the full share, every miss can fit the mailbox. A busy mailbox can still leave copies to the GPU.
-      check(cpu > 0 && copied >= (all_misses ? 0 : 1) && missed >= (late ? 1 : 0) && missed <= cpu,
+      late_cases += late;
+      late_experts += late ? missed : 0;
+      check(cpu > 0 && copied >= (all_misses ? 0 : 1) && missed >= 0 && missed <= cpu,
             what + ": the CPU took " + std::to_string(cpu) + " missing experts (" + std::to_string(missed) +
                 " late or refused), the link " + std::to_string(copied));
     }
@@ -303,12 +308,54 @@ void turns(Engine& whole, Engine& cached, int drafts, const std::string& what) {
             std::to_string(pairs) + " pairs of rounds at once)");
 }
 
+// Two sessions' replies by rounds of both and nothing else, then a third session's prompt and reply, so the prompt pass
+// binds what those rounds left on the device; greedy, then sampled.  Every token is the one of every expert on the
+// device.  `behind_others`: some of the rounds must go out while others are in flight.
+void paired_replies(Engine& whole, Engine& cached, bool behind_others, const std::string& what) {
+  auto open = [](Engine& on) {
+    auto s = std::make_unique<Session>(&on);
+    std::string err;
+    require(s->init(&err), err);
+    return s;
+  };
+  for (const bool sampled : {false, true}) {
+    // (Prompts of one pass each and replies of one length: the two sessions' rounds all run together.)
+    const auto pa = prompt_of(20, 12, 7), pb = prompt_of(17, 40, 9), pc = prompt_of(25, 70, 5);
+    GenerateRequest ra = request(pa, 24, sampled), rb = request(pb, 24, sampled), rc = request(pc, 16, sampled);
+    if (sampled) rb.sampling.seed = 9001;
+    const auto want_a = reply(*open(whole), ra), want_b = reply(*open(whole), rb), want_c = reply(*open(whole), rc);
+    auto sa = open(cached), sb = open(cached);
+    std::vector<int32_t> got_a, got_b;
+    Generation ga(sa.get(), ra, [&](std::string_view, const int32_t* ids, int n) {
+      got_a.insert(got_a.end(), ids, ids + n);
+      return true;
+    });
+    Generation gb(sb.get(), rb, [&](std::string_view, const int32_t* ids, int n) {
+      got_b.insert(got_b.end(), ids, ids + n);
+      return true;
+    });
+    int behind = 0;
+    const int paired = test::run_batched_pair(cached, ga, gb, &behind);
+    const auto got_c = reply(*open(cached), rc);
+    const std::string kind = what + (sampled ? ", sampled" : ", greedy");
+    const std::string held = " is the one of every expert on the device";
+    check(paired > 0, kind + ": two sessions' replies by " + std::to_string(paired) + " rounds of both at once");
+    if (behind_others)
+      check(behind > 0, kind + ": " + std::to_string(behind) + " of these " + std::to_string(paired) +
+                            " rounds launched behind others");
+    check(same_tokens(got_a, want_a), kind + ": the first session's reply" + held);
+    check(same_tokens(got_b, want_b), kind + ": the second session's reply" + held);
+    check(same_tokens(got_c, want_c), kind + ": a new prompt's reply after them" + held);
+  }
+}
+
 // Rounds of several sessions at once (launch_batch: one launch of every sequence's rows where the model shares its
-// rounds, BatchRounds): two sessions' replies by rounds of both and nothing else, then a third session's prompt and
-// reply, so the prompt pass binds what those rounds left on the device; then rounds of two sequences at once in flight
-// beside a third's round alone, launched in either order before any is read.  Every token, entry and row of logits is
-// the one of every expert on the device.  Returns the rounds the backend ran with their rows together (its verbose
-// report as the model closes).
+// rounds, BatchRounds): the replies of paired_replies; then rounds of two sequences at once in flight beside a third's
+// round alone, launched in either order before any is read.  Every token, entry and row of logits is the one of every
+// expert on the device.  Then paired_replies in a load without lookup, whose rounds must also go out behind others:
+// with it a round may wait for the one in flight, whose tokens can make a lookup round due.  Each load's counters say
+// that its rounds replaced experts.  Returns the rounds the first load's backend ran with their rows together (its
+// verbose report as the model closes).
 long batched(const Model& m, Engine& whole, const std::string& extra, const std::string& what) {
   const std::filesystem::path log_file =
       std::filesystem::temp_directory_path() / ("expert_cache_test_batched_" + m.name + ".log");
@@ -317,34 +364,7 @@ long batched(const Model& m, Engine& whole, const std::string& extra, const std:
     EngineOptions o = options(extra, m.experts);
     o.verbose = 1;
     auto e = load(m, o, what);
-    auto open = [](Engine& on) {
-      auto s = std::make_unique<Session>(&on);
-      std::string err;
-      require(s->init(&err), err);
-      return s;
-    };
-    for (const bool sampled : {false, true}) {
-      // (Prompts of one pass each and replies of one length: the two sessions' rounds all run together.)
-      const auto pa = prompt_of(20, 12, 7), pb = prompt_of(17, 40, 9), pc = prompt_of(25, 70, 5);
-      GenerateRequest ra = request(pa, 24, sampled), rb = request(pb, 24, sampled), rc = request(pc, 16, sampled);
-      if (sampled) rb.sampling.seed = 9001;
-      const auto want_a = reply(*open(whole), ra), want_b = reply(*open(whole), rb), want_c = reply(*open(whole), rc);
-      auto sa = open(*e), sb = open(*e);
-      std::vector<int32_t> got_a, got_b;
-      Generation ga(sa.get(), ra, [&](std::string_view, const int32_t* ids, int n) {
-        got_a.insert(got_a.end(), ids, ids + n);
-        return true;
-      });
-      Generation gb(sb.get(), rb, [&](std::string_view, const int32_t* ids, int n) {
-        got_b.insert(got_b.end(), ids, ids + n);
-        return true;
-      });
-      const int paired = test::run_batched_pair(*e, ga, gb);
-      const auto got_c = reply(*open(*e), rc);
-      check(paired > 0 && same_tokens(got_a, want_a) && same_tokens(got_b, want_b) && same_tokens(got_c, want_c),
-            what + (sampled ? ", sampled" : ", greedy") + ": two sessions' replies by " + std::to_string(paired) +
-                " rounds of both at once, then a new prompt's reply: those of every expert on the device");
-    }
+    paired_replies(whole, *e, /*behind_others=*/false, what);
     constexpr int kTurns = 24;
     std::vector<Rounds> a, b;
     for (int i = 0; i < 3; ++i) {
@@ -385,7 +405,16 @@ long batched(const Model& m, Engine& whole, const std::string& extra, const std:
     const auto s = stats_of(*e);
     check(s.layers > 0 && s.fills > 0, what + ": rounds at once replaced experts (" + counted(s) + ")");
   }
-  return test::shared_rounds_reported(log.finish());
+  const long together = test::shared_rounds_reported(log.finish());
+  EngineOptions o = options(extra, m.experts);
+  o.lookup = false;
+  o.lookup_given = true;
+  const std::string plain = what + ", no lookup";
+  auto e = load(m, o, plain);
+  paired_replies(whole, *e, /*behind_others=*/true, plain);
+  const auto s = stats_of(*e);
+  check(s.layers > 0 && s.fills > 0, plain + ": rounds at once replaced experts (" + counted(s) + ")");
+  return together;
 }
 
 // A server's requests (Scheduler, its sessions as a server's: a second one made ahead beside the rounds): each reply's
@@ -517,8 +546,6 @@ void model_cases(const Model& m, const char* only) {
                                    {"pdl=1", Case::kCache},
                                    {"pdl=0", Case::kCache},
                                    {"expert_cache=0", Case::kNone},
-                                   // Rounds that read each expert at an address of its own: no layer has a cache.
-                                   {"moe_tables=0", Case::kNone},
                                    // The copies in line, before the experts.
                                    {"expert_overlap=0", Case::kCache}};
   if (only) cases = {{only, Case::kEither}};
@@ -558,7 +585,6 @@ void model_cases(const Model& m, const char* only) {
     wide_rounds(m, *whole, m.name + ", " + std::to_string(m.experts) + " experts a layer, wide rounds");
   }
   for (const Case& c : cases) {
-    if (c.options == "moe_tables=0" && !m.loop_bits) continue;
     const std::string what =
         m.name + ", " + std::to_string(m.experts) + " experts a layer" + (c.options.empty() ? "" : ", " + c.options);
     RoundsLog log(m, c.options, "case");
@@ -659,23 +685,26 @@ int main(int argc, char** argv) {
   try {
     const std::vector<Model> models = {
         {qwen + "/qwen4_35b_q8.gguf", "qwen4_35b_q8", 24, true, {}},  // 256 experts, 8 a token, blocks of 8 bits
-        {qwen + "/qwen4exp_nvfp4.gguf", "qwen4exp_nvfp4", 8, false, {}, false, false},  // 64, 4 a token, mma
+        {qwen + "/qwen4exp_nvfp4.gguf", "qwen4exp_nvfp4", 8, false, {}},  // 64, 4 a token, mma
         {gguf + "/tiny_gemma4_moe_nvfp4.gguf", "tiny_gemma4_moe_nvfp4", 3, false, {}, true},
         {gguf + "/tiny_gpt_oss.gguf", "tiny_gpt_oss", 3, false, {}, true},
-        // Experts held as rows of bf16 that the CPU leaves to the GPU: GELU ones, and biased ones.
-        {gguf + "/tiny_gemma4_moe_f32.gguf", "tiny_gemma4_moe_f32", 3, false, {}, true, false},
-        {gguf + "/tiny_gpt_oss_f32.gguf", "tiny_gpt_oss_f32", 3, false, {}, true, false},
+        // Experts held as rows of bf16: GELU ones, and biased ones, which the CPU leaves to the GPU.
+        {gguf + "/tiny_gemma4_moe_f32.gguf", "tiny_gemma4_moe_f32", 3, false, {}, true},
+        {gguf + "/tiny_gpt_oss_f32.gguf", "tiny_gpt_oss_f32", 3, false, {}, true},
         // Squared-ReLU experts on latent rows, in MXFP4.
         {nemo + "/nemochonk-nano-MXFP4.gguf", "nemochonk_nano", 6, true, nemo + "/mtp-nemochonk-nano-MXFP4.gguf",
-         false, true, true},
+         false, true},
         {nemo + "/nemochonk-flash-MXFP4.gguf", "nemochonk_flash", 8, true, nemo + "/mtp-nemochonk-flash-MXFP4.gguf",
-         false, true, true},
+         false, true},
         // A router of 512 experts, as the real models': its rounds route ahead of the mixer.
         {nemo + "/nemochonk-wide-MXFP4.gguf", "nemochonk_wide", 6, true, nemo + "/mtp-nemochonk-wide-MXFP4.gguf",
-         false, true, true, true},
+         false, true, true},
     };
     for (const Model& m : models)
       if (argc < 5 || m.name == argv[4]) model_cases(m, argc > 5 ? argv[5] : nullptr);
+    if (late_cases)
+      check(late_experts > 0, std::to_string(late_cases) + " cases that do not wait for the CPU: " +
+                                  std::to_string(late_experts) + " of its experts late or refused");
   } catch (const std::exception& e) {
     check(false, e.what());
   }

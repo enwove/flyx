@@ -3,20 +3,26 @@
 #pragma once
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/situ_exact.h"
 #include "backends/cuda/kernels/launchers/moe.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
 
 namespace flyx::cuda {
 
-// SiTU of gate value g and up value u with its betas (beta > 0), else SwiGLU: the activation of the expert kernels'
-// instances without a MoeAct (moe.cuh moe_act_base; moe_situ_beta and moe_situ_linear_beta give a MoeAct's betas).
+// The activation of gate value g and up value u by its two betas (moe.cuh moe_act_base; moe_situ_beta and
+// moe_situ_linear_beta give a MoeAct's): SiTU (beta > 0), GELU's tanh form (beta < 0) or SwiGLU.
 __device__ __forceinline__ float situ_val(float g, float u, float beta, float linear_beta) {
+  if (beta < 0.f) return gelu_tanh(g) * u;
   if (beta > 0.f) {
     const float act = beta * tanhf(g / beta) * sigm(g);
     const float lin = linear_beta > 0.f ? (linear_beta * tanhf(u / linear_beta)) : u;
     return act * lin;
   }
   return silu(g) * u;
+}
+// The same, or with moe_situ=exact the sequence of rounded operations a CPU reproduces.
+__device__ __forceinline__ float situ_val(float g, float u, float beta, float linear_beta, bool exact) {
+  return exact ? situ_exact::situ(g, u, beta, linear_beta) : situ_val(g, u, beta, linear_beta);
 }
 
 // mact's activation (launchers/moe.cuh MoeAct) of expert e's gate value g and up value u at column col of I, its biases
@@ -43,13 +49,13 @@ __device__ __forceinline__ float moe_act_val(const MoeAct& mact, float g, float 
   return silu(g) * u;
 }
 
-// An expert kernel's activation by its instance: MACT (gpt-oss's and GELU's instances, moe_act_base false) mact's
-// (moe_act_val), else SiTU's of the two betas (situ_val).
+// An expert kernel's activation by its instance: MACT (gpt-oss's instances, moe_act_base false) mact's (moe_act_val,
+// which has no exact form), else the two betas' (situ_val), exact as asked.
 template <bool MACT>
 __device__ __forceinline__ float moe_act_of(const MoeAct& mact, float beta, float linear_beta, float g, float u, int e,
-                                            int col, int I) {
+                                            int col, int I, bool exact) {
   if constexpr (MACT) return moe_act_val(mact, g, u, e, col, I);
-  else return situ_val(g, u, beta, linear_beta);
+  else return situ_val(g, u, beta, linear_beta, exact);
 }
 
 // The down GEMM's 8-bit inputs from a swap-AB pass kernel's fused gate|up tile (moe_mxfp4_mxfp8.cu, moe_mxfp4_q8.cu):

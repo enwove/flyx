@@ -9,7 +9,8 @@
 // session's tokens.  A thinking budget on the tiny gpt-oss (harmony's control
 // tokens special in its vocabulary): the format's markers as its tokenizer
 // writes them.  Where its replies end: harmony's <|return|> and <|call|> under
-// harmony's template alone.
+// harmony's template alone.  A score and an activation capture are read as
+// replies returned whole, a generated reply as a stream.
 //
 //   request_test MODEL.flyx TEMPLATE.jinja [PREFIXED.flyx [HARMONY.gguf]]
 #include <algorithm>
@@ -123,6 +124,44 @@ void check_logprobs_validation(Engine& e, Session& s) {
   check_generate_refused(g_typical, want_relaxed, "generate rejects logprobs with accept_typical > 0");
 }
 
+// A score and an activation capture show no output as prepare_request makes them (GenerateRequest::shows_output): under
+// a load that names no workload Engine::reply_objective weighs none for them, a generated reply's as a stream's (chat's:
+// 10).  Nor does a workload the request names give a score one: chat's weight is none there, batch's wait in the queue
+// still batch's.
+void results_without_output(Engine& e, const Session& s) {
+  Request generated;
+  generated.chat = false;
+  generated.tokens = {5, 6, 7, 8};
+  Request scored = generated;
+  scored.score.emplace();
+  scored.score->continuations = {{9, 10}};
+  Request captured = generated;
+  captured.capture.emplace();
+  captured.capture->hooks = {{0, "mlp.down_proj", false, true}};
+  Request scored_as_chat = scored, scored_as_batch = scored, generated_as_batch = generated;
+  scored_as_chat.gen.workload.kind = plan::WorkloadKind::chat;
+  scored_as_batch.gen.workload.kind = generated_as_batch.gen.workload.kind = plan::WorkloadKind::batch;
+  struct Case {
+    const Request* request;
+    bool shows_output;
+    plan::ReplyObjective worth;
+    const char* what;
+  };
+  for (const Case& c : {Case{&generated, true, {10.0, true}, "a generated reply: a stream, chat's objective"},
+                        Case{&scored, false, {0.0, true}, "a score: no output to weigh"},
+                        Case{&captured, false, {0.0, true}, "an activation capture: no output to weigh"},
+                        Case{&scored_as_chat, false, {0.0, true}, "a score that names chat: no output to weigh"},
+                        Case{&scored_as_batch, false, {0.0, false}, "a score that names batch: batch's"},
+                        Case{&generated_as_batch, true, {0.0, false}, "a stream that names batch: batch's"}}) {
+    RenderedChat rc;
+    PreparedRequest p;
+    std::string err;
+    const bool ok = ready(e, s, *c.request, &rc, &p, &err);
+    check(ok && p.gen.shows_output() == c.shows_output && e.reply_objective(p.gen) == c.worth,
+          std::string(c.what) + " (" + err + ")");
+  }
+}
+
 // A tokenizer whose post-processor puts <s> before a text (MiniCPM5's; the tiny Llama's): a raw prompt is fed after
 // it, as transformers feeds it, and text that continues what the session has shown (the client never saw the <s>)
 // keeps the session's tokens.
@@ -221,7 +260,7 @@ void special_spelling_across_modes(Engine& e) {
   const int32_t im_end = tok.added_id("<|im_end|>");
   check(im_end >= 0 && tok.special(im_end), "<|im_end|> is one of the tokenizer's special tokens");
   auto count = [&](const std::vector<int32_t>& ids) { return std::count(ids.begin(), ids.end(), im_end); };
-  // Long enough that the prewarm's checkpoint is kept in host memory (snapshot_worth.h: kSnapshotFloorTokens, 256).
+  // Long enough that the prewarm's checkpoint is kept in host memory (plan::kSnapshotFloorTokens, 256).
   std::string instructions;
   while (tok.encode(instructions).size() < 300) instructions += "Answer briefly. ";
   Request warm;
@@ -966,6 +1005,7 @@ int main(int argc, char** argv) {
   empty.chat = false;
   check(!ready(e, s, empty, &rc, &p, &err) && err == "empty prompt", "no prompt at all is refused");
   check_logprobs_validation(e, s);
+  results_without_output(e, s);
   check(tok.prefix().empty(), "a tokenizer without a post-processor's tokens: no prefix (raw text as it is, above)");
   if (argc > 3) raw_prompt_after_prefix(argv[3]);
   if (argc > 4) harmony_budget(argv[4]);

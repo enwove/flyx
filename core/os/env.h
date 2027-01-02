@@ -3,11 +3,11 @@
 #pragma once
 
 #include <algorithm>
-#include <charconv>
 #include <optional>
 #include <string>
 
 #include "core/ascii.h"
+#include "core/interfaces/read_number.h"
 #include "core/os/os.h"
 
 namespace flyx::env {
@@ -72,12 +72,8 @@ inline std::optional<bool> env_bool(const char* name) {
 }
 
 inline int env_int(const char* name, int fallback, int lo, int hi) {
-  const std::string v = getenv_str(name);
-  if (v.empty()) return fallback;
-  int parsed = 0;
-  const auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), parsed);
-  if (ec != std::errc{} || ptr != v.data() + v.size()) return fallback;
-  return std::clamp(parsed, lo, hi);
+  int v = 0;
+  return interfaces::read_number(getenv_str(name), &v) ? std::clamp(v, lo, hi) : fallback;
 }
 
 inline std::string home_dir() {

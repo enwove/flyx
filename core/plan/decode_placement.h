@@ -13,13 +13,16 @@
 //     G(k) = visits x (C(0) - C(k)) is cut into the segments of its upper concave hull, each taken at its slope.  A
 //     drafter's own routed experts (an expert layer only its draft round reads: an MTP's) save that in the rounds
 //     that draft alone, G(k) x their share.
+//   - Where the user has the CPU compute a layer's cold experts, C(k) is the two processors' time side by side
+//     (HardwareSpeeds::expected_split_ms).
 //
-// This is the greedy fill of a multiple-choice knapsack's LP relaxation; the caller's fallback solves the same choice
-// by dynamic programming (steady_knapsack_dp.h).  Where the weights held whole leave room beside one that did not fit,
-// the fill is tried again without each of them in turn.
+// This is the greedy fill of a multiple-choice knapsack's LP relaxation.  Where the weights held whole leave room
+// beside one that did not fit, the fill is tried again without each of them in turn.
 //
-// A kernel cannot read pageable host memory in place, so a weight the round reads whose host copy is pageable is held
-// before anything else, and there is no answer when those do not fit or when the fill leaves such an expert cold.
+// A kernel cannot read pageable host memory in place, so a weight left off the device takes pinned memory.  Where that
+// has no room for all of them, the densest are held before anything else, until it holds the rest.  The experts left
+// cold take what pinned memory the layout then finds them (decode_host_copies.cpp); where there is none for any
+// (DecodeStep::staged_experts), a round copies those it routes to before it reads them.
 //
 // The room is a count of bytes, not a proof: the caller walks the answer over the exact manifest (resource_walk) and
 // drops from its least valuable end what that walk refuses.
@@ -33,6 +36,7 @@
 
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/pinned_cap.h"
 
 namespace flyx::plan {
 
@@ -55,7 +59,9 @@ struct PlacementIndex {
   };
   // A layer's routed experts, hottest per byte first: (share + bonus) / bytes, then the lower id.
   struct Group {
+    int layer = -1;
     int top_k = 1;
+    int hidden = 0;
     double flops_per_route = 0.0;
     int visits = 0;
     bool drafter = false;  // only a drafter's round reads them (StepKind::drafter_round): DecodeStep::draft_share
@@ -66,6 +72,7 @@ struct PlacementIndex {
   // The rates a round reads (bytes a second) and computes at.
   struct Rates {
     double mapped = 0.0;          // a read in place
+    double cold = 0.0;            // ... of an expert, or its way through a copy (DecodeStep::staged_experts)
     double hbm = 0.0;             // device memory
     double copy = 0.0;            // a gather's copy to the device
     double gather_ms = 0.0;       // what a gather costs a visit with any cold expert, and saves per expert it copies
@@ -91,10 +98,11 @@ struct PlacementIndex {
   std::vector<double> priced_reads;  // per weight
 };
 
-// A layer's routed experts per row and FLOPs per route (0: unknown).
+// A layer's routed experts per row, FLOPs per route and the width of its rows (0: unknown).
 struct LayerMoe {
   int top_k = 0;
   double flops_per_route = 0.0;
+  int hidden = 0;
 };
 using LayerMoeFn = std::function<LayerMoe(int physical_layer)>;
 
@@ -124,19 +132,21 @@ class PlacementIndexCache {
 
 // One decode round to place weights for.  The spans hold one entry per manifest object.
 struct DecodeStep {
-  const HardwareSpeeds* speeds = nullptr;  // valid()
+  const HardwareSpeeds* speeds = nullptr;
   int rows = 1;                            // the round's rows (1 + its drafts)
   double draft_share = 1.0;                // the rounds that draft, of all (plan::WorkBatch::draft_share)
+  bool cpu_experts = false;                // the CPU computes the cold experts of every layer it can
+  bool staged_experts = false;             // no cold expert's host copy is pinned
   std::span<const double> expert_share;    // an expert object's part of its layer's routes (all 0: uniform)
   std::span<const double> expert_bonus;    // what holding it on is worth besides, in share units (order only)
   std::span<const double> read_bytes;      // the bytes the round reads of a weight that is no routed expert
-  std::span<const uint8_t> host_pageable;  // its host copy is pageable
+  std::span<const uint8_t> needs_pinned;   // ... off the device, pinned memory alone serves it
+  PinnedCap pinned_room;                   // the pinned memory there is for those
   uint64_t room_bytes = 0;                 // the device bytes the held weights may take
   uint64_t granule_bytes = 1;              // the pool is mapped in whole granules
 };
 
 struct DecodePlacement {
-  bool ok = false;            // false: a pageable weight the round reads would stay on the host
   std::vector<int> resident;  // manifest ids, densest first (a segment's experts hottest first)
   std::vector<double> density;  // what each saves the round per byte held (ms / byte)
 };

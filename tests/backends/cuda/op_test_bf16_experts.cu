@@ -1,11 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// BF16 experts in paged groups (GroupedMoe::bf16): moe_bank_gate_up and moe_bank_down finding each expert through its
-// group's table, against moe_gate_up and moe_down on the layer's one matrix, bit for bit (which
+// BF16 experts in paged groups (GroupedMoe::bf16): moe_gate_up and moe_down finding each expert through its group's
+// table, against the same calls on the layer's one matrix, bit for bit (which
 // op_test_inkling2.cu, op_test_gemma4.cu, op_test_gpt_oss.cu and op_test_nemochonk_moe.cu hold to float64).  The
 // groups stand in device memory and in mapped host memory in turn, each with its experts' scales ahead of their rows,
 // a short last group's object no longer than its experts; the matrix the table's calls are given in the layer's place
 // holds NaNs, so that a value read there shows.
 #include "tests/backends/cuda/op_test.cuh"
+#include "tests/backends/cuda/moe_calls.h"
 
 #include <numeric>
 
@@ -140,8 +141,8 @@ void bf16_groups_case(const Bf16Shape& s, const Bf16Kind& kind, int R, bool tile
     Run got;
     int grouped = 0;
     const auto gate_up = [&](const Bf16Projection& p, bool fuse, float* out, int ld) {
-      grouped = paged ? moe_bank_gate_up(x, H, p.meta, d_ids, R, top_k, I, H, act, fuse, out, ld, sc, TL,
-                                         /*q8_ready=*/false, nullptr, BankRange{}, nullptr, nullptr, &p.table)
+      grouped = paged ? moe_gate_up(x, H, with_table(p.meta, p.table), d_ids, R, top_k, I, H, act, fuse, out, ld, sc,
+                                    TL)
                       : moe_gate_up(x, H, p.whole, d_ids, R, top_k, I, H, act, fuse, out, ld, sc, TL);
     };
     if (kind.separate) {
@@ -157,10 +158,11 @@ void bf16_groups_case(const Bf16Shape& s, const Bf16Kind& kind, int R, bool tile
     for (const bool adds : {false, true}) {
       CK(cuda_copy(y, y0, size_t(R) * H * sizeof(float), cudaMemcpyDeviceToDevice));
       if (paged)
-        moe_bank_down(av, I, dn.meta, d_ids, d_w, R, top_k, H, I, y, H, adds, sc, TL, nullptr, grouped,
-                      {BankRange{}, /*defer_reduce=*/false}, dn_bias, false, &dn.table);
+        moe_down(av, I, with_table(dn.meta, dn.table), d_ids, d_w, R, top_k, H, I, y, H, adds, sc, TL,
+                 [&](MoeDown& p) { p.grouped = grouped; p.bias = dn_bias; });
       else
-        moe_down(av, I, dn.whole, d_ids, d_w, R, top_k, H, I, y, H, adds, sc, TL, nullptr, grouped, dn_bias);
+        moe_down(av, I, dn.whole, d_ids, d_w, R, top_k, H, I, y, H, adds, sc, TL,
+                 [&](MoeDown& p) { p.grouped = grouped; p.bias = dn_bias; });
       (adds ? got.added : got.out) = bits(y, size_t(R) * H);
     }
     return got;

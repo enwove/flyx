@@ -5,8 +5,8 @@
 
 #include "core/plan/decode_layout.h"
 #include "core/plan/decode_round_cost.h"
-#include "core/plan/host_tier_allocator.h"
 #include "core/plan/manifest_objects.h"
+#include "core/plan/pinned_spill.h"
 #include "core/plan/request_walk.h"
 
 namespace flyx::plan {
@@ -49,12 +49,10 @@ struct KvPin {
 class KvPins {
  public:
   explicit KvPins(const DecodeTask& t) : t_(t), granule_(host_granule(t)) {
-    const auto cycle_ms = [](const auto& vmm) {
-      return vmm.map_ms_per_granule + vmm.unmap_ms_per_granule + vmm.access_ms_per_granule;
-    };
     const HardwareSpeeds* sp = t.problem.req.speeds;
-    if (sp && sp->vmm && sp->vmm->valid()) map_ms_per_granule_ = cycle_ms(*sp->vmm);
-    else if (t.problem.walk.vmm && t.problem.walk.vmm->valid()) map_ms_per_granule_ = cycle_ms(*t.problem.walk.vmm);
+    if (!sp || !sp->vmm || !sp->vmm->valid()) return;
+    const VmmCostModel& vmm = *sp->vmm;
+    map_ms_per_granule_ = vmm.map_ms_per_granule + vmm.unmap_ms_per_granule + vmm.access_ms_per_granule;
   }
 
   bool priced() const { return map_ms_per_granule_ > 0.0; }
@@ -62,10 +60,11 @@ class KvPins {
     KvPin pin;
     pin.active_bytes = t_.facts.index->committed_bytes(size_t(o.id), granule_);
     const double bytes_per_token = double(o.bytes) / double(std::max<int64_t>(t_.problem.capacity, 1));
-    const double read_bytes = double(t_.problem.selected_tokens) * bytes_per_token * double(t_.problem.rows);
+    const double selected = double(t_.problem.indexer.expected_selected_tokens(t_.problem.context));
+    const double read_bytes = selected * bytes_per_token * double(t_.problem.rows);
     pin.save_ms = read_bytes / t_.problem.stage_bytes_per_ms + kKvHostGatherCallbackMs;
     if (priced()) {
-      const double granules = double(HostTierAllocator::round_up_granule(pin.active_bytes, granule_) / granule_);
+      const double granules = double(ceil_granules(pin.active_bytes, granule_));
       pin.map_ms = (granules * map_ms_per_granule_) / double(t_.problem.req.amortization.kv_pin_rounds);
     }
     return pin;
@@ -117,7 +116,7 @@ std::unordered_set<int> layers_kept_pinned(const DecodeTask& t, const DecodeDraf
   uint64_t spillable = 0;
   for (const ResourceObject& o : t.manifest().objects) {
     if (o.kind != ObjectKind::expert_group || !d.host_read(o.id) || !d.pinned(o.id)) continue;
-    const uint64_t bytes = HostTierAllocator::round_up_granule(o.bytes, granule);
+    const uint64_t bytes = whole_granules(o.bytes, granule);
     cold[o.owner.index] += bytes;
     spillable += bytes;
   }
@@ -163,27 +162,18 @@ void spill_past_pinned_budget(const DecodeTask& t, const KvPins& pins, const std
   if (!walked.valid || cap.holds(walked.host_peak_bytes)) return;
   const double stage_rate = t.problem.stage_bytes_per_ms;
   const std::vector<double> reads = expert_reads(t);
-  DecodeTierRequest req;
-  req.num_objects = t.objects();
-  req.pinned_budget = cap;
-  req.granule_bytes = host_granule(t);
-  req.packed_boundary_granules_per_obj = 1;
-  uint64_t candidate_bytes = 0, largest_dense = 0;
+  PinnedRoom room;
+  room.cap = cap;
+  room.granule = host_granule(t);
+  std::vector<PinnedCopy> copies;
+  uint64_t copy_bytes = 0, largest_dense = 0;
   const auto add = [&](const ResourceObject& o, uint64_t bytes, double save_ms, int arena, int tie) {
-    HostTierCandidate c;
-    c.id = o.id;
-    c.logical_bytes = bytes;
-    c.aligned_granule_bytes = HostTierAllocator::round_up_granule(bytes, req.granule_bytes);
-    c.pinned_benefit_ms = save_ms;
-    c.arena_group = arena;
-    c.tie_key = tie;
-    req.candidates.push_back(c);
-    candidate_bytes += bytes;
+    copies.push_back({o.id, bytes, save_ms, arena, tie});
+    copy_bytes += bytes;
   };
   constexpr int kOwnAllocation = -1;  // outside the layers' packed expert arenas
-  std::map<int, uint64_t> layer_expert_bytes;
   for (const ResourceObject& o : t.manifest().objects) {
-    if (o.kind == ObjectKind::expert_group && o.bytes > 0) layer_expert_bytes[o.owner.index] += o.bytes;
+    if (o.kind == ObjectKind::expert_group && o.bytes > 0) room.arena_bytes[o.owner.index] += o.bytes;
     if (o.bytes == 0 || !d->host_read(o.id) || d->walk.host_pageable[size_t(o.id)] != 0) continue;
     if (o.kind == ObjectKind::expert_group) {
       if (keep_pinned.count(o.owner.index) != 0) continue;
@@ -201,19 +191,15 @@ void spill_past_pinned_budget(const DecodeTask& t, const KvPins& pins, const std
       largest_dense = std::max(largest_dense, o.bytes);
     }
   }
-  req.arena_group_max_bytes.assign(layer_expert_bytes.begin(), layer_expert_bytes.end());
   // A spilled dense weight is staged through the pinned ring, pull_ahead + 1 slots of the largest one: room the pinned
   // copies leave it (the walk sizes the ring exactly; place_dense_paths' fix-up takes any rest).
   if (largest_dense > 0)
-    req.pinned_budget = req.pinned_budget.less(largest_dense * uint64_t(std::max(d->walk.pull_ahead, 1) + 1));
-  req.non_candidate_pinned_bytes =
-      walked.host_peak_bytes > candidate_bytes ? walked.host_peak_bytes - candidate_bytes : 0;
-  const DecodeTierResult answer = HostTierAllocator::solve_decode(req);
+    room.cap = cap.less(largest_dense * uint64_t(std::max(d->walk.pull_ahead, 1) + 1));
+  room.taken = walked.host_peak_bytes > copy_bytes ? walked.host_peak_bytes - copy_bytes : 0;
   std::unordered_set<int> spilled_kv;
-  for (const HostTierCandidate& c : req.candidates) {
-    if (!answer.is_pageable[size_t(c.id)]) continue;
-    d->set_host_tier(c.id, true);
-    const ResourceObject& o = t.object(c.id);
+  for (const int id : spill_past(room, copies).ids) {
+    d->set_host_tier(id, true);
+    const ResourceObject& o = t.object(id);
     if (o.kind == ObjectKind::kv_exact && o.owner.kind == OwnerKind::visit) spilled_kv.insert(o.owner.index);
   }
   make_kv_pageable(t, spilled_kv, d);

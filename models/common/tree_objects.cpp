@@ -50,8 +50,10 @@ class ObjectWriter {
     reserve_layers();
     for (const auto& [p, layer] : in_.unfolded.phys_layer_nodes) {
       const ModuleNode *mixer = layer_mixer(*layer), *ffn = layer_ffn(*layer);
-      const uint64_t bytes = (mixer ? sum_node_weight_bytes(*mixer) : 0) + (ffn ? sum_node_weight_bytes(*ffn) : 0);
-      t.dense[p] = add("L" + std::to_string(p) + " dense", ObjectKind::dense_weights, {OwnerKind::layer, p}, bytes, 0);
+      const uint64_t lead = mixer ? sum_node_weight_bytes(*mixer) : 0, rest = ffn ? sum_node_weight_bytes(*ffn) : 0;
+      t.dense[p] =
+          add("L" + std::to_string(p) + " dense", ObjectKind::dense_weights, {OwnerKind::layer, p}, lead + rest, 0);
+      if (rest > 0) m_.objects[size_t(t.dense[p])].lead_bytes = lead;
       if (ffn && ffn->kind == ModuleKind::moe) add_experts(p, *ffn, t);
     }
     if (in_.drafter) add_drafter_experts(t);
@@ -156,13 +158,14 @@ class ObjectWriter {
     object(id).prior_host_valid.push_back({begin, begin + bytes});
   }
 
-  // The session keeps a cache in tiers (KvHome::tiered) and its low-bit copy in its own memory: they never take the
-  // slots.  An arena home alone says nothing (the session's caches may still move to the slots).  A caller that wraps
-  // this builder and filters by home itself afterwards (Qwen4) keeps its own filtering.
+  // The session keeps a cache in tiers (KvHome::tiered) and its low-bit copy, or a cache's positions in host memory
+  // beside cells on the device (KvHome::hosted_qsa), in its own memory: they never take the slots.  An arena home alone
+  // says nothing (the session's caches may still move to the slots).
   bool in_slots(const UnfoldedVisit& uv) const {
-    const auto& g = in_.req.kv_geometry;
-    const bool tiered = g && uv.kv_cache >= 0 && g->cache_home[size_t(uv.kv_cache)] == interfaces::KvHome::tiered;
-    return !in_.paged_off && !tiered;
+    if (in_.paged_off) return false;
+    if (!in_.req.kv_geometry || uv.kv_cache < 0) return true;
+    const interfaces::KvHome home = in_.req.kv_geometry->cache_home[size_t(uv.kv_cache)];
+    return home != interfaces::KvHome::tiered && home != interfaces::KvHome::hosted_qsa;
   }
 
   void add_drafter_parts(TreeObjects& t) {
@@ -274,14 +277,18 @@ class ObjectWriter {
     return out;
   }
 
-  size_t group_size() const {
+  // The experts each object of a layer of `experts` holds: as many as the request asks for, or the next fewer that
+  // divide the layer evenly (the backend finds an expert's object by dividing its index by them).
+  size_t group_size(size_t experts) const {
     if (in_.opts.target_weights_only) return 1;
-    return size_t(std::max(in_.opts.expert_group_size > 0 ? in_.opts.expert_group_size : in_.req.expert_group, 1));
+    size_t n = size_t(std::max(in_.opts.expert_group_size > 0 ? in_.opts.expert_group_size : in_.req.expert_group, 1));
+    while (experts % n) --n;
+    return n;
   }
 
   // Room for the layers' objects and the visits' after them.
   void reserve_layers() {
-    const auto groups = [&](const ModuleNode& moe) { return (moe.children.size() + group_size() - 1) / group_size(); };
+    const auto groups = [&](const ModuleNode& moe) { return moe.children.size() / group_size(moe.children.size()); };
     size_t n = m_.objects.size() + in_.unfolded.phys_layer_nodes.size() * 2 + in_.unfolded.visits.size() * 4;
     for (const auto& [p, layer] : in_.unfolded.phys_layer_nodes) {
       if (const ModuleNode* moe = find_child(*layer, ModuleKind::moe)) n += groups(*moe);
@@ -300,12 +307,11 @@ class ObjectWriter {
       if (c.kind == ModuleKind::expert && !c.weights.empty()) leaves.push_back(&c);
     }
     std::vector<ExpertUse>& uses = t.experts[p];
-    const size_t group = group_size();
-    uses.reserve((leaves.size() + group - 1) / group);
+    const size_t group = group_size(leaves.size());
+    uses.reserve(leaves.size() / group);
     const std::string prefix = "L" + std::to_string(p) + (group == 1 ? " expert " : " experts ");
     for (size_t at = 0; at < leaves.size(); at += group) {
-      const std::span<const ModuleNode* const> members =
-          std::span(leaves).subspan(at, std::min(group, leaves.size() - at));
+      const std::span<const ModuleNode* const> members = std::span(leaves).subspan(at, group);
       const int first = members[0]->expert_index >= 0 ? members[0]->expert_index : int(at);
       const int count = int(members.size());
       uint64_t bytes = 0;

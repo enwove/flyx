@@ -526,7 +526,7 @@ class KvCacheBuilder {
     st.how.recent = b_.window;
     st.how.most = b_.window / 2;
     st.slices = kMtpStrataSlices;
-    strata_scratch(m_, s_, st, 1, a.nh, a.nkv, a.hd);
+    strata_scratch(m_, s_, st, {a.nh, a.nkv, a.hd}, 1);
   }
 
   // The positions the MTP draft step gathers.
@@ -574,19 +574,13 @@ void alloc_qsa_encoders(flyx_seq* s, const SharedKv& shared) {
 
 // The scratch of a round's strata attention: the widest round plan's rows.
 void alloc_copy_scratch(const flyx_bmodel* m, flyx_seq* s, const KvTierPlan& plan) {
-  if (const StrataShape& paged = plan.paged_copies; paged.nh > 0) {  // allocated once a copy is active
-    s->paged_strata_nh = paged.nh;
-    s->paged_strata_nkv = paged.nkv;
-    s->paged_strata_hd = paged.hd;
-    s->paged_strata_g_hd = paged.g_hd;
-  }
+  s->paged_strata = plan.paged_copies;  // allocated once a copy is active
   if (!plan.keeps_copies()) return;
   s->strata.how = strata_selection(m, s->kv_bits);
   // Its log-sum-exps take rows x query heads x half the context in binary16 (403 MB at 1M positions for 16 rows of
   // 24 heads): no more rows than a lowered round has (flyx_seq::check_strata_rows refuses a wider one).
   s->strata_rows = std::clamp(m->round_rows, 1, FLYX_MAX_ROWS);
-  const StrataShape& own = plan.session_copies;
-  strata_scratch(m, s, s->strata, s->strata_rows, own.nh, own.nkv, own.hd, own.g_hd);
+  strata_scratch(m, s, s->strata, plan.session_copies, s->strata_rows);
 }
 
 }  // namespace

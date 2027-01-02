@@ -16,6 +16,7 @@
 // response), the oldest dropped past a byte budget.
 #include <algorithm>
 #include <functional>
+#include <iterator>
 #include <optional>
 #include <unordered_map>
 
@@ -63,42 +64,40 @@ bool superseded_as_cancelled(JobEvent* ev) {
   return true;
 }
 
-// Output items as the reply arrives, in the order the model wrote them, and
-// the stream events that build them (`emit`; null when not streaming).
-class Output {
+// A response as its reply arrives: its output items in the order the model wrote them and, where it streams, the events
+// that build them.
+class ResponseWriter final : public ReplyWriter {
  public:
-  // An event's fields past its type, given by value: the writer moves them into the event it frames.
-  using Emit = std::function<bool(const std::string& type, ojson event)>;
-  // Fast path for high-frequency token/argument deltas when streaming (avoids per-token ojson trees).
-  using EmitDelta = std::function<bool(std::string_view type, std::string_view item_id, int output_index,
-                                       bool has_content_index, std::string_view delta, bool with_logprobs)>;
+  // What keeps the finished response (none: the request asked for it not to be stored).
+  using Store = std::function<void(ojson done)>;
 
-  Output(Emit emit, bool encrypted, const ResponsesNamespaces& namespaces, EmitDelta emit_delta = {})
-      : emit_(std::move(emit)), emit_delta_(std::move(emit_delta)), encrypted_(encrypted), namespaces_(namespaces) {}
+  // `sink`: null where the response does not stream.  `response`: its fields as it begins.
+  ResponseWriter(httplib::DataSink* sink, ojson response, bool encrypted, const ResponsesNamespaces& namespaces,
+                 const Scheduler& sched, Store store)
+      : sink_(sink), response_(std::move(response)), encrypted_(encrypted), namespaces_(namespaces), sched_(sched),
+        store_(std::move(store)) {
+    frame_.reserve(256);
+  }
 
-  bool reasoning(const std::string& t) {
+  bool begin() {
+    return emit("response.created", {{"response", response_}}) &&
+           emit("response.in_progress", {{"response", response_}});
+  }
+
+  bool reasoning(const std::string& t) override {
     if (kind_ != kReasoning && !open(kReasoning)) return false;
-    text_ += t;
-    if (emit_delta_) return emit_delta_("response.reasoning_text.delta", id_, index(), true, t, false);
-    if (!emit_) return true;
-    return emit_("response.reasoning_text.delta",
-                 {{"item_id", id_}, {"output_index", index()}, {"content_index", 0}, {"delta", t}});
+    return delta("response.reasoning_text.delta", t, ",\"content_index\":0", "");
   }
 
-  bool content(const std::string& t) {
-    if (kind_ != kText) {
-      // Whitespace between the thinking and the calls makes no message.
-      pending_ += t;
-      if (pending_.find_first_not_of(" \t\r\n") == std::string::npos) return true;
-      if (!open(kText)) return false;
-      std::string first;
-      first.swap(pending_);
-      return text_delta(first);
-    }
-    return text_delta(t);
+  bool content(const JobEvent& ev) override {
+    if (kind_ == kText) return text_delta(ev.text);
+    // Whitespace between the thinking and the calls makes no message.
+    pending_ += ev.text;
+    if (pending_.find_first_not_of(" \t\r\n") == std::string::npos) return true;
+    return open(kText) && text_delta(std::exchange(pending_, {}));
   }
 
-  bool call_start(const std::string& name) {
+  bool call_start(const std::string& name) override {
     pending_.clear();
     if (!close(true)) return false;
     kind_ = kCall;
@@ -111,125 +110,161 @@ class Output {
       call_item_["namespace"] = scope->second;
       call_item_["name"] = name.substr(scope->second.size() + 1);
     }
-    if (!emit_) return true;
-    return emit_("response.output_item.added", {{"output_index", index()}, {"item", call_item_}});
+    return emit("response.output_item.added", {{"output_index", index()}, {"item", call_item_}});
+  }
+  bool call_delta(const std::string& arguments) override {
+    return delta("response.function_call_arguments.delta", arguments, "", "");
+  }
+  bool call_end() override { return close(true); }
+  bool call(const ToolCall& c) override {
+    return call_start(c.name) && call_delta(dump_json(c.arguments)) && call_end();
   }
 
-  bool call_delta(const std::string& delta) {
-    if (delta.empty() || kind_ != kCall) return true;
-    text_ += delta;
-    if (emit_delta_) return emit_delta_("response.function_call_arguments.delta", id_, index(), false, delta, false);
-    if (!emit_) return true;
-    return emit_("response.function_call_arguments.delta",
-                 {{"item_id", id_}, {"output_index", index()}, {"delta", delta}});
-  }
-
-  bool call(const ToolCall& c) {
-    if (kind_ == kCall) return close(true);
-    return call_start(c.name) && call_delta(dump_json(c.arguments)) && close(true);
-  }
-
-  // A limit or cancellation leaves the last open item incomplete.
-  bool close(bool complete) {
-    if (kind_ == kNone) return true;
-    const Kind k = kind_;
-    kind_ = kNone;
-    const int i = index();
-    const char* status = complete ? "completed" : "incomplete";
-    if (k == kCall) {
-      bool ok = !emit_ || emit_("response.function_call_arguments.done",
-                                {{"item_id", id_}, {"output_index", i}, {"name", call_item_["name"]}, {"arguments", text_}});
-      call_item_["arguments"] = text_;
-      call_item_["status"] = status;
-      items.push_back(std::move(call_item_));
-      return ok && (!emit_ || emit_("response.output_item.done", {{"output_index", i}, {"item", items.back()}}));
+  bool end(const JobEvent& last) override {
+    JobEvent ev = last;
+    superseded_as_cancelled(&ev);
+    if (ev.kind == JobEvent::kError) {
+      close(false);
+      std::string code, msg;
+      job_error(ev, &code, &msg);
+      response_["status"] = "failed";
+      response_["error"] = {{"code", code}, {"message", msg}};
+      response_["output"] = std::move(items_);
+      emit("response.failed", {{"response", std::move(response_)}});
+      return true;
     }
-    ojson item, part;
-    bool ok = true;
-    if (k == kReasoning) {
-      thinking += text_;
-      part = {{"type", "reasoning_text"}, {"text", text_}};
-      item = {{"id", id_}, {"type", "reasoning"}, {"summary", ojson::array()}, {"content", ojson::array({part})},
-              {"status", status}};
-      if (encrypted_) item["encrypted_content"] = std::string(kReasoningMark) + text_;
-      if (emit_)
-        ok = emit_("response.reasoning_text.done",
-                   {{"item_id", id_}, {"output_index", i}, {"content_index", 0}, {"text", text_}});
-    } else {
-      part = {{"type", "output_text"}, {"text", text_}, {"annotations", ojson::array()}, {"logprobs", ojson::array()}};
-      item = {{"id", id_}, {"type", "message"}, {"status", status}, {"role", "assistant"},
-              {"content", ojson::array({part})}};
-      if (emit_)
-        ok = emit_("response.output_text.done", {{"item_id", id_}, {"output_index", i}, {"content_index", 0},
-                                                 {"text", text_}, {"logprobs", ojson::array()}});
-    }
-    if (emit_)
-      ok = ok && emit_("response.content_part.done",
-                       {{"item_id", id_}, {"output_index", i}, {"content_index", 0}, {"part", part}});
-    items.push_back(std::move(item));
-    return ok && (!emit_ || emit_("response.output_item.done", {{"output_index", i}, {"item", items.back()}}));
+    const bool complete = ev.result.usage.finish_reason == FLYX_FINISH_STOP, told = close(complete);
+    ojson done = finish(ev.result);
+    if (store_) store_(done);
+    if (told) emit(complete ? "response.completed" : "response.incomplete", {{"response", std::move(done)}});
+    return true;
   }
 
-  ojson items = ojson::array();  // finished items
-  std::string thinking;          // all reasoning text (for reasoning_tokens)
+  // The finished response: status, output items and usage.
+  ojson finish(const GenerateResult& g) {
+    const bool complete = g.usage.finish_reason == FLYX_FINISH_STOP;
+    close(complete);
+    ojson r = std::move(response_);
+    r["status"] = complete ? "completed" : "incomplete";
+    if (complete) r["completed_at"] = unix_now();
+    if (g.usage.finish_reason == FLYX_FINISH_LENGTH) r["incomplete_details"] = {{"reason", "max_output_tokens"}};
+    r["output"] = std::move(items_);
+    const int produced = output_tokens(g.usage, g.stop_token);
+    const int thinking = thinking_.empty() ? 0 : std::min(produced, sched_.count_text_tokens(thinking_));
+    r["usage"] = with_capped_images(
+        {{"input_tokens", g.usage.prompt_tokens},
+         {"input_tokens_details", {{"cached_tokens", g.usage.reused_tokens}, {"cache_write_tokens", 0}}},
+         {"output_tokens", produced},
+         {"output_tokens_details", {{"reasoning_tokens", thinking}}},
+         {"total_tokens", g.usage.prompt_tokens + produced}},
+        g.images);
+    return r;
+  }
 
  private:
   enum Kind { kNone, kReasoning, kText, kCall };
 
-  int index() const { return static_cast<int>(items.size()); }  // the open item's place
+  int index() const { return static_cast<int>(items_.size()); }  // the open item's place
+
+  // An event and its fields past its type, moved into the frame.
+  bool emit(const std::string& type, ojson fields) {
+    if (!sink_) return true;
+    ojson ev = {{"type", type}, {"sequence_number", seq_++}};
+    for (auto it = fields.begin(); it != fields.end(); ++it) ev[it.key()] = std::move(it.value());
+    return sse_event(*sink_, type, ev);
+  }
+  // More of the open item, a token's worth: written without a JSON tree.  `place` and `tail`: fields before the delta
+  // and after it.
+  bool delta(std::string_view type, std::string_view t, std::string_view place, std::string_view tail) {
+    text_ += t;
+    if (!sink_) return true;
+    frame_.assign("event: ").append(type).append("\ndata: {\"type\":");
+    append_json_string(&frame_, type);
+    frame_ += ",\"sequence_number\":";
+    append_int(&frame_, seq_++);
+    frame_ += ",\"item_id\":";
+    append_json_string(&frame_, id_);
+    frame_ += ",\"output_index\":";
+    append_int(&frame_, index());
+    frame_.append(place).append(",\"delta\":");
+    append_json_string(&frame_, t);
+    frame_.append(tail).append("}\n\n");
+    return sink_->write(frame_.data(), frame_.size());
+  }
+  bool text_delta(const std::string& t) {
+    return delta("response.output_text.delta", t, ",\"content_index\":0", ",\"logprobs\":[]");
+  }
 
   bool open(Kind k) {
     if (!close(true)) return false;
     kind_ = k;
     text_.clear();
     id_ = new_id(k == kReasoning ? "rs_" : "msg_");
-    if (!emit_) return true;
     ojson item = k == kReasoning ? ojson{{"id", id_}, {"type", "reasoning"}, {"summary", ojson::array()},
                                          {"content", ojson::array()}, {"status", "in_progress"}}
                                  : ojson{{"id", id_}, {"type", "message"}, {"status", "in_progress"},
                                          {"role", "assistant"}, {"content", ojson::array()}};
     ojson part = k == kReasoning ? ojson{{"type", "reasoning_text"}, {"text", ""}}
                                  : ojson{{"type", "output_text"}, {"text", ""}, {"annotations", ojson::array()}};
-    return emit_("response.output_item.added", {{"output_index", index()}, {"item", item}}) &&
-           emit_("response.content_part.added",
-                 {{"item_id", id_}, {"output_index", index()}, {"content_index", 0}, {"part", part}});
+    return emit("response.output_item.added", {{"output_index", index()}, {"item", item}}) &&
+           emit("response.content_part.added",
+                {{"item_id", id_}, {"output_index", index()}, {"content_index", 0}, {"part", part}});
   }
 
-  bool text_delta(const std::string& t) {
-    text_ += t;
-    if (emit_delta_) return emit_delta_("response.output_text.delta", id_, index(), true, t, true);
-    if (!emit_) return true;
-    return emit_("response.output_text.delta", {{"item_id", id_}, {"output_index", index()}, {"content_index", 0},
-                                                {"delta", t}, {"logprobs", ojson::array()}});
+  // Ends the open item, if any.  A limit or cancellation leaves the last one incomplete.
+  bool close(bool complete) {
+    const Kind k = std::exchange(kind_, kNone);
+    if (k == kNone) return true;
+    const int i = index();
+    const char* status = complete ? "completed" : "incomplete";
+    ojson item;
+    bool ok = true;
+    if (k == kCall) {
+      ok = emit("response.function_call_arguments.done",
+                {{"item_id", id_}, {"output_index", i}, {"name", call_item_["name"]}, {"arguments", text_}});
+      item = std::move(call_item_);
+      item["arguments"] = text_;
+      item["status"] = status;
+    } else {
+      ojson part;
+      if (k == kReasoning) {
+        thinking_ += text_;
+        part = {{"type", "reasoning_text"}, {"text", text_}};
+        item = {{"id", id_}, {"type", "reasoning"}, {"summary", ojson::array()}, {"content", ojson::array({part})},
+                {"status", status}};
+        if (encrypted_) item["encrypted_content"] = std::string(kReasoningMark) + text_;
+        ok = emit("response.reasoning_text.done",
+                  {{"item_id", id_}, {"output_index", i}, {"content_index", 0}, {"text", text_}});
+      } else {
+        part = {{"type", "output_text"}, {"text", text_}, {"annotations", ojson::array()},
+                {"logprobs", ojson::array()}};
+        item = {{"id", id_}, {"type", "message"}, {"status", status}, {"role", "assistant"},
+                {"content", ojson::array({part})}};
+        ok = emit("response.output_text.done", {{"item_id", id_}, {"output_index", i}, {"content_index", 0},
+                                                {"text", text_}, {"logprobs", ojson::array()}});
+      }
+      ok = ok && emit("response.content_part.done",
+                      {{"item_id", id_}, {"output_index", i}, {"content_index", 0}, {"part", part}});
+    }
+    items_.push_back(std::move(item));
+    return ok && emit("response.output_item.done", {{"output_index", i}, {"item", items_.back()}});
   }
 
-  Emit emit_;
-  EmitDelta emit_delta_;
-  bool encrypted_;
+  httplib::DataSink* const sink_;
+  ojson response_;
+  const bool encrypted_;
   const ResponsesNamespaces& namespaces_;
-  Kind kind_ = kNone;
-  std::string id_, text_, pending_;
+  const Scheduler& sched_;
+  const Store store_;
+  int seq_ = 0;
+  std::string frame_;
+  ojson items_ = ojson::array();  // the finished items
+  std::string thinking_;          // all reasoning text (for reasoning_tokens)
+  Kind kind_ = kNone;             // the open item: its id, its text, and a call's fields
+  std::string id_, text_;
   ojson call_item_;
+  std::string pending_;  // whitespace that may begin a message
 };
-
-// The finished response: status, output items and usage.
-ojson finished(ojson r, Output&& out, const GenerateResult& g, const Scheduler& sched) {
-  const bool complete = g.usage.finish_reason == FLYX_FINISH_STOP;
-  r["status"] = complete ? "completed" : "incomplete";
-  if (complete) r["completed_at"] = unix_now();
-  if (g.usage.finish_reason == FLYX_FINISH_LENGTH) r["incomplete_details"] = {{"reason", "max_output_tokens"}};
-  r["output"] = std::move(out.items);
-  const int produced = output_tokens(g.usage, g.stop_token);
-  const int thinking = out.thinking.empty() ? 0 : std::min(produced, sched.count_text_tokens(out.thinking));
-  r["usage"] = with_capped_images(
-      {{"input_tokens", g.usage.prompt_tokens},
-       {"input_tokens_details", {{"cached_tokens", g.usage.reused_tokens}, {"cache_write_tokens", 0}}},
-       {"output_tokens", produced},
-       {"output_tokens_details", {{"reasoning_tokens", thinking}}},
-       {"total_tokens", g.usage.prompt_tokens + produced}},
-      g.images);
-  return r;
-}
 
 // The list endpoint returns typed content parts even for the compact string forms accepted on input.  Only text parts
 // are retyped: every other part the request was read with (images, and documents in each API's spelling: input_file,
@@ -282,92 +317,159 @@ ojson stored_input(ojson input) {
   return input;
 }
 
+// What a request says past the job it makes.
+struct ResponsesAsk {
+  bool stream = false, keep = true, parallel_tool_calls = true;
+  bool encrypted = false;  // the reasoning items carry their text in encrypted_content too
+  std::string previous, instructions;
+  ojson effort = nullptr;  // reasoning.effort
+  ResponsesNamespaces namespaces;
+};
+
+// The fields that stand alone.  Returns false with an error message, as the readers below do.
+bool read_ask(const ojson& body, ResponsesAsk* ask, std::string* err) {
+  bool background = false;
+  if (!read_optional_bool(body, "background", &background, err) ||
+      !read_optional_bool(body, "store", &ask->keep, err) ||
+      !read_optional_bool(body, "parallel_tool_calls", &ask->parallel_tool_calls, err) ||
+      !read_optional_bool(body, "stream", &ask->stream, err))
+    return false;
+  if (background) return *err = "background responses are not supported", false;
+  for (const char* key : {"conversation", "prompt"})
+    if (body.contains(key) && !body[key].is_null()) return *err = std::string(key) + " is not supported", false;
+  return read_optional_string(body, "previous_response_id", &ask->previous, err) &&
+         read_optional_string(body, "instructions", &ask->instructions, err);
+}
+
+// An input that is a string: a user's message.
+ojson text_item(ojson text) { return {{"type", "message"}, {"role", "user"}, {"content", std::move(text)}}; }
+
+// The conversation's messages: of the responses this one continues, then of its input.
+bool read_conversation(ResponseStore* store, const ResponsesAsk& ask, const document::Options& documents, ojson* body,
+                       std::vector<ChatMessage>* messages, std::string* err) {
+  ojson items = ojson::array();
+  std::string missing;
+  if (!ask.previous.empty() && !store->conversation(ask.previous, &items, &missing))
+    return *err = "previous response '" + missing + "' not found (not stored, or dropped)", false;
+  const auto input = body->find("input");
+  if (input == body->end() || (!input->is_string() && !input->is_array()))
+    return *err = "input must be a string or a list of items", false;
+  // Its items are lent to the list and given back, not copied: the request log and the store read them after this.
+  auto& all = items.get_ref<ojson::array_t&>();
+  const size_t before = all.size();
+  if (input->is_string()) all.push_back(text_item(*input));
+  else std::move(input->begin(), input->end(), std::back_inserter(all));
+  const bool ok = messages_from_responses(ask.instructions, items, messages, err, documents);
+  if (input->is_array()) std::move(all.begin() + before, all.end(), input->begin());
+  return ok;
+}
+
+// Thinking: reasoning.effort "none" turns it off; chat_template_kwargs as in chat completions.
+bool read_reasoning(const ojson& body, const ojson& chat_defaults, ResponsesAsk* ask, Request* in, std::string* err) {
+  ojson request_kwargs = ojson::object();
+  if (const auto r = body.find("reasoning"); r != body.end() && !r->is_null()) {
+    if (!r->is_object()) return *err = "reasoning must be an object", false;
+    if (const auto e = r->find("effort"); e != r->end() && !e->is_null())
+      if (!read_reasoning_effort(*e, "reasoning.effort", &ask->effort, &request_kwargs, err)) return false;
+  }
+  return read_chat_options(body, chat_defaults, request_kwargs, &in->chat_options, err);
+}
+
+bool read_include(const ojson& body, ResponsesAsk* ask, std::string* err) {
+  const auto include = body.find("include");
+  if (include == body.end() || include->is_null()) return true;
+  if (!include->is_array()) return *err = "include must be a list of strings", false;
+  for (const auto& i : *include) {
+    if (!i.is_string()) return *err = "include must be a list of strings", false;
+    ask->encrypted |= i == "reasoning.encrypted_content";
+  }
+  return true;
+}
+
+bool read_responses_request(Server* s, ResponseStore* store, ojson* body, ResponsesAsk* ask, Request* in,
+                            std::string* err) {
+  if (!read_ask(*body, ask, err) ||
+      !read_conversation(store, *ask, document_options(s), body, &in->messages, err))
+    return false;
+  if (body->contains("tools") && !tools_from_responses((*body)["tools"], &in->tools, err, &ask->namespaces))
+    return false;
+  if (!rules_from_responses(*body, in->tools, &in->rules, err, ask->namespaces)) return false;
+  if (in->rules.tools == ReplyRules::kNone) in->tools.clear();  // as if none were offered
+  if (!read_reasoning(*body, s->cfg.chat_defaults, ask, in, err) ||
+      !read_optional_token_limit(*body, "max_output_tokens", false, nullptr, &in->gen.max_new_tokens, err))
+    return false;
+  if (body->contains("stop") && !read_stop((*body)["stop"], &in->gen.stop, err)) return false;
+  if (!read_ignore_eos(*body, in, err) || !read_include(*body, ask, err)) return false;
+  if (const auto md = body->find("metadata"); md != body->end() && !md->is_null() && !md->is_object())
+    return *err = "metadata must be an object", false;
+  return true;
+}
+
+// The response as it begins.
+ojson response_json(const ojson& body, const ResponsesAsk& ask, const AdmittedJob& ad) {
+  const auto given = [&](const char* key, ojson otherwise) {
+    const auto it = body.find(key);
+    return it == body.end() || it->is_null() ? std::move(otherwise) : ojson(*it);
+  };
+  const ojson text = given("text", ojson::object()), tools = given("tools", ojson::array());
+  const bool formatted = text.is_object() && text.contains("format") && !text["format"].is_null();
+  return {{"id", ad.id},
+          {"object", "response"},
+          {"created_at", unix_now()},
+          {"status", "in_progress"},
+          {"background", false},
+          {"error", nullptr},
+          {"incomplete_details", nullptr},
+          {"instructions", str_or_null(ask.instructions)},
+          {"max_output_tokens", given("max_output_tokens", nullptr)},
+          {"max_tool_calls", nullptr},
+          {"model", ad.served.name},
+          {"output", ojson::array()},
+          {"parallel_tool_calls", ask.parallel_tool_calls},
+          {"previous_response_id", str_or_null(ask.previous)},
+          {"reasoning", {{"effort", ask.effort}, {"summary", nullptr}}},
+          {"store", ask.keep},
+          {"temperature", ad.sampling.temperature},
+          {"text", {{"format", formatted ? text["format"] : ojson{{"type", "text"}}}}},
+          {"tool_choice", given("tool_choice", "auto")},
+          {"tools", tools.is_array() ? tools : ojson::array()},
+          {"top_p", ad.sampling.top_p},
+          {"truncation", "disabled"},
+          {"usage", nullptr},
+          {"user", nullptr},
+          {"metadata", given("metadata", ojson::object())}};
+}
+
+// A stream of a job that ended before it started: its end is the only event it has to tell.
+template <class Write>
+void stream_end(httplib::Response& res, JobEvent end, Write write) {
+  res.set_header("Cache-Control", "no-cache");
+  res.set_chunked_content_provider(
+      "text/event-stream", [write = std::move(write), end = std::move(end)](size_t, httplib::DataSink& sink) mutable {
+        bool told = false;
+        auto next = [&](JobEvent* ev) {
+          if (told) return false;
+          *ev = end;
+          return told = true;
+        };
+        if (!write(sink, next)) return false;
+        sink.done();
+        return true;
+      });
+}
+
 void handle_responses(Server* s, ResponseStore* store, const httplib::Request& req, httplib::Response& res) {
   const RequestLog::Arrival arrival;
-  if (!require_auth(*s, req, res)) return;
   ojson body;
-  if (!parse_json_object(req, res, &body)) return;
-  std::string err, missing;
-  bool background = false, keep = true, parallel_tool_calls = true, stream = false;
-  if (!read_optional_bool(body, "background", &background, &err) ||
-      !read_optional_bool(body, "store", &keep, &err) ||
-      !read_optional_bool(body, "parallel_tool_calls", &parallel_tool_calls, &err) ||
-      !read_optional_bool(body, "stream", &stream, &err))
-    return send_openai_error(res, 400, err);
-  if (background) return send_openai_error(res, 400, "background responses are not supported");
-  for (const char* key : {"conversation", "prompt"})
-    if (body.contains(key) && !body[key].is_null())
-      return send_openai_error(res, 400, std::string(key) + " is not supported");
-
-  // The conversation: the responses this one continues, then its input.
-  std::string previous, instructions;
-  if (!read_optional_string(body, "previous_response_id", &previous, &err) ||
-      !read_optional_string(body, "instructions", &instructions, &err))
-    return send_openai_error(res, 400, err);
-  ojson items = ojson::array();
-  if (!previous.empty() && !store->conversation(previous, &items, &missing))
-    return send_openai_error(res, 400, "previous response '" + missing + "' not found (not stored, or dropped)");
-  auto supplied = body.find("input");
-  if (supplied == body.end() || (!supplied->is_string() && !supplied->is_array()))
-    return send_openai_error(res, 400, "input must be a string or a list of items");
-  ojson wrapped;
-  if (supplied->is_string()) wrapped = ojson::array({{{"type", "message"}, {"role", "user"}, {"content", *supplied}}});
-  ojson& input = supplied->is_array() ? *supplied : wrapped;
-  // Borrow input items into the combined array without deep-copying, then move them back so body stays intact for
-  // the request log and ResponseStore persistence.
-  const size_t history_size = items.size();
-  if (!previous.empty()) {
-    auto& combined = items.get_ref<ojson::array_t&>();
-    combined.reserve(history_size + input.size());
-    for (auto& i : input) combined.push_back(std::move(i));
-  }
-
+  if (!read_body(*s, req, res, &body)) return;
   Request in;
   in.label = "responses";
   in.session_key = session_key(req, &body);
   in.conversation_id = conversation_id(req, in.session_key, ConversationScope::kResponses);
   in.join_leading_system = true;
-  ResponsesNamespaces namespaces;
-  if (!messages_from_responses(instructions, previous.empty() ? input : items, &in.messages, &err,
-                               document_options(s)))
-    return send_openai_error(res, 400, err);
-  if (!previous.empty()) {
-    auto& combined = items.get_ref<ojson::array_t&>();
-    for (size_t k = 0; k < input.size(); ++k) input[k] = std::move(combined[history_size + k]);
-    items = ojson();  // release copied history items before admission wait
-  }
-  if (body.contains("tools") && !tools_from_responses(body["tools"], &in.tools, &err, &namespaces))
-    return send_openai_error(res, 400, err);
-  if (!rules_from_responses(body, in.tools, &in.rules, &err, namespaces)) return send_openai_error(res, 400, err);
-  if (in.rules.tools == ReplyRules::kNone) in.tools.clear();  // as if none were offered
-
-  // Thinking: reasoning.effort "none" turns it off; chat_template_kwargs as in chat completions.
-  ojson request_kwargs = ojson::object();
-  ojson effort = nullptr;
-  if (const auto r_it = body.find("reasoning"); r_it != body.end() && !r_it->is_null()) {
-    if (!r_it->is_object()) return send_openai_error(res, 400, "reasoning must be an object");
-    if (const auto e_it = r_it->find("effort"); e_it != r_it->end() && !e_it->is_null()) {
-      if (!read_reasoning_effort(*e_it, "reasoning.effort", &effort, &request_kwargs, &err))
-        return send_openai_error(res, 400, err);
-    }
-  }
-  if (!read_chat_options(body, s->cfg.chat_defaults, request_kwargs, &in.chat_options, &err))
-    return send_openai_error(res, 400, err);
-  if (!read_optional_token_limit(body, "max_output_tokens", false, nullptr, &in.gen.max_new_tokens, &err))
-    return send_openai_error(res, 400, err);
-  if (body.contains("stop") && !read_stop(body["stop"], &in.gen.stop, &err)) return send_openai_error(res, 400, err);
-  if (!read_ignore_eos(body, &in, &err)) return send_openai_error(res, 400, err);
-
-  bool encrypted = false;
-  if (const auto inc = body.find("include"); inc != body.end() && !inc->is_null()) {
-    if (!inc->is_array()) return send_openai_error(res, 400, "include must be a list of strings");
-    for (const auto& i : *inc) {
-      if (!i.is_string()) return send_openai_error(res, 400, "include must be a list of strings");
-      encrypted |= i == "reasoning.encrypted_content";
-    }
-  }
-  if (const auto md = body.find("metadata"); md != body.end() && !md->is_null() && !md->is_object())
-    return send_openai_error(res, 400, "metadata must be an object");
+  ResponsesAsk ask;
+  std::string err;
+  if (!read_responses_request(s, store, &body, &ask, &in, &err)) return send_openai_error(res, 400, err);
 
   AdmittedJob ad;
   std::optional<JobEvent> replaced;  // its end, when a newer request replaced it before it started
@@ -376,152 +478,47 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
     if (superseded_as_cancelled(&end)) replaced = std::move(end);
     else send_job_error(out, ev);
   };
-  if (!admit_job(s, res, std::move(in), "responses", "resp_", stream, body, arrival, false, false, refused, &ad) &&
+  if (!admit_job(s, res, std::move(in), "responses", "resp_", ask.stream, body, arrival, false, false, refused, &ad) &&
       !replaced)
     return;
 
-  const ojson format =
-      body.contains("text") && body["text"].is_object() && body["text"].contains("format") &&
-              !body["text"]["format"].is_null()
-          ? body["text"]["format"]
-          : ojson{{"type", "text"}};
-  ojson r = {{"id", ad.id},
-             {"object", "response"},
-             {"created_at", unix_now()},
-             {"status", "in_progress"},
-             {"background", false},
-             {"error", nullptr},
-             {"incomplete_details", nullptr},
-             {"instructions", str_or_null(instructions)},
-             {"max_output_tokens", body.contains("max_output_tokens") ? body["max_output_tokens"] : ojson(nullptr)},
-             {"max_tool_calls", nullptr},
-             {"model", ad.served.name},
-             {"output", ojson::array()},
-             {"parallel_tool_calls", parallel_tool_calls},
-             {"previous_response_id", str_or_null(previous)},
-             {"reasoning", {{"effort", effort}, {"summary", nullptr}}},
-             {"store", keep},
-             {"temperature", ad.sampling.temperature},
-             {"text", {{"format", format}}},
-             {"tool_choice",
-              body.contains("tool_choice") && !body["tool_choice"].is_null() ? body["tool_choice"] : ojson("auto")},
-             {"tools", body.contains("tools") && body["tools"].is_array() ? body["tools"] : ojson::array()},
-             {"top_p", ad.sampling.top_p},
-             {"truncation", "disabled"},
-             {"usage", nullptr},
-             {"user", nullptr},
-             {"metadata", body.contains("metadata") && body["metadata"].is_object() ? body["metadata"]
-                                                                                       : ojson::object()}};
-
+  ojson r = response_json(body, ask, ad);
   std::shared_ptr<Scheduler> sched = ad.served.sched;
   // The request log has read the original body. Only a persisted response still needs its own input.
-  auto store_response = [store, previous, input = keep ? std::move(input) : ojson(nullptr)](ojson done) mutable {
-    if (input.is_array()) store->put({std::move(done), stored_input(std::move(input)), previous});
-  };
+  ResponseWriter::Store store_response;
+  if (ask.keep) {
+    ojson& input = body["input"];
+    store_response = [store, previous = ask.previous,
+                      input = input.is_array() ? std::move(input)
+                                               : ojson::array({text_item(std::move(input))})](ojson done) mutable {
+      store->put({std::move(done), stored_input(std::move(input)), previous});
+    };
+  }
 
-  if (!stream) {
-    Output out({}, encrypted, namespaces);
+  if (!ask.stream) {
+    ResponseWriter out(nullptr, std::move(r), ask.encrypted, ask.namespaces, *sched, nullptr);
     JobEvent end = replaced ? std::move(*replaced) : collect_events(ad.job, req, ad.rec.get(), [&](JobEvent& ev) {
       if (ev.kind == JobEvent::kReasoning) out.reasoning(ev.text);
-      else if (ev.kind == JobEvent::kContent) out.content(ev.text);
+      else if (ev.kind == JobEvent::kContent) out.content(ev);
       else if (ev.kind == JobEvent::kToolCall) out.call(ev.call);
     });
     superseded_as_cancelled(&end);
     if (end.kind == JobEvent::kError) return send_job_error(res, end);
-    out.close(end.result.usage.finish_reason == FLYX_FINISH_STOP);
-    ojson done = finished(std::move(r), std::move(out), end.result, *sched);
-    // send_json fills res.body in memory before the handler returns, so store_response still runs before any wire
+    ojson done = out.finish(end.result);
+    // send_json fills res.body in memory before the handler returns, so the response is stored before any wire
     // bytes are sent while moving `done` without a deep copy.
     send_json(res, 200, done);
-    if (keep) store_response(std::move(done));
+    if (store_response) store_response(std::move(done));
     return;
   }
 
-  auto write_stream = [r = std::move(r), encrypted, keep, sched, store_response = std::move(store_response),
-                       namespaces = std::move(namespaces)](httplib::DataSink& sink, auto& next) mutable {
-    int seq = 0;
-    auto write = [&](const std::string& type, ojson payload) {
-      ojson ev = {{"type", type}, {"sequence_number", seq++}};
-      for (auto it = payload.begin(); it != payload.end(); ++it) ev[it.key()] = std::move(it.value());
-      return sse_event(sink, type, ev);
-    };
-    std::string delta_frame;
-    delta_frame.reserve(256);
-    auto write_delta = [&](std::string_view type, std::string_view item_id, int output_index, bool has_content_index,
-                           std::string_view delta, bool with_logprobs) {
-      delta_frame.assign("event: ");
-      delta_frame.append(type);
-      delta_frame.append("\ndata: {\"type\":");
-      append_json_string(&delta_frame, type);
-      delta_frame.append(",\"sequence_number\":");
-      append_int(&delta_frame, seq++);
-      delta_frame.append(",\"item_id\":");
-      append_json_string(&delta_frame, item_id);
-      delta_frame.append(",\"output_index\":");
-      append_int(&delta_frame, output_index);
-      if (has_content_index) delta_frame.append(",\"content_index\":0");
-      delta_frame.append(",\"delta\":");
-      append_json_string(&delta_frame, delta);
-      if (with_logprobs) delta_frame.append(",\"logprobs\":[]");
-      delta_frame.append("}\n\n", 3);
-      return sink.write(delta_frame.data(), delta_frame.size());
-    };
-    bool ok = write("response.created", {{"response", r}}) && write("response.in_progress", {{"response", r}});
-    Output out(write, encrypted, namespaces, write_delta);
-    JobEvent ev;
-    while (ok && next(&ev)) {
-      superseded_as_cancelled(&ev);
-      if (ev.kind == JobEvent::kReasoning) {
-        ok = out.reasoning(ev.text);
-      } else if (ev.kind == JobEvent::kContent) {
-        ok = out.content(ev.text);
-      } else if (ev.kind == JobEvent::kToolCallStart) {
-        ok = out.call_start(ev.call.name);
-      } else if (ev.kind == JobEvent::kToolCallDelta) {
-        ok = out.call_delta(ev.text);
-      } else if (ev.kind == JobEvent::kToolCall) {
-        ok = out.call(ev.call);
-      } else if (ev.kind == JobEvent::kError) {
-        out.close(false);
-        ojson failed = std::move(r);
-        failed["status"] = "failed";
-        std::string code, msg;
-        job_error(ev, &code, &msg);
-        failed["error"] = {{"code", code}, {"message", msg}};
-        failed["output"] = std::move(out.items);
-        write("response.failed", {{"response", std::move(failed)}});
-        return true;
-      } else {
-        const bool complete = ev.result.usage.finish_reason == FLYX_FINISH_STOP;
-        ok = out.close(complete);
-        ojson done = finished(std::move(r), std::move(out), ev.result, *sched);
-        if (ok) {
-          if (keep) store_response(done);
-          write(complete ? "response.completed" : "response.incomplete", {{"response", std::move(done)}});
-        } else if (keep) {
-          store_response(std::move(done));
-        }
-        return true;
-      }
-    }
-    return false;  // the client went away
+  auto write_stream = [r = std::move(r), ask = std::move(ask), sched,
+                       store_response = std::move(store_response)](httplib::DataSink& sink, auto& next) mutable {
+    ResponseWriter out(&sink, std::move(r), ask.encrypted, ask.namespaces, *sched, std::move(store_response));
+    return out.begin() && write_reply(next, out);
   };
-  if (!replaced) return stream_events(res, ad.job, sched, ad.rec, kKeepAlive, std::move(write_stream));
-  // Replaced before it started: the job has ended, its end the only event the stream has to tell.
-  res.set_header("Cache-Control", "no-cache");
-  res.set_chunked_content_provider(
-      "text/event-stream",
-      [write_stream = std::move(write_stream), end = std::move(*replaced)](size_t, httplib::DataSink& sink) mutable {
-        bool told = false;
-        auto next = [&](JobEvent* ev) {
-          if (told) return false;
-          *ev = end;
-          return told = true;
-        };
-        if (!write_stream(sink, next)) return false;
-        sink.done();
-        return true;
-      });
+  if (replaced) return stream_end(res, std::move(*replaced), std::move(write_stream));
+  stream_events(res, ad.job, sched, ad.rec, kKeepAlive, std::move(write_stream));
 }
 
 }  // namespace

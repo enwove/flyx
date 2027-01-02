@@ -73,9 +73,7 @@ static void bind_stayed_weights(flyx_bmodel* m, PagedWeightsState& st) {
   m->paged_any_cpu_decode = false;
   m->paged_cache_split_decode = false;
   if (st.from_test) return;
-  m->pinned_weight_bytes.store(rt.objects().weight_pinned_host_bytes(), std::memory_order_relaxed);
   m->paged_any_pageable_decode = false;
-  m->paged_pass_unread = false;
   plan_decode_dense_ring(m, st);
   st.pageable_stage_planned = 0;
   hold_pageable_stage(m, st, 0);
@@ -137,7 +135,7 @@ static void forget_lost_residents(WeightPublish& pub) {
     const auto& [tid, bytes] = entry;
     const ObjectRecord& rec = pub.tbl.get(tid);
     if (!pub.resident(tid) || bytes != rec.logical_bytes) return true;
-    return rec.is_pool_resident() ? !pub.rt.is_pool_contents_valid(tid, bytes) : rec.mapped_bytes < rec.logical_bytes;
+    return rec.is_pool_resident() ? !pub.rt.is_pool_contents_valid(tid, bytes) : rec.mapped_bytes() < rec.logical_bytes;
   });
 }
 
@@ -218,7 +216,6 @@ void ResidentWeights::release_hosts() {
   }
   if (uploaded) pub_.lanes.sync(FenceStream::kH2DCritical);
   pub_.hosts_changed = true;
-  pub_.m->pinned_weight_bytes.store(pub_.tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
 }
 
 namespace {
@@ -269,7 +266,7 @@ struct HighZone {
 HighZone fill_high_zone(WeightPublish& pub) {
   HighZone zone;
   PagedRuntime& rt = pub.rt;
-  uint8_t* const pool = pub.tbl.stream_arena_ptr();
+  uint8_t* const pool = pub.tbl.arena().ptr();
   if (rt.plan_phase() != 0u || !rt.has_shared_phase_pool() || !pool || pub.st.initial_high_zone_populated) return zone;
   pub.st.initial_high_zone_populated = true;
   const auto slots = rt.high_zone_decode_pool_weights();
@@ -327,9 +324,7 @@ void publish_facts(WeightPublish& pub, const ColdExperts& cold) {
   m->paged_any_cpu_decode = pub.decode() && cold.any_cpu;
   m->paged_cache_split_decode = pub.decode() && cold.cache_split;
   if (st.from_test) return;
-  m->pinned_weight_bytes.store(pub.tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
   m->paged_any_pageable_decode = pub.decode() && cold.any_pageable;
-  m->paged_pass_unread = pub.decode() && cold.pass_unread;
   plan_decode_dense_ring(m, st);
   st.pageable_stage_planned = pub.decode() ? cold.stage_bytes : 0;
   if (st.pageable_stage_planned == 0) hold_pageable_stage(m, st, 0);
@@ -380,7 +375,7 @@ void report_population(WeightPublish& pub, const ResidentWeights& residents, con
     std::fprintf(stderr,
                  "flyx-cuda: paged weights populated %.1f MiB newly resident + %.1f MiB high-zone decode in %.2f ms "
                  "(shared_pool=%.1f MiB, prefill_end=%.1f MiB, decode_end=%.1f MiB)\n",
-                 mib(residents.copied_bytes()), mib(zone.copied_bytes), ms, mib(pub.tbl.stream_arena_mapped_bytes()),
+                 mib(residents.copied_bytes()), mib(zone.copied_bytes), ms, mib(pub.tbl.arena().mapped_bytes()),
                  mib(pub.rt.shared_pool_prefill_end_bytes()), mib(pub.rt.shared_pool_decode_end_bytes()));
   } else if (residents.copied_bytes() > 0) {
     std::fprintf(stderr, "flyx-cuda: paged weights populated %.1f MiB of newly resident objects in %.2f ms\n",
@@ -496,7 +491,7 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_res_pass_plan* 
 
   if (rt.has_shared_phase_pool() && phase != rt.plan_phase()) return true;
   if (phase == 1u && !st.from_test) {
-    uint8_t* const pool = tbl.stream_arena_ptr();
+    uint8_t* const pool = tbl.arena().ptr();
     uint8_t* const next_ring_base =
         (pool && plan->stream_arena_bytes > 0) ? (pool + plan->stream_arena_offset) : nullptr;
     if (next_ring_base != st.dense_ring.base) return true;
@@ -514,7 +509,7 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_res_pass_plan* 
   auto resident_base = [&](int tid, const ObjectRecord& rec) -> uint8_t* {
     const auto pit = next_pool_offset.find(tid);
     if (pit == next_pool_offset.end() || pit->second == FLYX_RES_FIXED_VA) return rec.fixed_device_ptr();
-    uint8_t* pool = tbl.stream_arena_ptr();
+    uint8_t* pool = tbl.arena().ptr();
     return pool ? pool + pit->second : nullptr;
   };
   auto object_changes = [&](int tid, bool was_res, bool gpu_acc, const uint8_t* last_base,
@@ -607,7 +602,8 @@ int read_paged_router_hits(const flyx_bmodel* m, const MoeBlock* moe, uint64_t* 
     std::fill(st.hist_valid.begin(), st.hist_valid.end(), uint8_t(1));
     st.hist_cached_for_gather = true;
   }
-  const uint32_t* live = st.host_hist_pinned.data + st.hist_offsets[found_idx];
+  const uint32_t* const live = st.route_counts(found_idx);
+  if (!live) return -1;
   st.hist_valid[found_idx] = 0;
   uint64_t cold_distinct = 0;
   uint64_t cold_rows = 0;
@@ -666,11 +662,8 @@ void take_pageable_stage(flyx_bmodel* m) {
     // refusing `enter_decode`.
     (void)cudaGetLastError();
     size_t avail = 0;
-    if (m->paged && vmm_supported()) {
-      const size_t gran = m->paged->device_pool().granule();
-      const size_t raw = m->paged->device_pool().free_bytes() + device_spare(pieces_floor());
-      avail = (raw / gran) * gran;
-    }
+    if (const PagePool* pool = pool_of(m))
+      avail = (pool->free_bytes() + device_spare(pieces_floor())) / pool->granule() * pool->granule();
     if (avail > 0) {
       try {
         hold_pageable_stage(m, *m->paged_weights, std::min(want, avail));
@@ -687,7 +680,6 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
   release_pageable_stage(m);
   cancel_tail_decode_preload(m);
   m->paged_any_pageable_decode = false;
-  m->paged_pass_unread = false;
   m->paged_any_cpu_decode = false;
   m->paged_cache_split_decode = false;
   m->paged_streamed_dense_decode = false;
@@ -712,10 +704,9 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
   m->paged_weights->hist_cached_for_gather = false;
   m->paged_weights->last_decode_dense_bases.clear();
   m->paged_weights->last_decode_dense_cpu.clear();
-  m->paged_weights->last_decode_expert_bases.clear();
   m->paged_weights->last_decode_expert_gather.clear();
   m->paged_weights->last_decode_ring_base = nullptr;
-  m->paged_weights->last_decode_ring_stride = 0;
+  m->paged_weights->last_decode_ring_slots = {};
   m->paged_weights->last_decode_ring_objs.clear();
 }
 
@@ -729,7 +720,6 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
   const size_t found_idx = find_expert_layer_for_moe(m, wst, moe);
   if (found_idx >= wst.expert_layers.size()) return;
   ExpertLayer* found = &wst.expert_layers[found_idx];
-  if (found->group_experts <= 0) return;
 
   // Read routed expert IDs (32-512 bytes) after router completes on `st`.
   std::vector<int> ids(size_t(n_pairs), -1);
@@ -755,7 +745,7 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
   }
   if (hit_groups.empty()) return;
 
-  if (total_bytes > wst.pageable_decode_buf_bytes) {
+  if (const size_t held = wst.pageable_stage.asked_bytes(); total_bytes > held) {
     // The publish sized the stage for the widest lowered round (hold_pageable_stage), so a round reaches here only
     // past it: a round plan lowered after that publish, or a round under a plan that priced no stage.  It still runs
     // (grown once to the layer's bound for its pairs, never per new routing) and the next publish sizes it again;
@@ -766,13 +756,12 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
       if (!tbl.get(ge.tid).host_ptr()) continue;
       slabs.push_back(ge.slab_bytes);
     }
-    const size_t want = pageable_stage_capacity(wst.pageable_decode_buf_bytes, total_bytes,
-                                                pageable_stage_bound(std::move(slabs), n_pairs));
+    const size_t want = pageable_stage_capacity(held, total_bytes, pageable_stage_bound(std::move(slabs), n_pairs));
     if (m->verbose)
       std::fprintf(stderr,
                    "flyx-cuda: pageable expert stage grows past its publish: %.1f -> %.1f MiB (a round of %d pairs "
                    "packs %.1f MiB)\n",
-                   double(wst.pageable_decode_buf_bytes) / double(1 << 20), double(want) / double(1 << 20), n_pairs,
+                   double(held) / double(1 << 20), double(want) / double(1 << 20), n_pairs,
                    double(total_bytes) / double(1 << 20));
     try {
       hold_pageable_stage(m, wst, want);
@@ -793,7 +782,7 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
           const auto& ge = found->groups[size_t(gi)];
           const auto& rec = tbl.get(ge.tid);
           off = pageable_stage_align(off);
-          uint8_t* dst = wst.pageable_decode_buf + off;
+          uint8_t* dst = wst.pageable_stage.bytes_ptr() + off;
           m->paged->transfer_engine().copy_pageable_h2d(dst, rec.host_ptr(), ge.slab_bytes, lane, /*parallel=*/true);
           patched_bases[size_t(gi)] = dst;
           off = pageable_stage_next(off, ge.slab_bytes);
@@ -801,7 +790,7 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
       },
       st);
   // Upload patched dev_bases table on `st` (same kernel stream, strictly ordered after staged copies).
-  write_paged_ptr_table(found->dev_bases, patched_bases.data(), int(patched_bases.size()), st);
+  write_paged_ptr_table(found->dev_bases.get(), patched_bases.data(), int(patched_bases.size()), st);
   found->last_bases = std::move(patched_bases);
 }
 

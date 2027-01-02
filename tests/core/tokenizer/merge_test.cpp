@@ -124,7 +124,7 @@ struct Vocabulary {
   // Text without added tokens in it.
   std::vector<int32_t> plain(const std::string& text) const {
     std::vector<int32_t> out;
-    for (const auto& p : Tokenizer::pretokenize(text)) piece(p, &out);
+    for (const auto& p : pretokenize(text)) piece(p, &out);
     return out;
   }
 };
@@ -295,8 +295,8 @@ int main(int argc, char** argv) {
     check(tok.encode(mixed_seg) == v.plain(mixed_seg), "mixed warm/cold segment matches reference");
     check(tok.encode(mixed_seg) == v.plain(mixed_seg), "second encode of mixed segment (all warm) matches reference");
     // NFC fast path on pure ASCII and composition on decomposed UTF-8.
-    check(Tokenizer::nfc("hello world 123\n") == "hello world 123\n", "nfc keeps ASCII identical");
-    check(Tokenizer::nfc("cafe\xCC\x81") == "caf\xC3\xA9", "nfc composes combining acute accent");
+    check(to_nfc("hello world 123\n") == "hello world 123\n", "nfc keeps ASCII identical");
+    check(to_nfc("cafe\xCC\x81") == "caf\xC3\xA9", "nfc composes combining acute accent");
   }
 
   // ignore_merges: true must not match added/special tokens through by_bytes_ on untrusted client text.
@@ -425,7 +425,7 @@ int main(int argc, char** argv) {
 
   // Inkling-2 (GPT-4o / o200k) pre-tokenizer splits: camelCase, contractions, 1..3 digit chunks, punctuation + /.
   {
-    auto split = [](std::string_view s) { return Tokenizer::pretokenize(s, Pretokenizer::kInkling2); };
+    auto split = [](std::string_view s) { return pretokenize(s, Pretokenizer::kInkling2); };
     check(split("HelloWorld's 12345") == std::vector<std::string>({"Hello", "World's", " ", "123", "45"}),
           "inkling2 pretokenizer: camelCase + contraction + 3-digit numbers");
     check(split("HTTP_Server don't\n/foo") == std::vector<std::string>({"HTTP", "_Server", " don't", "\n", "/foo"}),
@@ -442,7 +442,7 @@ int main(int argc, char** argv) {
 
   // Tekken's split (Nemotron-H's): GPT-4o's without the contractions, each number a piece of its own.
   {
-    auto split = [](std::string_view s) { return Tokenizer::pretokenize(s, Pretokenizer::kTekken); };
+    auto split = [](std::string_view s) { return pretokenize(s, Pretokenizer::kTekken); };
     check(split("HelloWorld's 12345") ==
               std::vector<std::string>({"Hello", "World", "'s", " ", "1", "2", "3", "4", "5"}),
           "tekken pretokenizer: camelCase, an apostrophe with the letters after it, single digits");
@@ -458,7 +458,7 @@ int main(int argc, char** argv) {
   // as punctuation), and a run of numbers of any kind (Arabic-Indic digits, superscripts, Roman numerals, mixed)
   // cut into threes from its right end.  The pieces are those of the pattern in Mistral's tekken.json.
   {
-    auto split = [](std::string_view s) { return Tokenizer::pretokenize(s, Pretokenizer::kTekkenNum3); };
+    auto split = [](std::string_view s) { return pretokenize(s, Pretokenizer::kTekkenNum3); };
     const std::vector<std::pair<std::string, std::vector<std::string>>> cases = {
         {"1", {"1"}},
         {"12", {"12"}},
@@ -504,7 +504,7 @@ int main(int argc, char** argv) {
   // Gemma 4's split (its spaces written U+2581 already): runs of newlines cut from the rest, nothing else; a carriage
   // return stays with its text.
   {
-    auto split = [](std::string_view s) { return Tokenizer::pretokenize(s, Pretokenizer::kGemma4); };
+    auto split = [](std::string_view s) { return pretokenize(s, Pretokenizer::kGemma4); };
     const std::string m = "\xE2\x96\x81";  // U+2581
     check(split("").empty(), "gemma4 pretokenizer: no text, no piece");
     check(split("The" + m + "rain," + m + "3.14" + m + "日本語!") ==

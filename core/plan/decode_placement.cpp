@@ -10,6 +10,7 @@
 
 #include "core/plan/manifest_objects.h"
 #include "core/plan/pool_layout.h"
+#include "core/plan/sort_value.h"
 
 namespace flyx::plan {
 
@@ -57,9 +58,6 @@ bool routed_expert(const ResourceObject& o) {
   return o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer;
 }
 
-// The bytes an object takes in the pool.
-uint64_t slot(uint64_t bytes) { return (bytes + kPoolSlotAlignment - 1) & ~(kPoolSlotAlignment - 1); }
-
 // Sorts the group by its experts' shares and bonuses.  The order is unique (ids differ), whatever it was before.
 // NaN keys sort deterministically after all non-NaN keys by id so std::sort always sees a strict weak ordering.
 void sort_experts(Group& g) {
@@ -102,18 +100,13 @@ bool order_experts(Group& g, std::span<const double> share, std::span<const doub
   const bool valid_sum = std::isfinite(sum) && sum > 0.0;
   for (Expert& e : g.experts) {
     e.share = valid_sum ? e.heat / sum : 1.0 / double(g.experts.size());
-    // One row's top_k routes are independent draws: it misses an expert with (1 - p)^top_k, so touches it with
-    // p sum_{i < top_k} (1 - p)^i, which keeps a small chance's relative precision.
-    const double p = std::clamp(e.share / double(e.count), 0.0, 0.999999), q = 1.0 - p;
-    double geo = 1.0;
-    for (int i = 1; i < g.top_k; ++i) geo = 1.0 + q * geo;
-    e.touch = p * geo;
+    e.touch = interfaces::op_sizing::expert_touch(e.share, e.count, g.top_k, 1);
   }
   sort_experts(g);
   g.packed.assign(1, 0);
   g.routes_per_row = 0.0;
   for (const Expert& e : g.experts) {
-    g.packed.push_back(g.packed.back() + slot(e.bytes));
+    g.packed.push_back(g.packed.back() + align_pool_slot(e.bytes));
     g.routes_per_row += double(g.top_k) * e.share;
   }
   return true;
@@ -123,20 +116,15 @@ bool order_experts(Group& g, std::span<const double> share, std::span<const doub
 
 double read_ms(double bytes, double bytes_per_s) { return bytes / bytes_per_s * 1000.0; }
 
-Rates round_rates(const HardwareSpeeds& sp, int rows, bool pageable_experts) {
+Rates round_rates(const HardwareSpeeds& sp, int rows, bool staged_experts) {
   Rates r;
   r.mapped = sp.mapped_read_bytes_per_ms() * 1e3;
   r.hbm = std::max(sp.gpu_hbm_bytes_per_ms, 1.0) * 1e3;
   r.copy = sp.pcie_h2d_bytes_per_ms * 1e3;
-  if (pageable_experts) {
-    // The copy shares host DDR with the staging of the pageable experts: equal parts until one of the two has its own
-    // rate, the rest to the other.
-    const double stage = sp.staging_bytes_per_ms() * 1e3;
-    const double ddr = std::max({sp.effective_host_ddr_bytes_per_ms() * 1e3, r.mapped, sp.cpu_cold_bytes_per_ms * 1e3});
-    const double both = std::min(r.copy, stage);
-    r.copy = both + std::min(r.copy - both, ddr - both * 2.0);
-  }
-  r.gather_ms = sp.gather_overhead_ms;
+  // A staged expert is copied, then read from device memory.
+  r.cold = staged_experts ? 1.0 / (1.0 / std::max(std::min(r.copy, sp.staging_bytes_per_ms() * 1e3), 1.0) + 1.0 / r.hbm)
+                          : r.mapped;
+  r.gather_ms = staged_experts ? 0.0 : sp.gather_overhead_ms;
   r.gather_save_ms = sp.gather_save_per_cold_ms;
   // Linear between the measured curve's values at powers of two.
   rows = std::max(rows, 1);
@@ -163,52 +151,41 @@ double weight_saving_ms(const Weight& w, double round_bytes, const Rates& r) {
 
 // The experts of a group from the k-th on, as one visit finds them cold.
 struct ColdExperts {
-  double bytes = 0.0;       // expected bytes its rows touch
-  double in_place_ms = 0.0;  // reading those in place
+  double bytes = 0.0;    // expected bytes its rows touch
+  double experts = 0.0;  // ... of as many distinct ones
+  double read_ms = 0.0;  // the GPU reading those
+  double share = 0.0;    // their part of the group's routes
 };
 
 // cold[k] for k = 0 .. experts.size().  A given expert's touch chance after r rows follows
 // t_{r+1} = t_r + (1 - t_r) t_1 up to 16 rows; past those it is known at the powers of two (t_{2r} = t_r (2 - t_r)),
-// the sums between them linear in log2(rows).
+// and linear in log2(rows) between them.
 void cold_experts(const Group& g, int rows, const Rates& r, std::vector<ColdExperts>& cold) {
   rows = std::max(rows, 1);
   constexpr int kExactRows = 16;
-  const bool exact = rows <= kExactRows;
-  const double grid = exact ? 0.0 : 11.0 + std::log2(double(rows));  // 15: 16 rows, then one a doubling
-  const int doublings = exact ? 0 : int(grid) - 15;
-  const double between = exact ? 0.0 : grid - std::floor(grid);
+  const double grid = rows <= kExactRows ? 15.0 : 11.0 + std::log2(double(rows));  // 15: 16 rows, then one a doubling
+  const int doublings = int(grid) - 15;
+  const double between = grid - std::floor(grid);
   const bool gather = r.gather_ms > 0.0 && r.gather_save_ms > 0.0;
-  double lo_bytes = 0.0, lo_experts = 0.0, hi_bytes = 0.0, hi_experts = 0.0;
-  double none = 1.0, log_none = 0.0;  // the chance the rows touch none of them (between powers of two: one row's log)
+  double none = 1.0;  // the chance the rows touch none of them
   cold.assign(g.experts.size() + 1, {});
   for (size_t j = g.experts.size(); j-- > 0;) {
     const Expert& e = g.experts[j];
     double t = e.touch;
     for (int i = 1; i < std::min(rows, kExactRows); ++i) t += (1.0 - t) * e.touch;
     for (int i = 0; i < doublings; ++i) t *= 2.0 - t;
-    lo_bytes += double(e.bytes) * t;
-    lo_experts += double(e.count) * t;
-    double bytes = lo_bytes, experts = lo_experts, untouched;
-    if (between > 0.0) {
-      t *= 2.0 - t;
-      hi_bytes += double(e.bytes) * t;
-      hi_experts += double(e.count) * t;
-      bytes += between * (hi_bytes - lo_bytes);
-      experts += between * (hi_experts - lo_experts);
-      log_none += double(e.count) * std::log1p(-e.touch);
-      untouched = std::exp(double(rows) * log_none);
-    } else {
-      double miss = 1.0 - t, all_miss = 1.0;
-      for (int c = e.count; c > 0; c >>= 1, miss *= miss)
-        if (c & 1) all_miss *= miss;
-      untouched = none *= all_miss;
-    }
-    cold[j].bytes = bytes;
-    double ms = read_ms(bytes, r.mapped);
-    if (gather)
-      ms = std::min(ms, std::max(read_ms(bytes, r.copy),
-                                 ms + (1.0 - untouched) * r.gather_ms - r.gather_save_ms * experts));
-    cold[j].in_place_ms = ms;
+    double miss = between > 0.0 ? std::exp(double(rows) * std::log1p(-e.touch)) : 1.0 - t;
+    for (int c = e.count; c > 0; c >>= 1, miss *= miss)
+      if (c & 1) none *= miss;
+    t += between * t * (1.0 - t);
+    ColdExperts& c = cold[j] = cold[j + 1];
+    c.bytes += double(e.bytes) * t;
+    c.experts += double(e.count) * t;
+    c.share += e.share;
+    c.read_ms = read_ms(c.bytes, r.cold);
+    if (!gather) continue;
+    const double gathered_ms = c.read_ms + (1.0 - none) * r.gather_ms - r.gather_save_ms * c.experts;
+    c.read_ms = std::min(c.read_ms, std::max(read_ms(c.bytes, r.copy), gathered_ms));
   }
 }
 
@@ -218,14 +195,23 @@ struct Buffers {
   std::vector<int> hull;
 };
 
-// The segments of G(k) = visits x (C(0) - C(k)): its upper concave hull over the bytes held, from (0, 0).
-void add_group_segments(const Group& g, int item, int rows, double draft_share, const Rates& r, Buffers& b,
-                        std::vector<Segment>& out) {
+// The segments of G(k) = visits x (C(0) - C(k)): its upper concave hull over the bytes held, from (0, 0).  `cpu`: the
+// rates of a CPU that computes the cold experts, else null.
+void add_group_segments(const Group& g, int item, int rows, double draft_share, const Rates& r,
+                        const HardwareSpeeds* cpu, Buffers& b, std::vector<Segment>& out) {
   cold_experts(g, rows, r, b.cold);
   const double all = b.cold[0].bytes;
   const double compute_ms = double(rows) * g.routes_per_row * g.flops_per_route / r.gemm_flops_per_ms;
+  const flyx_cold_split costs = cpu && b.cold[0].experts > 0.0
+                                    ? cpu->cold_split_costs(all / b.cold[0].experts, g.flops_per_route, g.hidden)
+                                    : flyx_cold_split{};
   const auto visit_ms = [&](const ColdExperts& c) {
-    return std::max(read_ms(all - c.bytes, r.hbm), compute_ms) + c.in_place_ms;
+    const double held_ms = read_ms(all - c.bytes, r.hbm);
+    if (!costs.gpu_read_ns) return std::max(held_ms, compute_ms) + c.read_ms;
+    const double hot_ms = std::max(held_ms, compute_ms * (1.0 - c.share));
+    if (!(c.experts > 0.0)) return hot_ms;
+    return HardwareSpeeds::expected_split_ms(costs, rows, g.top_k, c.experts,
+                                             double(rows) * g.routes_per_row * c.share, hot_ms, /*take_all=*/true);
   };
   const double none_held = visit_ms(b.cold[0]);
   const int n = int(g.experts.size());
@@ -252,24 +238,29 @@ void add_group_segments(const Group& g, int item, int rows, double draft_share, 
   }
 }
 
-// Every weight's and every group's segments at the index's rates, rows and reads, densest first.
-void price_segments(PlacementIndex& index) {
+// Every weight's and every group's segments at the index's rates, rows and reads, densest first.  `cpu`: the rates of a
+// CPU that computes the cold experts of the layers it can, else null.
+void price_segments(PlacementIndex& index, const HardwareSpeeds* cpu) {
   std::vector<Segment>& out = index.segments;
   out.clear();
   for (size_t i = 0; i < index.weights.size(); ++i) {
     const double save = weight_saving_ms(index.weights[i], index.priced_reads[i], index.priced_rates);
-    if (save > 0.0) out.push_back({save / double(slot(index.weights[i].bytes)), int(i), 0, 0});
+    if (save > 0.0) out.push_back({save / double(index.weights[i].bytes), int(i), 0, 0});
   }
   Buffers buffers;
   for (size_t g = 0; g < index.groups.size(); ++g)
     add_group_segments(index.groups[g], ~int(g), index.priced_rows, index.priced_draft_share, index.priced_rates,
-                       buffers, out);
+                       cpu && cpu->cold_cpu_executable(index.groups[g].layer) ? cpu : nullptr, buffers, out);
   std::stable_sort(out.begin(), out.end(), [](const Segment& a, const Segment& b) {
-    const bool na = std::isnan(a.density), nb = std::isnan(b.density);
-    if (na != nb) return !na;
-    return !na && a.density > b.density;
+    return sort_value(a.density) > sort_value(b.density);
   });
 }
+
+// The turn a layer leaves the device at among layers whose weights save the same a byte, lowest first: its place on a
+// circle walked in steps of the golden ratio.  Any first few of the turns lie spread over the layers, however many
+// there are, so the copies that bring those layers back run beside the steps of the ones that stayed.  Layers that lay
+// together would wait for one another's copies.
+uint32_t leaving_turn(int layer) { return (uint32_t(layer) + 1u) * 0x9e3779b9u; }
 
 // ---- the fill ----
 
@@ -288,14 +279,14 @@ void fill(const PlacementIndex& index, int without, Fill& f) {
   for (const Segment& s : index.segments) {
     if (s.item >= 0) {
       if (f.weight_held[size_t(s.item)] || s.item == without) continue;
-      const uint64_t bytes = slot(index.weights[size_t(s.item)].bytes);
-      if (bytes > f.left) {
+      const uint64_t bytes = index.weights[size_t(s.item)].bytes;
+      if (align_pool_slot(bytes) > f.left) {
         f.skipped = true;
         continue;
       }
       f.weight_held[size_t(s.item)] = 1;
       f.taken.push_back(s.item);
-      f.left -= bytes;
+      f.left -= align_pool_slot(bytes);
       f.saved_ms += s.density * double(bytes);
       continue;
     }
@@ -358,7 +349,9 @@ PlacementIndex index_placement(const ResourceManifest& m, const std::vector<uint
     if (fresh) {
       Group g;
       const LayerMoe moe = moe_of_layer(layer);
+      g.layer = layer;
       g.top_k = std::max(moe.top_k, 1);
+      g.hidden = moe.hidden;
       g.flops_per_route = std::max(moe.flops_per_route, 0.0);
       g.experts = std::move(layer_experts[layer]);
       g.drafter = st.kind == interfaces::StepKind::drafter_round;
@@ -383,6 +376,14 @@ PlacementIndex index_placement(const ResourceManifest& m, const std::vector<uint
   }
   for (const ResourceObject& o : m.objects)
     if (placed(o) && !routed_expert(o)) weight(o);
+  // The last to leave first.  The head and a drafter's weights leave after every layer's, which can stream beside the
+  // other layers' steps.
+  std::stable_sort(out.weights.begin(), out.weights.end(), [&](const Weight& a, const Weight& b) {
+    const ResourceObject &x = m.objects[size_t(a.id)], &y = m.objects[size_t(b.id)];
+    const bool layer_x = x.owner.kind == OwnerKind::layer, layer_y = y.owner.kind == OwnerKind::layer;
+    if (layer_x != layer_y) return layer_y;
+    return layer_x && leaving_turn(x.owner.index) > leaving_turn(y.owner.index);
+  });
   return out;
 }
 
@@ -403,41 +404,46 @@ PlacementIndex& PlacementIndexCache::get(const std::shared_ptr<const ResourceMan
 }
 
 DecodePlacement place_decode_weights(PlacementIndex& index, const DecodeStep& step) {
-  DecodePlacement out;
-  if (!step.speeds) return out;
   const int rows = std::max(step.rows, 1);
   const uint64_t granule = std::max<uint64_t>(step.granule_bytes, 1ull);
-  const auto pageable = [&](int id) { return step.host_pageable[size_t(id)] != 0; };
-  bool pageable_experts = false;
-  for (Group& g : index.groups) {
+  for (Group& g : index.groups)
     if (order_experts(g, step.expert_share, step.expert_bonus)) index.priced_rows = 0;
-    for (const Expert& e : g.experts) pageable_experts = pageable_experts || pageable(e.id);
+
+  std::vector<double> reads;
+  for (const Weight& w : index.weights) reads.push_back(step.read_bytes[size_t(w.id)]);
+  const Rates rates = round_rates(*step.speeds, rows, step.staged_experts);
+  const double draft_share = std::clamp(step.draft_share, 0.0, 1.0);
+  const HardwareSpeeds* cpu = step.cpu_experts ? step.speeds : nullptr;
+  if (rows != index.priced_rows || rates != index.priced_rates || reads != index.priced_reads ||
+      draft_share != index.priced_draft_share || cpu) {
+    index.priced_rates = rates;
+    index.priced_rows = rows;
+    index.priced_draft_share = draft_share;
+    index.priced_reads = std::move(reads);
+    price_segments(index, cpu);
   }
+  if (cpu) index.priced_rows = 0;  // Rates does not hold the CPU's
 
   Fill held;
   held.weight_held.assign(index.weights.size(), 0);
   held.experts_held.assign(index.groups.size(), 0);
   held.left = step.room_bytes / granule * granule;
-  std::vector<double> reads;
-  for (size_t i = 0; i < index.weights.size(); ++i) {
-    const Weight& w = index.weights[i];
-    reads.push_back(step.read_bytes[size_t(w.id)]);
-    if (reads[i] > 0.0 && pageable(w.id)) {
-      if (slot(w.bytes) > held.left) return out;
-      held.left -= slot(w.bytes);
-      held.weight_held[i] = 1;
-    }
-  }
-  const Rates rates = round_rates(*step.speeds, rows, pageable_experts);
-  const double draft_share = std::clamp(step.draft_share, 0.0, 1.0);
-  if (rows != index.priced_rows || rates != index.priced_rates || reads != index.priced_reads ||
-      draft_share != index.priced_draft_share) {
-    index.priced_rates = rates;
-    index.priced_rows = rows;
-    index.priced_draft_share = draft_share;
-    index.priced_reads = std::move(reads);
-    price_segments(index);
-  }
+  const auto read_in_place = [&](size_t i) {
+    return !held.weight_held[i] && index.priced_reads[i] > 0.0 && step.needs_pinned[size_t(index.weights[i].id)];
+  };
+  uint64_t pinned = 0;
+  for (size_t i = 0; i < index.weights.size(); ++i)
+    if (read_in_place(i)) pinned += index.weights[i].bytes;
+  const auto hold_unpinned = [&](size_t i) {
+    const uint64_t bytes = align_pool_slot(index.weights[i].bytes);
+    if (step.pinned_room.holds(pinned) || !read_in_place(i) || bytes > held.left) return;
+    held.left -= bytes;
+    held.weight_held[i] = 1;
+    pinned -= index.weights[i].bytes;
+  };
+  for (const Segment& s : index.segments)
+    if (s.item >= 0) hold_unpinned(size_t(s.item));
+  for (size_t i = 0; i < index.weights.size(); ++i) hold_unpinned(i);  // those that save nothing
 
   Fill best = held;
   fill(index, -1, best);
@@ -450,22 +456,8 @@ DecodePlacement place_decode_weights(PlacementIndex& index, const DecodeStep& st
       if (other.saved_ms > best.saved_ms * (1.0 + 1e-12)) best = std::move(other);
     }
   }
-  if (pageable_experts) {
-    for (size_t g = 0; g < index.groups.size(); ++g) {
-      // At share 0 a drafter's own routed experts stay in host memory: a round that drafts stages the pageable ones it
-      // routes to, as a target layer's cold pageable experts are staged (in rounds no graph captures), and no target
-      // round waits on them.
-      if (index.groups[g].drafter && draft_share <= 0.0) continue;
-      bool cold = false, read = false;
-      for (size_t j = size_t(best.experts_held[g]); j < index.groups[g].experts.size(); ++j) {
-        cold = cold || pageable(index.groups[g].experts[j].id);
-        read = read || index.groups[g].experts[j].share > 0.0;
-      }
-      if (cold && read) return out;
-    }
-  }
 
-  out.ok = true;
+  DecodePlacement out;
   const auto emit = [&](int id, double density) {
     out.resident.push_back(id);
     out.density.push_back(density);
@@ -480,7 +472,7 @@ DecodePlacement place_decode_weights(PlacementIndex& index, const DecodeStep& st
       best.weight_held[size_t(s.item)] = 0;
     }
   }
-  // What is held only because its host copy is pageable saves nothing: last.
+  // What is held only for want of pinned memory saves nothing: last.
   for (size_t i = 0; i < index.weights.size(); ++i)
     if (best.weight_held[i]) emit(index.weights[i].id, 0.0);
   return out;

@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The round kernels' arithmetic over expert rows held as bfloat16 (moe.cu k_moe_bf16_*), written out: what the CPU's
-// kernel (cold_bf16.cpp) and the workers that run it (hybrid_pool.h) have to give bit for bit.  Compiled where nothing
-// fuses a multiply and an add but std::fma.
+// The round kernels' arithmetic over expert rows held as bfloat16 (moe_bf16.cu k_moe_bf16_*), written out: what the
+// CPU's kernel (cold_bf16.cpp) and the workers that run it (hybrid_pool.h) have to give bit for bit.  Compiled where
+// nothing fuses a multiply and an add but std::fma.
 #pragma once
 
 #include <cmath>

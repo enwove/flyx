@@ -91,6 +91,13 @@ std::string num(double v, int decimals = 0) {
   std::snprintf(b, sizeof(b), "%.*f", decimals, v);
   return b;
 }
+// A figure with the digits it was given (15 significant: a weight of 2.5 or 999999.5 reads as it was written), as the
+// engine's log writes one.
+std::string as_given(double v) {
+  char b[32];
+  std::snprintf(b, sizeof(b), "%.15g", v);
+  return b;
+}
 
 std::string grouped(long long v) {
   std::string s = std::to_string(v < 0 ? -v : v), out;
@@ -398,7 +405,7 @@ struct TermStyle {
         paint(phase == "idle" || phase == "unloaded" || phase == "none" ? kDim : kAccent, status) + "  " + live;
     out->push_back(where + std::string(size_t(std::max(1, cols - width(where) - width(right))), ' ') + right);
 
-    std::string info;
+    std::string info, objective;
     bool degraded = false;
     if (loaded) {
       const std::string dr = str(model, "drafter"), dw = str(model, "draft_weights");
@@ -409,15 +416,20 @@ struct TermStyle {
       degraded = model.contains("degraded") && model["degraded"].is_array() && !model["degraded"].empty();
       info = str(model, "device") + " · " + str(model, "backend") + " · " + dr_str + " · " +
              str(model, "chat_format") + " chat · context " + grouped(static_cast<long long>(get(model, "context")));
+      objective = " · workload " + str(model, "workload") + ", first output weight " +
+                  as_given(get(model, "first_output_weight"));
     } else if (model_id.empty()) {
       info = load_state == "failed" ? "the last model did not load: " + str(load, "error")
                                     : "no model loaded: load one in flyx-ui or POST " + url + "/v1/load";
     } else {
       info = "model not loaded (it loads on the next request)";
     }
-    info += " · up " + seconds(get(t["server"], "uptime_s"));
+    const std::string up = " · up " + seconds(get(t["server"], "uptime_s"));
+    const std::string tag = " [VRAM-adjusted]";
+    // The load's objective only where the line has room for it whole: the uptime after it is never cut for it.
+    if (width(info + objective + up) <= cols - (degraded ? int(tag.size()) : 0)) info += objective;
+    info += up;
     if (degraded) {
-      const std::string tag = " [VRAM-adjusted]";
       out->push_back(paint(kDim, fit(info, std::max(0, cols - int(tag.size())))) + paint(kWarm, tag));
     } else {
       out->push_back(paint(kDim, fit(info, cols)));

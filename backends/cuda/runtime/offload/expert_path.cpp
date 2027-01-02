@@ -54,6 +54,12 @@ std::string cpu_path_refusal(const flyx_model_desc& d, bool packed_blocks) {
   }
   return "";
 }
+
+bool cpu_gated_act(const flyx_moe_block& f) {
+  return (f.act == FLYX_MOE_SWIGLU || f.act == FLYX_MOE_SITU || f.act == FLYX_MOE_GELU_TANH) && f.gate_b < 0 &&
+         f.up_b < 0 && f.down_b < 0;
+}
+
 bool nvfp4_expert_file(const flyx_model_desc& d, std::optional<bool> packed_blocks) {
   bool nvfp4 = false;
   if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights)) return false;
@@ -63,12 +69,10 @@ bool nvfp4_expert_file(const flyx_model_desc& d, std::optional<bool> packed_bloc
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE || draft_moe[size_t(i)]) continue;
     const auto& f = d.blocks[i].moe;
-    // The q8exact bundle (the q8 rounds and the exact SiTU) is SwiGLU's and SiTU's with no expert
-    // bias: the CPU path computes no other activation nor biases, and the exact SiTU has no form of another.  Gateless
-    // experts (relu^2) take its q8 rounds too, every expert on the GPU (hybrid_kernel): their GEMMs run apart.
-    if ((f.act != FLYX_MOE_SWIGLU && f.act != FLYX_MOE_SITU && f.act != FLYX_MOE_RELU2) || f.gate_b >= 0 ||
-        f.up_b >= 0 || f.down_b >= 0)
-      return false;
+    // The q8exact bundle (the q8 rounds and the exact activation) is cpu_gated_act's: the CPU path computes no other
+    // activation nor biases, and no other has an exact form.  Gateless experts (relu^2; open's rules: no biases) take
+    // its q8 rounds too, every expert on the GPU (hybrid_kernel): their GEMMs run apart.
+    if (!cpu_gated_act(f) && f.act != FLYX_MOE_RELU2) return false;
     for (int w : {f.gate_up < 0 ? f.gate : f.gate_up, f.gate_up < 0 ? f.up : -1, f.down}) {
       if (w < 0) continue;
       if (w >= d.n_weights || !d.weights[w].t) return false;

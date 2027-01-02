@@ -5,11 +5,12 @@
 // indexer's precision.
 //
 // FLYX_KV_AUTO's switch is a position (backend_abi.h): the user's strata_from; else, in a setup --auto takes with reads
-// through the copy, the end of the GPU's part (split_at: Engine::split_load_kv sizes it from what fits in VRAM, a
-// drafter's bytes among it); else the one the open locks for every session (flyx_open_options::auto_from: --kv-gpu N
-// where K/V may take host memory, else none inside any context).  The backend's sessions take the same one
-// (take_method), and the planner never tries the copy below it (KvIndexerSpec::min_read_ctx), so the switch is fixed
-// for the load: no round moves it.  tests/core/exec/kv_read_config_test.cpp.
+// through the copy, the end of the GPU's part (split_at, UnifiedPlanner::exact_kv_positions' choice: the most
+// positions that fit and make a round no slower, a drafter's bytes counted); else the one the open locks for every
+// session (flyx_open_options::auto_from: --kv-gpu N where K/V may take host memory, else none inside any context).  The
+// backend's sessions take the same one (take_method), and the planner never tries the copy below it
+// (KvIndexerSpec::min_read_ctx), so the switch is fixed for the load: no round moves it.
+// tests/core/exec/kv_read_config_test.cpp.
 #pragma once
 
 #include <algorithm>

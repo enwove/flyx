@@ -46,6 +46,7 @@
 #include <cstdint>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/int8_tile.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/common/mbarrier.cuh"
 #include "backends/cuda/kernels/common/sm120a_probe.h"
@@ -60,11 +61,6 @@ namespace {
 
 constexpr int kBK = 128;         // values of K a stage: four Q8_0 blocks, one 128-byte swizzled row
 constexpr int kWindowK = 256;    // gemm_blocks_q8_runs's window: runs are whole windows (two stages)
-
-struct alignas(64) TmaMap {
-  unsigned long long w[16];
-};
-static_assert(sizeof(TmaMap) == sizeof(CUtensorMap), "a map argument is the driver's map");
 
 struct Params {
   TmaMap a, w;             // codes of A [M][K] and W [N][K], boxes of 64 rows x 128 bytes
@@ -95,31 +91,6 @@ __device__ __forceinline__ void cp_async_n(void* dst, const void* src, int bytes
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(saddr(dst)), "l"(src), "r"(ok ? 8 : 0)
                  : "memory");
 }
-__device__ __forceinline__ void mma_s8_zero(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
-      : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
-}
-// D += A B on mma.m16n8k32: signed 8-bit inputs, exact int32 sums.
-__device__ __forceinline__ void mma_s8_acc(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-
-
-__device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], unsigned addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(addr));
-}
-__device__ __forceinline__ void ldsm_x2(uint32_t (&r)[2], unsigned addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
-               : "=r"(r[0]), "=r"(r[1])
-               : "r"(addr));
-}
 
 constexpr int kGroupM = 8;  // row tiles a group of CTAs walks before the next group (L2 reuse of W's tiles)
 
@@ -137,36 +108,6 @@ struct USmem {
 template <int BT, int BN, int STAGES>
 constexpr size_t kUSmemBytes = sizeof(USmem<BT, BN, STAGES>) + 1024;
 static_assert(kUSmemBytes<128, 64, 3> <= 101376, "the 128 x 64 x 3-stage tile fits in sm_120a's shared memory");
-
-// A warp's 16 MI rows in the order of their scales' reads: lane group g's rows (g, g + 8 of each 16) together.
-template <int MI>
-__device__ __forceinline__ int row_slot(int r) {
-  const int o = r % (16 * MI);
-  return r - o + (o & 7) * 2 * MI + (o >> 3);
-}
-// A warp's 8 NI columns likewise: lane t's (2 t, 2 t + 1 of each 8) together.
-template <int NI>
-__device__ __forceinline__ int col_slot(int c) {
-  const int o = c % (8 * NI);
-  return c - o + ((o & 7) >> 1) * 2 * NI + (o >> 3) * 2 + (o & 1);
-}
-// n floats from shared memory at p (16-byte aligned when n % 4 == 0, else 8-byte).
-template <int n>
-__device__ __forceinline__ void lds_floats(const float* p, float* v) {
-  if constexpr (n % 4 == 0) {
-#pragma unroll
-    for (int i = 0; i < n; i += 4) {
-      const float4 q = *reinterpret_cast<const float4*>(p + i);
-      v[i] = q.x, v[i + 1] = q.y, v[i + 2] = q.z, v[i + 3] = q.w;
-    }
-  } else {
-#pragma unroll
-    for (int i = 0; i < n; i += 2) {
-      const float2 q = *reinterpret_cast<const float2*>(p + i);
-      v[i] = q.x, v[i + 1] = q.y;
-    }
-  }
-}
 
 // Unified-warp TMA Q8_0 GEMM: BT = 16 * MI * WM, BN = 8 * NI * WN (NI even), one CTA a BT x BN tile of y, stages of
 // 128 values of K (128-byte swizzle).  A 1D grid of tiles_m x tiles_n CTAs in groups of kGroupM row tiles.  Every warp
@@ -375,11 +316,11 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
     auto load = [&](int u, int buf) {  // block u's fragments
       const unsigned a_col = unsigned(((2 * u + ha) ^ x7) << 4), b_col = unsigned(((2 * u + hb) ^ x7) << 4);
 #pragma unroll
-      for (int mi = 0; mi < MI; ++mi) ldsm_x4(af[buf][mi], a_s + unsigned(mi * 16 * kBK) + a_col);
+      for (int mi = 0; mi < MI; ++mi) ldmatrix_x4_s(af[buf][mi], a_s + unsigned(mi * 16 * kBK) + a_col);
 #pragma unroll
       for (int np = 0; np < NI / 2; ++np) {
         uint32_t b4[4];
-        ldsm_x4(b4, b_s + unsigned(np * 16 * kBK) + b_col);
+        ldmatrix_x4_s(b4, b_s + unsigned(np * 16 * kBK) + b_col);
         bf[buf][2 * np][0] = b4[0], bf[buf][2 * np][1] = b4[1];
         bf[buf][2 * np + 1][0] = b4[2], bf[buf][2 * np + 1][1] = b4[3];
       }
@@ -391,8 +332,8 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
 #pragma unroll
         for (int np = 0; np < NI / 2; ++np) {
           int c[2][4];
-          mma_s8_zero(c[0], af[cur][mi], bf[cur][2 * np][0], bf[cur][2 * np][1]);
-          mma_s8_zero(c[1], af[cur][mi], bf[cur][2 * np + 1][0], bf[cur][2 * np + 1][1]);
+          mma_s8_k32_zero(c[0], af[cur][mi], bf[cur][2 * np]);
+          mma_s8_k32_zero(c[1], af[cur][mi], bf[cur][2 * np + 1]);
 #pragma unroll
           for (int j = 0; j < 2; ++j)
 #pragma unroll
@@ -457,9 +398,7 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
   }
 }
 
-
-
-// A Hyper-Connection block's up projection fused with its stream mix, for prefill passes (regions/layers.cpp
+// A Hyper-Connection block's up projection fused with its stream mix, for prefill passes (regions/hc.cpp
 // hc_layer): x [M][H] = (sum over c = 0, 1, ... of norm[r][c][i] / (1 + exp(-gain[r][c][i]))) / streams, where gain
 // is column c H + i of A W^T (W [streams H][K]) and norm is hc_norm's value, or wide * inv_rms * (offset + w) rounded
 // as k_hc_scatter_rmsnorm rounds hc_norm.  The bits of k_gemm_q8_0_tma_u at the same runs (the same MMAs, the same
@@ -528,6 +467,239 @@ __device__ __forceinline__ float ld_nc_f32(const float* ptr) {
   return v;
 }
 
+// What the two mixes below share.  A CTA computes a 64 x 64 tile of x, rows t0.. and columns i0..; a thread holds its
+// rows row() and row() + 8, columns col() + 8 ni and the next, as MMA accumulator ni has them (e = 2 h + column).
+template <int WN, int NI>
+struct HcMixTile {
+  int t0, i0, wm, wn, g, t;
+  __device__ __forceinline__ int row() const { return t0 + wm * 16 + g; }
+  __device__ __forceinline__ int col() const { return i0 + wn * (8 * NI) + 2 * t; }
+  // Every element of the tile lies in x, and a pair of columns is aligned where its row is.
+  template <class P>
+  __device__ __forceinline__ bool whole(const P& p) const {
+    return (t0 + 64 <= p.M) && (i0 + 64 <= p.H) && ((p.H & 1) == 0);
+  }
+};
+
+// Stream c's bf16 values of the thread's elements, a pair in 32 bits, and its rows' inv_rms.  The tile comes as plain
+// numbers here and in hc_mix_add_stream: through the struct, the loop of the int8 mix spills one register more.
+template <int NI, class P>
+__device__ __forceinline__ void hc_prefetch_wide16(const P& p, int r0, int col0, bool whole, int c,
+                                                   uint32_t (&wp)[2][NI], float (&inv)[2]) {
+  const uint64_t pol = l2_evict_first_policy();
+  // col0 is even: with H even and wide16 4-byte aligned every pair is one aligned 32-bit load.
+  const bool fast16 = whole && ((reinterpret_cast<uintptr_t>(p.wide16) & 3) == 0);
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const int r = r0 + 8 * h;
+    if (!fast16 && r >= p.M) {
+      inv[h] = 0.f;
+      continue;
+    }
+    const size_t st_idx = size_t(r) * p.streams + c;
+    inv[h] = ld_nc_f32(p.inv_rms + st_idx);
+    const bf16* row_ptr = p.wide16 + st_idx * p.H;
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni) {
+      const int col = col0 + ni * 8;
+      if (fast16) {
+        wp[h][ni] = ld_stream_b32(row_ptr + col, pol);
+        continue;
+      }
+      if (col >= p.H) continue;
+      const bf16* ptr = row_ptr + col;
+      const bool pair = col + 1 < p.H;
+      if (pair && (reinterpret_cast<uintptr_t>(ptr) & 3) == 0) {
+        wp[h][ni] = ld_stream_b32(ptr, pol);
+      } else {
+        const uint32_t lo = ld_stream_b16(ptr, pol);
+        const uint32_t hi = pair ? ld_stream_b16(ptr + 1, pol) : 0u;
+        wp[h][ni] = lo | (hi << 16);
+      }
+    }
+  }
+}
+
+// Adds stream c's term to the thread's sums: norm / (1 + exp(-gain(ni, e))), where norm is the stream's value itself or
+// (FROM_INV) value * inv * (offset + norm_w).
+template <bool FROM_INV, bool WIDE16, int NI, class P, class Gain>
+__device__ __forceinline__ void hc_mix_add_stream(const P& p, int r0, int col0, bool whole, int c,
+                                                  const typename HcWpType<WIDE16>::type (&wp)[2][NI],
+                                                  const float (&inv)[2], float (&sum)[NI][4], const Gain& gain) {
+  const bool fast = whole && (!FROM_INV || (reinterpret_cast<uintptr_t>(p.norm_w) & 7) == 0);
+  auto unpack = [](const typename HcWpType<WIDE16>::type& v, float& x, float& y) {
+    if constexpr (WIDE16) {
+      x = __uint_as_float(v << 16);
+      y = __uint_as_float(v & 0xffff0000u);
+    } else {
+      x = v.x;
+      y = v.y;
+    }
+  };
+  auto mix_term = [](float n, float gval) {
+    if constexpr (WIDE16) return hc_mix_term_fast(n, gval);
+    else return hc_mix_term(n, gval);
+  };
+  if (fast) {
+    const float* nw_row = FROM_INV ? (p.norm_w + size_t(c) * p.H + col0) : nullptr;
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni) {
+      float s0 = 0.f, s1 = 0.f;
+      if constexpr (FROM_INV) {
+        const float2 gv = __ldg(reinterpret_cast<const float2*>(nw_row + ni * 8));
+        s0 = p.norm_offset + gv.x;
+        s1 = p.norm_offset + gv.y;
+      }
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        float wx, wy;
+        unpack(wp[h][ni], wx, wy);
+        const float n0 = FROM_INV ? __fmul_rn(wx * inv[h], s0) : wx;
+        const float n1 = FROM_INV ? __fmul_rn(wy * inv[h], s1) : wy;
+        const float g0 = gain(ni, 2 * h), g1 = gain(ni, 2 * h + 1);
+        sum[ni][2 * h] += mix_term(n0, g0);
+        sum[ni][2 * h + 1] += mix_term(n1, g1);
+      }
+    }
+  } else {
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni) {
+      const int col = col0 + ni * 8;
+      if (col >= p.H) continue;
+      const bool pair = col + 1 < p.H;
+      float s0 = 0.f, s1 = 0.f;
+      if constexpr (FROM_INV) {
+        const float* ptr = p.norm_w + size_t(c) * p.H + col;
+        if (pair && (reinterpret_cast<uintptr_t>(ptr) & 7) == 0) {
+          const float2 gv = __ldg(reinterpret_cast<const float2*>(ptr));
+          s0 = p.norm_offset + gv.x;
+          s1 = p.norm_offset + gv.y;
+        } else {
+          s0 = p.norm_offset + __ldg(ptr);
+          if (pair) s1 = p.norm_offset + __ldg(ptr + 1);
+        }
+      }
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        if (r0 + 8 * h >= p.M) continue;
+        float wx, wy;
+        unpack(wp[h][ni], wx, wy);
+        const float n0 = FROM_INV ? __fmul_rn(wx * inv[h], s0) : wx;
+        sum[ni][2 * h] += mix_term(n0, gain(ni, 2 * h));
+        if (pair) {
+          const float n1 = FROM_INV ? __fmul_rn(wy * inv[h], s1) : wy;
+          sum[ni][2 * h + 1] += mix_term(n1, gain(ni, 2 * h + 1));
+        }
+      }
+    }
+  }
+}
+
+// The mean over the streams, into x (which may be null with STAGE_Q8: the next block reads only q8_out) and, with
+// STAGE_Q8, in 8 bits as k_stage_q8 stages x: the codes are built in `stage` and the rows' maxima shared through
+// `row_max` [64][WN], shared memory no MMA reads and no copy writes once every thread is here.
+template <bool STAGE_Q8, int WN, int NI, int STAGE_BYTES, class P>
+__device__ __forceinline__ void hc_mix_finish(const P& p, const HcMixTile<WN, NI>& at, float (&sum)[NI][4],
+                                              uint8_t (&stage)[STAGE_BYTES], float (*row_max)[4]) {
+  constexpr int BT = 64, BN = 64;
+  int r0 = at.row(), col0 = at.col();
+  asm volatile("" : "+r"(r0), "+r"(col0));
+#pragma unroll
+  for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) sum[ni][e] = sum[ni][e] / p.streams;
+  if (!STAGE_Q8 || p.x) {
+    const bool fast_out = at.whole(p) && ((reinterpret_cast<uintptr_t>(p.x) & 7) == 0);
+    if (fast_out) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        float* row_dst = p.x + size_t(r0 + 8 * h) * p.H + col0;
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni)
+          *reinterpret_cast<float2*>(row_dst + ni * 8) = make_float2(sum[ni][2 * h], sum[ni][2 * h + 1]);
+      }
+    } else {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int r = r0 + 8 * h;
+        if (r >= p.M) continue;
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni) {
+          const int col = col0 + ni * 8;
+          if (col >= p.H) continue;
+          float* dst = p.x + size_t(r) * p.H + col;
+          const float v0 = sum[ni][2 * h], v1 = sum[ni][2 * h + 1];
+          if (col + 1 < p.H && (reinterpret_cast<uintptr_t>(dst) & 7) == 0) {
+            *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+          } else {
+            dst[0] = v0;
+            if (col + 1 < p.H) dst[1] = v1;
+          }
+        }
+      }
+    }
+  }
+  if constexpr (STAGE_Q8) {
+    // H % 32 == 0 and q8_out 16-byte aligned (the launcher): a group lies wholly inside or past H.  The codes go to
+    // shared memory by 32-bit addresses and drain with coalesced 16-byte stores, so every 32-byte L2 sector is written
+    // whole.
+    static_assert(WN == 4 && NI == 2, "a group of 32 columns: two warps' 16");
+    static_assert(STAGE_BYTES >= BT * BN);
+    const int wm = at.wm, wn = at.wn, g = at.g, t = at.t;
+    __syncthreads();
+    float m[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      m[h] = fmaxf(fmaxf(fabsf(sum[0][2 * h]), fabsf(sum[0][2 * h + 1])),
+                   fmaxf(fabsf(sum[1][2 * h]), fabsf(sum[1][2 * h + 1])));
+      m[h] = fmaxf(m[h], __shfl_xor_sync(0xffffffffu, m[h], 1));
+      m[h] = fmaxf(m[h], __shfl_xor_sync(0xffffffffu, m[h], 2));
+    }
+    if (t == 0) {
+      row_max[wm * 16 + g][wn] = m[0];
+      row_max[wm * 16 + g + 8][wn] = m[1];
+    }
+    __syncthreads();
+    const unsigned sm_q = saddr(stage);
+    const int gw = wn & ~1, col_g = at.i0 + gw * 16;
+    if (col_g < p.H) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int r = r0 + 8 * h;
+        if (r >= p.M) continue;
+        const int lr = wm * 16 + g + 8 * h;
+        const float* rm = row_max[lr];
+        const float dg = q8_scale_of(fmaxf(rm[gw], rm[gw + 1]));
+        const float rcp_d = (dg > 0.f && dg <= 3.402823466e38f) ? __frcp_rn(dg) : 0.f;
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni) {
+          bool ok = rcp_d > 0.f;
+          int i0q = q8_of_rcp(sum[ni][2 * h], rcp_d, ok), i1q = q8_of_rcp(sum[ni][2 * h + 1], rcp_d, ok);
+          if (!ok) i0q = q8_of(sum[ni][2 * h], dg), i1q = q8_of(sum[ni][2 * h + 1], dg);
+          const uint16_t pack = uint16_t(uint8_t(int8_t(i0q)) | (uint32_t(uint8_t(int8_t(i1q))) << 8));
+          const unsigned addr = sm_q + unsigned(lr * BN + wn * 16 + ni * 8 + 2 * t);
+          asm volatile("st.shared.u16 [%0], %1;" ::"r"(addr), "h"(pack) : "memory");
+        }
+        if (wn == gw && t == 0) p.q8_scale_out[size_t(r) * (p.H >> 5) + (col_g >> 5)] = dg;
+      }
+    }
+    __syncthreads();
+    const int etid = int(threadIdx.x);
+    if (etid < 256) {
+      const int lr = etid >> 2, c4 = etid & 3;
+      const int r = int(blockIdx.y) * BT + lr, col = int(blockIdx.x) * BN + (c4 << 4);
+      if (r < p.M && col < p.H) {
+        uint4 v;
+        const unsigned addr = sm_q + unsigned(lr * BN + (c4 << 4));
+        asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "r"(addr));
+        *reinterpret_cast<uint4*>(p.q8_out + size_t(r) * p.H + col) = v;
+      }
+    }
+  }
+}
+
 // A CTA computes a 64 x 64 tile of x (rows t0.., columns i0..): 16 warps (WM = 4, WN = 4, NI = 2, 2 CTAs/SM = 32
 // warps/SM, <= 64 regs/thread) when RUNS is false, and 8 warps (WM = 4, WN = 2, NI = 4, 2 CTAs/SM = 16 warps/SM,
 // <= 128 regs/thread) when RUNS is true.  For stream c it multiplies W's rows c H + i0 .. + 63: where i0 + 64 > H the
@@ -594,6 +766,7 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
   if constexpr (KEEP_A) issue_tile(1, 0, 1, true, false, 0);
 
   const int wm = warp / WN, wn = warp % WN, g = lane >> 2, t = lane & 3;
+  const HcMixTile<WN, NI> at{t0, i0, wm, wn, g, t};
   float acc[NI][4], sum[NI][4];
   float total[RUNS ? NI : 1][4];
 #pragma unroll
@@ -632,7 +805,7 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
         const float dw0 = __half2float(__ushort_as_half(sm.ws[s][wn * (8 * NI) + ni * 8 + 2 * t][u]));
         const float dw1 = __half2float(__ushort_as_half(sm.ws[s][wn * (8 * NI) + ni * 8 + 2 * t + 1][u]));
         int cc[4];
-        mma_s8_zero(cc, af, bf[ni][0], bf[ni][1]);
+        mma_s8_k32_zero(cc, af, bf[ni]);
         acc[ni][0] = fmaf(__int2float_rn(cc[0]), da0 * dw0, acc[ni][0]);
         acc[ni][1] = fmaf(__int2float_rn(cc[1]), da0 * dw1, acc[ni][1]);
         acc[ni][2] = fmaf(__int2float_rn(cc[2]), da1 * dw0, acc[ni][2]);
@@ -647,46 +820,13 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
   using WpPair = typename HcWpType<WIDE16>::type;
 
   auto prefetch_stream = [&](int c, WpPair (&wp)[2][NI], float (&inv)[2]) {
-    const uint64_t pol = l2_evict_first_policy();
-    const int r0 = t0 + wm * 16 + g, col0 = i0 + wn * (8 * NI) + 2 * t;
     if constexpr (WIDE16) {
-      // col0 is even: with H even and wide16 4-byte aligned every pair is one aligned 32-bit load.
-      const bool fast16 = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
-                          ((reinterpret_cast<uintptr_t>(p.wide16) & 3) == 0);
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const int r = r0 + 8 * h;
-        if (!fast16 && r >= p.M) {
-          inv[h] = 0.f;
-          continue;
-        }
-        const size_t st_idx = size_t(r) * p.streams + c;
-        inv[h] = ld_nc_f32(p.inv_rms + st_idx);
-        const bf16* row_ptr = p.wide16 + st_idx * p.H;
-#pragma unroll
-        for (int ni = 0; ni < NI; ++ni) {
-          const int col = col0 + ni * 8;
-          if (fast16) {
-            wp[h][ni] = ld_stream_b32(row_ptr + col, pol);
-            continue;
-          }
-          if (col >= p.H) continue;
-          const bf16* ptr = row_ptr + col;
-          const bool pair = col + 1 < p.H;
-          if (pair && (reinterpret_cast<uintptr_t>(ptr) & 3) == 0) {
-            wp[h][ni] = ld_stream_b32(ptr, pol);
-          } else {
-            const uint32_t lo = ld_stream_b16(ptr, pol);
-            const uint32_t hi = pair ? ld_stream_b16(ptr + 1, pol) : 0u;
-            wp[h][ni] = lo | (hi << 16);
-          }
-        }
-      }
-      return;
+      hc_prefetch_wide16(p, at.row(), at.col(), at.whole(p), c, wp, inv);
     } else {
+      const uint64_t pol = l2_evict_first_policy();
+      const int r0 = at.row(), col0 = at.col();
       const float* src = FROM_INV ? p.wide : p.hc_norm;
-      const bool fast = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
-                        ((reinterpret_cast<uintptr_t>(src) & 7) == 0);
+      const bool fast = at.whole(p) && ((reinterpret_cast<uintptr_t>(src) & 7) == 0);
       if (fast) {
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
@@ -725,79 +865,12 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
     }
   };
 
+  auto gain = [&](int ni, int e) {
+    if constexpr (RUNS) return total[ni][e];
+    else return acc[ni][e];
+  };
   auto epilogue_stream = [&](int c, const WpPair (&wp)[2][NI], const float (&inv)[2]) {
-    const int r0 = t0 + wm * 16 + g, col0 = i0 + wn * (8 * NI) + 2 * t;
-    const bool fast = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
-                      (!FROM_INV || (reinterpret_cast<uintptr_t>(p.norm_w) & 7) == 0);
-    auto unpack = [](const WpPair& v, float& x, float& y) {
-      if constexpr (WIDE16) {
-        x = __uint_as_float(v << 16);
-        y = __uint_as_float(v & 0xffff0000u);
-      } else {
-        x = v.x;
-        y = v.y;
-      }
-    };
-    auto mix_term = [](float n, float gval) {
-      if constexpr (WIDE16) return hc_mix_term_fast(n, gval);
-      else return hc_mix_term(n, gval);
-    };
-    if (fast) {
-      const float* nw_row = FROM_INV ? (p.norm_w + size_t(c) * p.H + col0) : nullptr;
-#pragma unroll
-      for (int ni = 0; ni < NI; ++ni) {
-        float s0 = 0.f, s1 = 0.f;
-        if constexpr (FROM_INV) {
-          const float2 gv = __ldg(reinterpret_cast<const float2*>(nw_row + ni * 8));
-          s0 = p.norm_offset + gv.x;
-          s1 = p.norm_offset + gv.y;
-        }
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          float wx, wy;
-          unpack(wp[h][ni], wx, wy);
-          const float n0 = FROM_INV ? __fmul_rn(wx * inv[h], s0) : wx;
-          const float n1 = FROM_INV ? __fmul_rn(wy * inv[h], s1) : wy;
-          const float g0 = RUNS ? total[ni][2 * h] : acc[ni][2 * h];
-          const float g1 = RUNS ? total[ni][2 * h + 1] : acc[ni][2 * h + 1];
-          sum[ni][2 * h] += mix_term(n0, g0);
-          sum[ni][2 * h + 1] += mix_term(n1, g1);
-        }
-      }
-    } else {
-#pragma unroll
-      for (int ni = 0; ni < NI; ++ni) {
-        const int col = col0 + ni * 8;
-        if (col >= p.H) continue;
-        const bool pair = col + 1 < p.H;
-        float s0 = 0.f, s1 = 0.f;
-        if constexpr (FROM_INV) {
-          const float* ptr = p.norm_w + size_t(c) * p.H + col;
-          if (pair && (reinterpret_cast<uintptr_t>(ptr) & 7) == 0) {
-            const float2 gv = __ldg(reinterpret_cast<const float2*>(ptr));
-            s0 = p.norm_offset + gv.x;
-            s1 = p.norm_offset + gv.y;
-          } else {
-            s0 = p.norm_offset + __ldg(ptr);
-            if (pair) s1 = p.norm_offset + __ldg(ptr + 1);
-          }
-        }
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          if (r0 + 8 * h >= p.M) continue;
-          float wx, wy;
-          unpack(wp[h][ni], wx, wy);
-          const float n0 = FROM_INV ? __fmul_rn(wx * inv[h], s0) : wx;
-          const float g0 = RUNS ? total[ni][2 * h] : acc[ni][2 * h];
-          sum[ni][2 * h] += mix_term(n0, g0);
-          if (pair) {
-            const float n1 = FROM_INV ? __fmul_rn(wy * inv[h], s1) : wy;
-            const float g1 = RUNS ? total[ni][2 * h + 1] : acc[ni][2 * h + 1];
-            sum[ni][2 * h + 1] += mix_term(n1, g1);
-          }
-        }
-      }
-    }
+    hc_mix_add_stream<FROM_INV, WIDE16>(p, at.row(), at.col(), at.whole(p), c, wp, inv, sum, gain);
   };
 
   if constexpr (KEEP_A) {
@@ -867,105 +940,8 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
     }
   }
 
-  int r0 = t0 + wm * 16 + g, col0 = i0 + wn * (8 * NI) + 2 * t;
-  asm volatile("" : "+r"(r0), "+r"(col0));
-  // x's values, kept in sum (STAGE_Q8 stages them below; x may be null when the next block reads only q8_out).
-#pragma unroll
-  for (int ni = 0; ni < NI; ++ni)
-#pragma unroll
-    for (int e = 0; e < 4; ++e) sum[ni][e] = sum[ni][e] / p.streams;
-  if (!STAGE_Q8 || p.x) {
-    const bool fast_out = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
-                          ((reinterpret_cast<uintptr_t>(p.x) & 7) == 0);
-    if (fast_out) {
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        float* row_dst = p.x + size_t(r0 + 8 * h) * p.H + col0;
-#pragma unroll
-        for (int ni = 0; ni < NI; ++ni)
-          *reinterpret_cast<float2*>(row_dst + ni * 8) = make_float2(sum[ni][2 * h], sum[ni][2 * h + 1]);
-      }
-    } else {
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const int r = r0 + 8 * h;
-        if (r >= p.M) continue;
-#pragma unroll
-        for (int ni = 0; ni < NI; ++ni) {
-          const int col = col0 + ni * 8;
-          if (col >= p.H) continue;
-          float* dst = p.x + size_t(r) * p.H + col;
-          const float v0 = sum[ni][2 * h], v1 = sum[ni][2 * h + 1];
-          if (col + 1 < p.H && (reinterpret_cast<uintptr_t>(dst) & 7) == 0) {
-            *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
-          } else {
-            dst[0] = v0;
-            if (col + 1 < p.H) dst[1] = v1;
-          }
-        }
-      }
-    }
-  }
-  if constexpr (STAGE_Q8) {
-    // H % 32 == 0 and q8_out 16-byte aligned (the launcher): a group lies wholly inside or past H.  The last tile
-    // issued was waited for by every thread, so past the first barrier no MMA reads sm.a / sm.as and no copy writes
-    // them.  Stage quantized bytes in sm.a[0] using 32-bit shared addresses and drain with coalesced 16-byte uint4
-    // stores so every 32-byte L2 sector is written whole.
-    static_assert(WN == 4 && NI == 2, "a group of 32 columns: two warps' 16");
-    static_assert(sizeof(sm.a[0]) >= BT * BN);
-    __syncthreads();
-    float(*row_max)[4] = sm.as[0];  // [BT][WN]: each warp's 16-column maxima of each row
-    float m[2];
-#pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      m[h] = fmaxf(fmaxf(fabsf(sum[0][2 * h]), fabsf(sum[0][2 * h + 1])),
-                   fmaxf(fabsf(sum[1][2 * h]), fabsf(sum[1][2 * h + 1])));
-      m[h] = fmaxf(m[h], __shfl_xor_sync(0xffffffffu, m[h], 1));
-      m[h] = fmaxf(m[h], __shfl_xor_sync(0xffffffffu, m[h], 2));
-    }
-    if (t == 0) {
-      row_max[wm * 16 + g][wn] = m[0];
-      row_max[wm * 16 + g + 8][wn] = m[1];
-    }
-    __syncthreads();
-    const unsigned sm_q = saddr(sm.a[0]);
-    const int gw = wn & ~1, col_g = i0 + gw * 16;
-    if (col_g < p.H) {
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const int r = r0 + 8 * h;
-        if (r >= p.M) continue;
-        const int lr = wm * 16 + g + 8 * h;
-        const float* rm = row_max[lr];
-        const float dg = q8_scale_of(fmaxf(rm[gw], rm[gw + 1]));
-        const float rcp_d = (dg > 0.f && dg <= 3.402823466e38f) ? __frcp_rn(dg) : 0.f;
-#pragma unroll
-        for (int ni = 0; ni < NI; ++ni) {
-          bool ok = rcp_d > 0.f;
-          int i0q = q8_of_rcp(sum[ni][2 * h], rcp_d, ok), i1q = q8_of_rcp(sum[ni][2 * h + 1], rcp_d, ok);
-          if (!ok) i0q = q8_of(sum[ni][2 * h], dg), i1q = q8_of(sum[ni][2 * h + 1], dg);
-          const uint16_t pack = uint16_t(uint8_t(int8_t(i0q)) | (uint32_t(uint8_t(int8_t(i1q))) << 8));
-          const unsigned addr = sm_q + unsigned(lr * BN + wn * 16 + ni * 8 + 2 * t);
-          asm volatile("st.shared.u16 [%0], %1;" ::"r"(addr), "h"(pack) : "memory");
-        }
-        if (wn == gw && t == 0) p.q8_scale_out[size_t(r) * (p.H >> 5) + (col_g >> 5)] = dg;
-      }
-    }
-    __syncthreads();
-    const int etid = int(threadIdx.x);
-    if (etid < 256) {
-      const int lr = etid >> 2, c4 = etid & 3;
-      const int r = int(blockIdx.y) * BT + lr, col = int(blockIdx.x) * BN + (c4 << 4);
-      if (r < p.M && col < p.H) {
-        uint4 v;
-        const unsigned addr = sm_q + unsigned(lr * BN + (c4 << 4));
-        asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];"
-                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                     : "r"(addr));
-        *reinterpret_cast<uint4*>(p.q8_out + size_t(r) * p.H + col) = v;
-      }
-    }
-  }
+  // The rows' maxima where A's scales were, the codes in A's first stage.
+  hc_mix_finish<STAGE_Q8>(p, at, sum, sm.a[0], sm.as[0]);
 }
 
 // ---- per-row INT8 K = 256 HC mix (gemm_i8_row_tma_hc_mix_wide16) ----
@@ -1043,6 +1019,7 @@ __global__ void __launch_bounds__(512, 2) k_gemm_i8_row_tma_hc_mix(const __grid_
   issue_stage(1, 0, 1, true, false, 0);
 
   const int wm = warp / WN, wn = warp % WN, g = lane >> 2, t = lane & 3;
+  const HcMixTile<WN, NI> at{t0, i0, wm, wn, g, t};
   int cacc[NI][4];
   float sum[NI][4];
 #pragma unroll
@@ -1089,7 +1066,7 @@ __global__ void __launch_bounds__(512, 2) k_gemm_i8_row_tma_hc_mix(const __grid_
         }
       }
 #pragma unroll
-      for (int ni = 0; ni < NI; ++ni) mma_s8_acc(cacc[ni], af, bf[ni][0], bf[ni][1]);
+      for (int ni = 0; ni < NI; ++ni) mma_s8_k32(cacc[ni], af, bf[ni]);
     }
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     __syncwarp();
@@ -1097,39 +1074,8 @@ __global__ void __launch_bounds__(512, 2) k_gemm_i8_row_tma_hc_mix(const __grid_
   };
 
   auto prefetch_stream = [&](int c, uint32_t (&wp)[2][NI], float (&inv)[2], float (&dw)[NI][2]) {
-    const uint64_t pol = l2_evict_first_policy();
-    const int r0 = t0 + wm * 16 + g, col0 = i0 + wn * (8 * NI) + 2 * t;
-    const bool fast16 = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
-                        ((reinterpret_cast<uintptr_t>(p.wide16) & 3) == 0);
-#pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      const int r = r0 + 8 * h;
-      if (!fast16 && r >= p.M) {
-        inv[h] = 0.f;
-        continue;
-      }
-      const size_t st_idx = size_t(r) * p.streams + c;
-      inv[h] = ld_nc_f32(p.inv_rms + st_idx);
-      const bf16* row_ptr = p.wide16 + st_idx * p.H;
-#pragma unroll
-      for (int ni = 0; ni < NI; ++ni) {
-        const int col = col0 + ni * 8;
-        if (fast16) {
-          wp[h][ni] = ld_stream_b32(row_ptr + col, pol);
-          continue;
-        }
-        if (col >= p.H) continue;
-        const bf16* ptr = row_ptr + col;
-        const bool pair = col + 1 < p.H;
-        if (pair && (reinterpret_cast<uintptr_t>(ptr) & 3) == 0) {
-          wp[h][ni] = ld_stream_b32(ptr, pol);
-        } else {
-          const uint32_t lo = ld_stream_b16(ptr, pol);
-          const uint32_t hi = pair ? ld_stream_b16(ptr + 1, pol) : 0u;
-          wp[h][ni] = lo | (hi << 16);
-        }
-      }
-    }
+    hc_prefetch_wide16(p, at.row(), at.col(), at.whole(p), c, wp, inv);
+    const int col0 = at.col();
     const int last = p.streams * p.H - 1;
     if constexpr (W_ROW) {  // the epilogue's columns' scales, a row past W reading W's last (never stored)
 #pragma unroll
@@ -1161,67 +1107,6 @@ __global__ void __launch_bounds__(512, 2) k_gemm_i8_row_tma_hc_mix(const __grid_
       for (int j = 0; j < 2; ++j) dw[ni][j] = __shfl_sync(0xffffffffu, dmine[ni], 4 * (2 * t + j));
   };
 
-  auto epilogue_stream = [&](int c, const uint32_t (&wp)[2][NI], const float (&inv)[2],
-                             const float (&dw)[NI][2]) {
-    const int r0 = t0 + wm * 16 + g, col0 = i0 + wn * (8 * NI) + 2 * t;
-    const bool fast = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
-                      ((reinterpret_cast<uintptr_t>(p.norm_w) & 7) == 0);
-    auto unpack = [](uint32_t v, float& x, float& y) {
-      x = __uint_as_float(v << 16);
-      y = __uint_as_float(v & 0xffff0000u);
-    };
-    if (fast) {
-      const float* nw_row = p.norm_w + size_t(c) * p.H + col0;
-#pragma unroll
-      for (int ni = 0; ni < NI; ++ni) {
-        const float2 gv = __ldg(reinterpret_cast<const float2*>(nw_row + ni * 8));
-        const float s0 = p.norm_offset + gv.x, s1 = p.norm_offset + gv.y;
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          float wx, wy;
-          unpack(wp[h][ni], wx, wy);
-          const float n0 = __fmul_rn(wx * inv[h], s0);
-          const float n1 = __fmul_rn(wy * inv[h], s1);
-          const float g0 = __fmul_rn(__int2float_rn(cacc[ni][2 * h]), __fmul_rn(da[h], dw[ni][0]));
-          const float g1 = __fmul_rn(__int2float_rn(cacc[ni][2 * h + 1]), __fmul_rn(da[h], dw[ni][1]));
-          sum[ni][2 * h] += hc_mix_term_fast(n0, g0);
-          sum[ni][2 * h + 1] += hc_mix_term_fast(n1, g1);
-        }
-      }
-    } else {
-#pragma unroll
-      for (int ni = 0; ni < NI; ++ni) {
-        const int col = col0 + ni * 8;
-        if (col >= p.H) continue;
-        const bool pair = col + 1 < p.H;
-        const float* ptr = p.norm_w + size_t(c) * p.H + col;
-        float s0, s1 = 0.f;
-        if (pair && (reinterpret_cast<uintptr_t>(ptr) & 7) == 0) {
-          const float2 gv = __ldg(reinterpret_cast<const float2*>(ptr));
-          s0 = p.norm_offset + gv.x;
-          s1 = p.norm_offset + gv.y;
-        } else {
-          s0 = p.norm_offset + __ldg(ptr);
-          if (pair) s1 = p.norm_offset + __ldg(ptr + 1);
-        }
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          if (r0 + 8 * h >= p.M) continue;
-          float wx, wy;
-          unpack(wp[h][ni], wx, wy);
-          const float n0 = __fmul_rn(wx * inv[h], s0);
-          const float g0 = __fmul_rn(__int2float_rn(cacc[ni][2 * h]), __fmul_rn(da[h], dw[ni][0]));
-          sum[ni][2 * h] += hc_mix_term_fast(n0, g0);
-          if (pair) {
-            const float n1 = __fmul_rn(wy * inv[h], s1);
-            const float g1 = __fmul_rn(__int2float_rn(cacc[ni][2 * h + 1]), __fmul_rn(da[h], dw[ni][1]));
-            sum[ni][2 * h + 1] += hc_mix_term_fast(n1, g1);
-          }
-        }
-      }
-    }
-  };
-
   for (int c = 0; c < p.streams; ++c) {
     uint32_t wp[2][NI];
     float inv[2], dw[NI][2];
@@ -1233,110 +1118,17 @@ __global__ void __launch_bounds__(512, 2) k_gemm_i8_row_tma_hc_mix(const __grid_
       mbar_wait(&sm.full[kt], unsigned(c) & 1u);
       mma_stage(kt);
     }
-    epilogue_stream(c, wp, inv, dw);
+    hc_mix_add_stream<true, true>(p, at.row(), at.col(), at.whole(p), c, wp, inv, sum, [&](int ni, int e) {
+      return __fmul_rn(__int2float_rn(cacc[ni][e]), __fmul_rn(da[e >> 1], dw[ni][e & 1]));
+    });
 #pragma unroll
     for (int ni = 0; ni < NI; ++ni)
 #pragma unroll
       for (int e = 0; e < 4; ++e) cacc[ni][e] = 0;
   }
 
-  int r0 = t0 + wm * 16 + g, col0 = i0 + wn * (8 * NI) + 2 * t;
-  asm volatile("" : "+r"(r0), "+r"(col0));
-  // x's values, kept in sum (STAGE_Q8 stages them below; x may be null when the next block reads only q8_out).
-#pragma unroll
-  for (int ni = 0; ni < NI; ++ni)
-#pragma unroll
-    for (int e = 0; e < 4; ++e) sum[ni][e] = sum[ni][e] / p.streams;
-  if (!STAGE_Q8 || p.x) {
-    const bool fast_out = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
-                          ((reinterpret_cast<uintptr_t>(p.x) & 7) == 0);
-    if (fast_out) {
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        float* row_dst = p.x + size_t(r0 + 8 * h) * p.H + col0;
-#pragma unroll
-        for (int ni = 0; ni < NI; ++ni)
-          *reinterpret_cast<float2*>(row_dst + ni * 8) = make_float2(sum[ni][2 * h], sum[ni][2 * h + 1]);
-      }
-    } else {
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const int r = r0 + 8 * h;
-        if (r >= p.M) continue;
-#pragma unroll
-        for (int ni = 0; ni < NI; ++ni) {
-          const int col = col0 + ni * 8;
-          if (col >= p.H) continue;
-          float* dst = p.x + size_t(r) * p.H + col;
-          const float v0 = sum[ni][2 * h], v1 = sum[ni][2 * h + 1];
-          if (col + 1 < p.H && (reinterpret_cast<uintptr_t>(dst) & 7) == 0) {
-            *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
-          } else {
-            dst[0] = v0;
-            if (col + 1 < p.H) dst[1] = v1;
-          }
-        }
-      }
-    }
-  }
-  if constexpr (STAGE_Q8) {
-    // Same staging as k_gemm_q8_0_tma_hc_mix: a group of 32 columns is two warps' 16, maxima shared through 1 KiB of
-    // sm.w[0] (free once every warp's MMAs are done), bytes staged in sm.a[0] and drained as coalesced uint4 stores.
-    static_assert(WN == 4 && NI == 2, "a group of 32 columns: two warps' 16");
-    static_assert(sizeof(sm.a[0]) >= BT * BN);
-    __syncthreads();
-    float(*row_max)[4] = reinterpret_cast<float(*)[4]>(sm.w[0]);  // [BT][WN]
-    float m[2];
-#pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      m[h] = fmaxf(fmaxf(fabsf(sum[0][2 * h]), fabsf(sum[0][2 * h + 1])),
-                   fmaxf(fabsf(sum[1][2 * h]), fabsf(sum[1][2 * h + 1])));
-      m[h] = fmaxf(m[h], __shfl_xor_sync(0xffffffffu, m[h], 1));
-      m[h] = fmaxf(m[h], __shfl_xor_sync(0xffffffffu, m[h], 2));
-    }
-    if (t == 0) {
-      row_max[wm * 16 + g][wn] = m[0];
-      row_max[wm * 16 + g + 8][wn] = m[1];
-    }
-    __syncthreads();
-    const unsigned sm_q = saddr(sm.a[0]);
-    const int gw = wn & ~1, col_g = i0 + gw * 16;
-    if (col_g < p.H) {
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const int r = r0 + 8 * h;
-        if (r >= p.M) continue;
-        const int lr = wm * 16 + g + 8 * h;
-        const float* rm = row_max[lr];
-        const float dg = q8_scale_of(fmaxf(rm[gw], rm[gw + 1]));
-        const float rcp_d = (dg > 0.f && dg <= 3.402823466e38f) ? __frcp_rn(dg) : 0.f;
-#pragma unroll
-        for (int ni = 0; ni < NI; ++ni) {
-          bool ok = rcp_d > 0.f;
-          int i0q = q8_of_rcp(sum[ni][2 * h], rcp_d, ok), i1q = q8_of_rcp(sum[ni][2 * h + 1], rcp_d, ok);
-          if (!ok) i0q = q8_of(sum[ni][2 * h], dg), i1q = q8_of(sum[ni][2 * h + 1], dg);
-          const uint16_t pack = uint16_t(uint8_t(int8_t(i0q)) | (uint32_t(uint8_t(int8_t(i1q))) << 8));
-          const unsigned addr = sm_q + unsigned(lr * BN + wn * 16 + ni * 8 + 2 * t);
-          asm volatile("st.shared.u16 [%0], %1;" ::"r"(addr), "h"(pack) : "memory");
-        }
-        if (wn == gw && t == 0) p.q8_scale_out[size_t(r) * (p.H >> 5) + (col_g >> 5)] = dg;
-      }
-    }
-    __syncthreads();
-    const int etid = int(threadIdx.x);
-    if (etid < 256) {
-      const int lr = etid >> 2, c4 = etid & 3;
-      const int r = int(blockIdx.y) * BT + lr, col = int(blockIdx.x) * BN + (c4 << 4);
-      if (r < p.M && col < p.H) {
-        uint4 v;
-        const unsigned addr = sm_q + unsigned(lr * BN + (c4 << 4));
-        asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];"
-                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                     : "r"(addr));
-        *reinterpret_cast<uint4*>(p.q8_out + size_t(r) * p.H + col) = v;
-      }
-    }
-  }
+  // The rows' maxima in W's first stage, the codes in A's.
+  hc_mix_finish<STAGE_Q8>(p, at, sum, sm.a[0], reinterpret_cast<float(*)[4]>(sm.w[0]));
 }
 
 // Codes [rows][K] (bytes), boxes of 64 rows x 128 bytes swizzled by 128 bytes; rows past the matrix read as zeros.
@@ -1502,7 +1294,6 @@ bool gemm_q8_0_tma_hc_mix(const int8_t* A, const float* a_scale, const uint8_t* 
   }
   return true;
 }
-
 
 bool gemm_q8_0_tma_hc_mix_wide16(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale,
                                  const bf16* wide16, const float* norm_w, float norm_offset, const float* inv_rms,

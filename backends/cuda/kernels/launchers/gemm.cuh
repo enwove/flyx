@@ -412,8 +412,8 @@ bool rmsnorm_nvfp4_takes(int n);
 // block scales s [rows][n/16], inv [rows], the bytes quantize_rows_nvfp4 makes of the float32 rows rmsnorm_split
 // writes, bit for bit (its sums in its order, then the same row maximum, block scales and e2m1 conversions); f32
 // non-null: those float32 rows too, [rows][n].  A prompt pass's norm whose staged rows only W4A4 GEMMs read
-// (regions/layers.cpp: into the scratch's q4 planes, Launch::a4_k), which then round no float32 rows.  n: as
-// rmsnorm_nvfp4_takes says.
+// (regions/layer_parts.h norm_a4_rows: into the scratch's q4 planes, Launch::a4_k), which then round no float32 rows.
+// n: as rmsnorm_nvfp4_takes says.
 void rmsnorm_nvfp4(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n, uint8_t* q,
                    uint8_t* s, float* inv, float* f32, cudaStream_t st);
 void rmsnorm_nvfp4(const bf16* x, int ldx, const float* w, float offset, float eps, int rows, int n, uint8_t* q,

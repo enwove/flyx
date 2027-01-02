@@ -27,7 +27,7 @@
 #include "core/plan/prefill_pricer.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/plan_request.h"
 
 namespace flyx::plan {
 
@@ -74,7 +74,6 @@ UnifiedPlan plan_by_hand(const PrefillTask& t);
 
 // The device's limit where a prompt shares it with a decode layout.
 uint64_t min_device_budget(uint64_t prefill_device_bytes, const std::optional<PrefillBudgets>& decode_budgets);
-uint64_t effective_pool_granule(const RuntimeStateSnapshot& st);
 // Whether a plan packs object `o` in the pool above its arena: a resident weight of the kinds that move with the phase.
 bool in_packed_pool(const WalkPlan& wp, const interfaces::ResourceObject& o, uint32_t kind_mask);
 // The highest a plan's pool may end: its arena and packed weights, and what the budget leaves past the walk's need,

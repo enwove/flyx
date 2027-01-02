@@ -5,7 +5,7 @@
 // The prefill's transient arena lies in the same pool: in a range the slots leave free where one is wide enough
 // (prefill_arena_offset), else from offset 0, so a decode slot low in the pool is the first a prefill overwrites.  The
 // layout is a reverse-layer watermark (offset 0 -> top):
-//   drafter_weights   never used by a prefill: lowest
+//   drafter_weights   a drafter's parts (a prompt pass reads those its context step reads): lowest
 //   head_weights      used only at a prefill's last step (with any dense / expert weights no layer owns)
 //   layer L_{N-1} .. L_0   descending layer: within a layer its expert groups (coldest first when heat is given,
 //                     else descending first expert id) then its dense weights, so L_0, which a prefill needs first,
@@ -33,6 +33,8 @@
 namespace flyx::plan {
 
 inline constexpr uint64_t kPoolSlotAlignment = 256;
+// `bytes` as a slot of the pool takes them.
+inline uint64_t align_pool_slot(uint64_t bytes) { return (bytes + kPoolSlotAlignment - 1) & ~(kPoolSlotAlignment - 1); }
 
 struct PoolSlotLayout {
   int object_id = -1;
@@ -95,9 +97,6 @@ void bound_pool_on(const interfaces::ResourceManifest& manifest, const BoundPool
 // The slot of every object id below object_count, in one pass over the slots: entry i is the first slot holding
 // object i, or nullptr.  Slots naming other ids are left out.
 std::vector<const PoolSlotLayout*> slots_by_object(const PoolLayout& layout, size_t object_count);
-
-// True for kinds that hold mutable per-sequence state and so never move with the phase pool.
-bool pool_layout_fixed_kind(interfaces::ObjectKind kind);
 
 // Lays out `request.objects` in reverse-layer watermark order.  Refuses (valid = false) out-of-range or duplicate
 // ids, mis-sized per-object vectors, a non-power-of-two alignment, and kinds that never sit in a decode pool

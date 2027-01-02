@@ -9,6 +9,7 @@
 #include <type_traits>
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/fp4_lane.cuh"
 #include "backends/cuda/kernels/launchers/gemm.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
 #include "backends/cuda/kernels/launchers/scratch.cuh"
@@ -343,6 +344,25 @@ __device__ __forceinline__ void skinny_body(Parts x, int ldk, int N, int K, floa
     skinny_store(red, idx, n_base, 0, N, rows, y, ldy, accumulate, RS, cols);
 }
 
+// A block's 8 NT bf16 weight rows as its lanes read them: lane (g, t) the row 8 i + g of the block for column tile i,
+// eight values of each span of 32 from 8 t on (zeros past W's rows).
+template <int NT>
+struct Bf16Lane {
+  const bf16* at[NT];
+  bool held[NT];
+  __device__ __forceinline__ Bf16Lane(const bf16* W, int N, int K, int n_base, int g, int t) {
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+      const int n = n_base + i * 8 + g;
+      held[i] = n < N;
+      at[i] = W + size_t(held[i] ? n : 0) * K + 8 * t;
+    }
+  }
+  __device__ __forceinline__ uint4 load(int i, int k) const {
+    return held[i] ? ldg_stream(at[i] + k) : make_uint4(0, 0, 0, 0);
+  }
+};
+
 template <int NT, bool R16, int WARPS, int UNROLL>
 __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny(Parts x, int ldk, const bf16* __restrict__ W, int N,
                                                             int K, float* __restrict__ y, int ldy, int rows,
@@ -352,18 +372,10 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny(Parts x, int ldk, co
     __trap();
   } else {
 #endif
-  const int g = (threadIdx.x & 31) >> 2, t = threadIdx.x & 3;
-  const bf16* wp[NT];
-  bool wv[NT];
-#pragma unroll
-  for (int i = 0; i < NT; ++i) {
-    const int n = blockIdx.x * 8 * NT + i * 8 + g;
-    wv[i] = n < N;
-    wp[i] = W + size_t(wv[i] ? n : 0) * K + 8 * t;
-  }
-  skinny_body<NT, R16, WARPS, UNROLL>(x, ldk, N, K, y, ldy, rows, accumulate, [&](int i, int k) {
-    return wv[i] ? ldg_stream(wp[i] + k) : make_uint4(0, 0, 0, 0);
-  }, blockIdx.x * 8 * NT);
+  const int n_base = blockIdx.x * 8 * NT;
+  const Bf16Lane<NT> w(W, N, K, n_base, (threadIdx.x & 31) >> 2, threadIdx.x & 3);
+  skinny_body<NT, R16, WARPS, UNROLL>(x, ldk, N, K, y, ldy, rows, accumulate,
+                                      [&](int i, int k) { return w.load(i, k); }, n_base);
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   }
 #endif
@@ -404,14 +416,7 @@ __global__ void __launch_bounds__(32 * CH) k_gemm_skinny_mt(const float* xf, int
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int n_base = int(blockIdx.x) * 8 * NT;
   const int spans = K >> 5;
-  const bf16* wp[NT];
-  bool wv[NT];
-#pragma unroll
-  for (int i = 0; i < NT; ++i) {
-    const int n = n_base + i * 8 + g;
-    wv[i] = n < N;
-    wp[i] = W + size_t(wv[i] ? n : 0) * K + 8 * t;
-  }
+  const Bf16Lane<NT> weights(W, N, K, n_base, g, t);
   const size_t r0 = size_t(blockIdx.y) * 64;  // the block's first row
   rows = min(rows - int(r0), 64);
   const float* x32 = xf + r0 * ldk;
@@ -428,7 +433,7 @@ __global__ void __launch_bounds__(32 * CH) k_gemm_skinny_mt(const float* xf, int
     const int k = s << 5;
     uint4 w[NT];
 #pragma unroll
-    for (int i = 0; i < NT; ++i) w[i] = wv[i] ? ldg_stream(wp[i] + k) : make_uint4(0, 0, 0, 0);
+    for (int i = 0; i < NT; ++i) w[i] = weights.load(i, k);
 #pragma unroll
     for (int m = 0; m < MT; ++m) {
       const int ra_row = 16 * m + g, rb_row = ra_row + 8;
@@ -463,17 +468,8 @@ __global__ void __launch_bounds__(32 * CH) k_gemm_skinny_mt(const float* xf, int
 #pragma unroll
       for (int e = 0; e < 4; ++e) red[warp][i][lane][e] = acc[m][i][e];
     __syncthreads();
-    for (int idx = threadIdx.x; idx < NT * 32 * 4; idx += blockDim.x) {
-      const int i = idx / 128, l = (idx / 4) & 31, e = idx & 3;
-      float v = 0.f;
-#pragma unroll
-      for (int c = 0; c < CH; ++c) v += red[c][i][l][e];
-      const int r = 16 * m + (l >> 2) + (e >> 1) * 8, col = n_base + i * 8 + 2 * (l & 3) + (e & 1);
-      if (r < rows && col < N) {
-        float* dst = y + (r0 + r) * ldy + col;
-        *dst = accumulate ? *dst + v : v;
-      }
-    }
+    for (int idx = threadIdx.x; idx < NT * 32 * 4; idx += blockDim.x)
+      skinny_store(red, idx, n_base, 16 * m, N, rows, y + r0 * ldy, ldy, accumulate, nullptr, SkinnySameColumn{});
     __syncthreads();  // red is written again for the next tile
   }
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
@@ -518,16 +514,7 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4(const bf16* xh, 
   const int spans = K / SPAN;
   const bool ra = g < rows, rb = R16 && g + 8 < rows;
   const size_t oa = size_t(g) * ldk + VPL * t, ob = size_t(g + 8) * ldk + VPL * t;
-  const uint8_t* qp[NT];
-  const uint8_t* sp[NT];
-  bool wv[NT];
-#pragma unroll
-  for (int i = 0; i < NT; ++i) {
-    const int n = fp4_tile_row<NT>(glu, N, i, g, wv[i]);
-    const size_t row = size_t(wv[i] ? n : 0);
-    qp[i] = Q + row * (K >> 1) + (VPL / 2) * t;
-    sp[i] = S + row * (K >> 4) + (VPL / 16) * t;
-  }
+  const Fp4Lane<SPAN, NT> weights(Q, S, K, t, [&](int i, bool& held) { return fp4_tile_row<NT>(glu, N, i, g, held); });
   pdl_wait();  // the activations come from the kernel before
   pdl_trigger();
 #pragma unroll 1
@@ -540,20 +527,8 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4(const bf16* xh, 
 #pragma unroll UNROLL
     for (int s = s0; s < s1; ++s) {
       const int k = s * SPAN;
-      uint32_t wq[NT][WORDS];
-      uint32_t sc[NT];
-#pragma unroll
-      for (int i = 0; i < NT; ++i) {
-        if (SPAN == 128) {
-          const uint4 v = wv[i] ? ldg_stream(qp[i] + (k >> 1)) : make_uint4(0, 0, 0, 0);
-          wq[i][0] = v.x, wq[i][1] = v.y, wq[i][2] = v.z, wq[i][3] = v.w;
-          sc[i] = wv[i] ? *reinterpret_cast<const uint16_t*>(sp[i] + (k >> 4)) : 0;
-        } else {
-          const uint2 v = wv[i] ? ldg_stream2(qp[i] + (k >> 1)) : make_uint2(0, 0);
-          wq[i][0] = v.x, wq[i][1] = v.y;
-          sc[i] = wv[i] ? sp[i][k >> 4] : 0;
-        }
-      }
+      typename Fp4Lane<SPAN, NT>::Span w;
+      weights.load(k, w);
       uint32_t av[BW], bv[BW];
 #pragma unroll
       for (int q = 0; q < VPL / 8; ++q) {
@@ -565,16 +540,7 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4(const bf16* xh, 
       }
       uint32_t bw[NT][BW];
 #pragma unroll
-      for (int i = 0; i < NT; ++i) {
-#pragma unroll
-        for (int q = 0; q < WORDS; ++q) fp4x8_to_bf16(wq[i][q], bw[i] + 4 * q);
-#pragma unroll
-        for (int b = 0; b < VPL / 16; ++b) {  // one scale per 16 values (8 bf16x2)
-          const __nv_bfloat162 s2 = e4m3_bf16x2((sc[i] >> (8 * b)) & 0xFF);
-#pragma unroll
-          for (int e = 0; e < 8; ++e) bw[i][8 * b + e] = bf16x2_mul(bw[i][8 * b + e], s2);
-        }
-      }
+      for (int i = 0; i < NT; ++i) weights.template decode<WORDS>(w, i, 0, bw[i]);
 #pragma unroll
       for (int j = 0; j < STEPS; ++j) {
         const uint32_t a[4] = {av[2 * j], bv[2 * j], av[2 * j + 1], bv[2 * j + 1]};
@@ -602,21 +568,6 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4(const bf16* xh, 
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   }
 #endif
-}
-
-// A lane's e4m3 scales of a weight span (two bytes for 128 values, one for 64), loaded as ldg_stream loads the codes:
-// an asm volatile load, so the first span's stays before pdl_wait where k_gemm_skinny_fp4_wa issues it.
-template <int SPAN>
-__device__ __forceinline__ uint32_t ldg_stream_scales(const uint8_t* p) {
-  if constexpr (SPAN == 128) {
-    uint16_t v;
-    asm volatile("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(v) : "l"(p));
-    return v;
-  } else {
-    uint32_t v;
-    asm volatile("ld.global.nc.L1::no_allocate.u8 %0, [%1];" : "=r"(v) : "l"(p));
-    return v;
-  }
 }
 
 // k_gemm_skinny_fp4 for 1..8 rows with the weights as the MMA's A operand (Fp4Config::wa, sm_120 code:
@@ -657,34 +608,10 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4_wa(const bf16* x
   const int spans = K / SPAN;
   const bool ra = g < rows;
   const size_t oa = size_t(g) * ldk + VPL * t;
-  const uint8_t* qp[NT];
-  const uint8_t* sp[NT];
-  bool wv[NT];
-#pragma unroll
-  for (int i = 0; i < NT; ++i) {
-    const int n = fp4_tile_row<NT>(glu, N, i, g, wv[i]);
-    const size_t row = size_t(wv[i] ? n : 0);
-    qp[i] = Q + row * (K >> 1) + (VPL / 2) * t;
-    sp[i] = S + row * (K >> 4) + (VPL / 16) * t;
-  }
-  // The lane's codes and scales of span s, weight row qp[i] / sp[i] (fp4_tile_row's; zeros past W's rows), as
-  // k_gemm_skinny_fp4 loads them.
-  auto load = [&](int s, uint32_t (&wq)[NT][WORDS], uint32_t (&sc)[NT]) {
-    const int k = s * SPAN;
-#pragma unroll
-    for (int i = 0; i < NT; ++i) {
-      if constexpr (SPAN == 128) {
-        const uint4 v = wv[i] ? ldg_stream(qp[i] + (k >> 1)) : make_uint4(0, 0, 0, 0);
-        wq[i][0] = v.x, wq[i][1] = v.y, wq[i][2] = v.z, wq[i][3] = v.w;
-      } else {
-        const uint2 v = wv[i] ? ldg_stream2(qp[i] + (k >> 1)) : make_uint2(0, 0);
-        wq[i][0] = v.x, wq[i][1] = v.y;
-      }
-      sc[i] = wv[i] ? ldg_stream_scales<SPAN>(sp[i] + (k >> 4)) : 0u;
-    }
-  };
+  using Lane = Fp4Lane<SPAN, NT, true>;
+  const Lane weights(Q, S, K, t, [&](int i, bool& held) { return fp4_tile_row<NT>(glu, N, i, g, held); });
   // Span s's MMAs onto acc: B the lane's values of row g, A its weights decoded and scaled as k_gemm_skinny_fp4 does.
-  auto span_mma = [&](int s, const uint32_t (&wq)[NT][WORDS], const uint32_t (&sc)[NT], float (&acc)[PAIRS][4]) {
+  auto span_mma = [&](int s, const typename Lane::Span& w, float (&acc)[PAIRS][4]) {
     const int k = s * SPAN;
     uint32_t av[BW];
 #pragma unroll
@@ -694,16 +621,7 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4_wa(const bf16* x
     }
     uint32_t bw[NT][BW];
 #pragma unroll
-    for (int i = 0; i < NT; ++i) {
-#pragma unroll
-      for (int q = 0; q < WORDS; ++q) fp4x8_to_bf16(wq[i][q], bw[i] + 4 * q);
-#pragma unroll
-      for (int b = 0; b < VPL / 16; ++b) {  // one scale per 16 values (8 bf16x2)
-        const __nv_bfloat162 s2 = e4m3_bf16x2((sc[i] >> (8 * b)) & 0xFF);
-#pragma unroll
-        for (int e = 0; e < 8; ++e) bw[i][8 * b + e] = bf16x2_mul(bw[i][8 * b + e], s2);
-      }
-    }
+    for (int i = 0; i < NT; ++i) weights.template decode<WORDS>(w, i, 0, bw[i]);
 #pragma unroll
     for (int j = 0; j < STEPS; ++j) {
       const uint32_t b[2] = {av[2 * j], av[2 * j + 1]};
@@ -716,8 +634,8 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4_wa(const bf16* x
   };
   // The warp's chunks are consecutive, so are their spans: [first, last), the first one's weights loaded now.
   const int first = warp * CPW * spans / CH, last = (warp + 1) * CPW * spans / CH;
-  uint32_t wq0[NT][WORDS] = {}, sc0[NT] = {};
-  if (first < last) load(first, wq0, sc0);
+  typename Lane::Span ahead = {};
+  if (first < last) weights.load(first * SPAN, ahead);
   pdl_wait();  // the activations come from the kernel before
   pdl_trigger();
 #pragma unroll 1
@@ -729,14 +647,14 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4_wa(const bf16* x
     for (int p = 0; p < PAIRS; ++p) acc[p][0] = acc[p][1] = acc[p][2] = acc[p][3] = 0.f;
     int s = s0;
     if (s == first && s < s1) {  // the warp's first span (its first chunk with any)
-      span_mma(s, wq0, sc0, acc);
+      span_mma(s, ahead, acc);
       ++s;
     }
 #pragma unroll UNROLL
     for (; s < s1; ++s) {
-      uint32_t wq[NT][WORDS], sc[NT];
-      load(s, wq, sc);
-      span_mma(s, wq, sc, acc);
+      typename Lane::Span w;
+      weights.load(s * SPAN, w);
+      span_mma(s, w, acc);
     }
     // acc[p][e]: weight row 16 p + g + 8 (e >> 1) of the block, row 2 t + (e & 1); where k_gemm_skinny_fp4 holds that
     // output: column tile 2 p + (e >> 1), lane 4 (2 t + (e & 1)) + (g >> 1), element g & 1.
@@ -781,17 +699,11 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4_mt(const bf16* x
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int n_base = blockIdx.x * 8 * NT;
   const int spans = K / SPAN;
-  const uint8_t* qp[NT];
-  const uint8_t* sp[NT];
-  bool wv[NT];
-#pragma unroll
-  for (int i = 0; i < NT; ++i) {
+  const Fp4Lane<SPAN, NT> weights(Q, S, K, t, [&](int i, bool& held) {
     const int n = n_base + i * 8 + g;
-    wv[i] = n < N;
-    const size_t row = size_t(wv[i] ? n : 0);
-    qp[i] = Q + row * (K >> 1) + (VPL / 2) * t;
-    sp[i] = S + row * (K >> 4) + (VPL / 16) * t;
-  }
+    held = n < N;
+    return n;
+  });
   pdl_wait();  // the activations come from the kernel before
   pdl_trigger();
   const int chunk = warp;
@@ -804,32 +716,15 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4_mt(const bf16* x
 #pragma unroll UNROLL
   for (int s = s0; s < s1; ++s) {
     const int k = s * SPAN;
-    uint32_t wq[NT][WORDS];
-    uint32_t sc[NT];
-#pragma unroll
-    for (int i = 0; i < NT; ++i) {
-      if (SPAN == 128) {
-        const uint4 v = wv[i] ? ldg_stream(qp[i] + (k >> 1)) : make_uint4(0, 0, 0, 0);
-        wq[i][0] = v.x, wq[i][1] = v.y, wq[i][2] = v.z, wq[i][3] = v.w;
-        sc[i] = wv[i] ? *reinterpret_cast<const uint16_t*>(sp[i] + (k >> 4)) : 0;
-      } else {
-        const uint2 v = wv[i] ? ldg_stream2(qp[i] + (k >> 1)) : make_uint2(0, 0);
-        wq[i][0] = v.x, wq[i][1] = v.y;
-        sc[i] = wv[i] ? sp[i][k >> 4] : 0;
-      }
-    }
+    typename Fp4Lane<SPAN, NT>::Span w;
+    weights.load(k, w);
     // A word of 8 values a lane at a time (two k16 steps): its weights decoded once for every tile, each tile's rows
     // loaded for them and multiplied into NT column tiles (the same steps in the same order as k_gemm_skinny_fp4).
 #pragma unroll
     for (int q = 0; q < WORDS; ++q) {
       uint32_t bw[NT][4];
 #pragma unroll
-      for (int i = 0; i < NT; ++i) {
-        fp4x8_to_bf16(wq[i][q], bw[i]);
-        const __nv_bfloat162 s2 = e4m3_bf16x2((sc[i] >> (8 * (q >> 1))) & 0xFF);  // one scale per 16 values
-#pragma unroll
-        for (int e = 0; e < 4; ++e) bw[i][e] = bf16x2_mul(bw[i][e], s2);
-      }
+      for (int i = 0; i < NT; ++i) weights.template decode<1>(w, i, q, bw[i]);
 #pragma unroll
       for (int m = 0; m < MT; ++m) {
         const int ra_row = 16 * m + g, rb_row = ra_row + 8;

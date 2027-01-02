@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Qwen4-35B-A3B NVFP4's hotspots, the dense ones and a round's routed experts, each at its shape and called as the
-// backend's regions call it (regions/layers.cpp), over a sweep of row counts:
+// backend's regions call it (regions/), over a sweep of row counts:
 //
 //   cuda_bench qwen4 [--ops a,b,...] [--rows r,r,...] [--reps N] [--routes FILE] [--list]
 //
@@ -71,6 +71,7 @@
 #include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "bench/microbench/bench.cuh"
+#include "tests/backends/cuda/moe_calls.h"
 
 using namespace flyx::cuda;
 using namespace flyx::bench;
@@ -749,7 +750,7 @@ void bench_router(const Args& a) {
   const std::vector<Path> paths = {
       {"route_round", true, false,
        [&](const bf16* W, int R) {
-         linear_f32(x, H, RoundWeight{nullptr, W}, kExperts, H, logits, kExperts, R, false, b.st);
+         linear_f32(x, H, RoundWeight{nullptr, W}, kExperts, H, logits, kExperts, R, false, Launch{b.st});
        }},
       {"route_pass", true, true,
        [&](const bf16* W, int R) {
@@ -864,8 +865,8 @@ void bench_route_rounds(const Args& a) {
 // ---- experts ------------------------------------------------------------------------------------------------------
 
 // A round's routed experts as MoeRun::direct_experts runs them on Qwen4-35B-A3B NVFP4 (planes in 8 bits, q8 rounds,
-// moe_situ=exact, SwiGLU): gate_up, moe_bank_gate_up_q8out on the call's tasks of 4 rows (the activations in 8 bits
-// for down); down, moe_bank_down_grouped on them (a pair's row into down_buf, the HC scatter's sum deferred); chain,
+// moe_situ=exact, SwiGLU): gate_up, moe_gate_up on the call's tasks of 4 rows (the activations in 8 bits for
+// down: out_q8); down, moe_down on them (a pair's row into down_buf, the HC scatter's sum deferred); chain,
 // moe_route_counted on logits that pick the call's experts, then the two, as a round launches them.  The calls'
 // experts: --routes FILE (a line a call: its rows, then each row's 8 experts; up to 64 calls of each row count), else
 // make_moe_routes' sets.  Each call has its own tasks (gate_up and down: routed before they are timed) and reads the
@@ -993,12 +994,12 @@ void bench_experts(const Args& a) {
       moe_route_counted(c.logits, nullptr, R, kExperts, kTopK, false, true, 0.f, 1.f, c.idx, c.ew, counts, L, &c.sc, 4);
     };
     auto gate_up = [&](const Call& c, const ExpertCopy& w) {
-      moe_bank_gate_up_q8out(nullptr, H, w.gu, c.idx, R, kTopK, I, H, swiglu, c.act, &c.sc, L, true, BankRange{},
-                             nullptr, &w.gt_gu, nullptr, 4);
+      moe_gate_up(nullptr, H, with_table(w.gu, w.gt_gu), c.idx, R, kTopK, I, H, swiglu, true, nullptr, I, &c.sc, L,
+                  [&](MoeGateUp& p) { p.out_q8 = c.act; p.q8_ready = true; p.grouped = 4; });
     };
     auto down = [&](const Call& c, const ExpertCopy& w) {
-      moe_bank_down_grouped(nullptr, I, w.dn, w.gt_dn, c.idx, c.ew, R, kTopK, H, I, nullptr, H, false, &c.down_sc, L,
-                            nullptr, 4, {BankRange{}, true}, true);
+      moe_down(nullptr, I, with_table(w.dn, w.gt_dn), c.idx, c.ew, R, kTopK, H, I, nullptr, H, false, &c.down_sc, L,
+               [&](MoeDown& p) { p.q8_ready = true; p.grouped = 4; p.defer_reduce = true; });
     };
     for (const Call& c : calls) route(c);
     const size_t pairs = size_t(R) * kTopK;
@@ -1102,8 +1103,8 @@ void list_ops() {
   std::printf("router     %-20s bf16 gemm + moe_route (> 16 rows)\n", "route_gemm");
   std::printf("router     %-20s router_f32 + moe_route_counted, histogram and tasks (<= 16 rows)\n", "route_group");
   std::printf("router     %-20s moe_route_counted alone (<= 16 rows)\n", "route_counted");
-  std::printf("experts    %-20s moe_bank_gate_up_q8out on a call's tasks (2..16 rows; --routes FILE)\n", "gate_up");
-  std::printf("experts    %-20s moe_bank_down_grouped on gate_up's activations\n", "down");
+  std::printf("experts    %-20s moe_gate_up with out_q8 on a call's tasks (2..16 rows; --routes FILE)\n", "gate_up");
+  std::printf("experts    %-20s moe_down on gate_up's activations\n", "down");
   std::printf("experts    %-20s moe_route_counted, gate_up and down as a round launches them\n", "chain");
 }
 

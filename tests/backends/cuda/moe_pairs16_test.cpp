@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Whether a prompt pass's MoE layer sums binary16 down pairs and in which down format the kernel predicate is asked
-// (backends/cuda/runtime/moe_pairs16.h): shared by the pass (layers.cpp) and the startup probe's moe_merge.
+// (backends/cuda/runtime/moe_pairs16.h): shared by the pass (moe.cpp) and the startup probe's moe_merge.
 #include "backends/cuda/runtime/moe_pairs16.h"
 #include "tests/common/check.h"
 

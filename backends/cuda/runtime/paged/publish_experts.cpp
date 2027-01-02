@@ -21,7 +21,7 @@ class LayerBinding {
   LayerBinding(WeightPublish& pub, ResidentWeights& residents, ColdExperts& cold, size_t index)
       : pub_(pub), residents_(residents), cold_(cold), index_(index), el_(pub.st.expert_layers[index]),
         bases_(el_.groups.size(), nullptr), hosts_(el_.groups.size(), nullptr), on_device_(size_t(el_.n_experts), 0),
-        cpu_ok_(size_t(el_.n_experts), 0), groups_(el_.groups.size()) {}
+        cpu_ok_(size_t(el_.n_experts), 0) {}
 
   void bind(bool seed_cache) {
     cached_ = seed_cache && seed_expert_cache_layer(pub_, index_);
@@ -49,13 +49,6 @@ class LayerBinding {
                                      : cold_base(ge, rec, host_read);
     bases_[gi] = base;
     hosts_[gi] = ge.gpu_accessible ? ge.host_ptr : nullptr;
-
-    PagedExpertGroup& pg = groups_[gi];
-    pg.first_expert = ge.first_expert;
-    pg.count = ge.count;
-    pg.resident = resident;
-    pg.host_read = host_read;
-    bind_paged_group_mats(pg, ge.layout, base, ge.count);
 
     if (resident) {
       resident_experts_ += ge.count;
@@ -113,11 +106,8 @@ class LayerBinding {
   }
 
   void bind_block(MoeBlock& moe) {
-    moe.paged_groups = groups_;
     moe.paged_cache = cached_ ? &pub_.st.expert_cache.layers[index_].tables : nullptr;
-    // Keep full-layer metadata on moe.gate_up / moe.down (and a separately stored up) valid for shape/dtype
-    // predicates.
-    bind_paged_layer_mats(moe, el_.n_experts);
+    el_.layout.bind(moe, const_cast<uint8_t*>(bases_.front()), el_.n_experts);
     const bool on_cpu = any_cpu_ && !all_resident_;
     // A plan handing this layer's cold experts to the CPU passed prepare_cpu_cold_experts, so the layer is ready;
     // never fall back to mapped reads behind the plan's back.
@@ -128,14 +118,10 @@ class LayerBinding {
     moe.paged_cache_handed = nullptr;
     if (pub_.decode()) take_split(moe, on_cpu);
 
-    // A pass stages a pageable group into the layer's tables alone, and finds a cached layer's experts there.
-    const bool tables_only = any_pageable_ || cached_;
-    const bool pass_reads = !tables_only || paged_pass_reads_tables(pub_.m, moe);
-    if (!all_resident_ && !pass_reads) cold_.pass_unread = true;
     pub_.set(moe.paged_all_resident, all_resident_);
     pub_.set(moe.paged_cold_experts,
              all_resident_ ? 0 : std::max(0, el_.n_experts - resident_experts_ - streamed_experts_));
-    pub_.set(moe.paged_cold_pass_readable, !all_resident_ && cold_pass_readable_ && pass_reads);
+    pub_.set(moe.paged_cold_pass_readable, !all_resident_ && cold_pass_readable_);
     pub_.set(moe.paged_any_cpu_compute, on_cpu);
     pub_.set(moe.paged_any_pageable_cold, any_pageable_);
   }
@@ -162,10 +148,10 @@ class LayerBinding {
   }
 
   void upload_tables() {
-    upload(el_.dev_bases, el_.last_bases, bases_);
-    if (upload(el_.dev_hosts, el_.last_hosts, hosts_)) pub_.hosts_changed = true;
-    upload(el_.dev_resident, el_.last_resident, on_device_);
-    upload(el_.dev_cpu_ok, el_.last_cpu_ok, cpu_ok_);
+    upload(el_.dev_bases.get(), el_.last_bases, bases_);
+    if (upload(el_.dev_hosts.get(), el_.last_hosts, hosts_)) pub_.hosts_changed = true;
+    upload(el_.dev_resident.get(), el_.last_resident, on_device_);
+    upload(el_.dev_cpu_ok.get(), el_.last_cpu_ok, cpu_ok_);
   }
 
   WeightPublish& pub_;
@@ -175,7 +161,6 @@ class LayerBinding {
   ExpertLayer& el_;
   std::vector<const uint8_t*> bases_, hosts_;  // by group
   std::vector<uint8_t> on_device_, cpu_ok_;    // by expert
-  std::vector<PagedExpertGroup> groups_;
   std::vector<uint64_t> pageable_slabs_;
   int resident_experts_ = 0;
   int streamed_experts_ = 0;  // in groups the steps pull into the arena (on the device while the layer runs)

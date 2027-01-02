@@ -46,7 +46,7 @@ UnifiedPlan plan_by_hand(const PrefillTask& t) {
   if (!check_hand_plan_fit(walked, *manifest, *budgets, &why)) return refuse(why);
 
   // With its manifest and request, so the first pass binds on it (no rebuild).  Its walk was not made under the pass's
-  // contract (pass_walk_options), so none is stamped and the bind walks the pass itself.
+  // contract, so none is stamped and the bind walks the pass itself.
   UnifiedPlan plan = finalize_prefill_plan({t.rows, hand.shape.order, w.sub, w.pass}, manifest, request, std::move(wp),
                                            std::move(walked), t.req.state.active_classes_mask, /*heat=*/nullptr);
   plan.hand_plan = hand;

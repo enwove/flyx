@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Per-group dispatch table for GGML block sparse MoE kernels (moe_blocks_<group>.cu, from moe_blocks_impl.cuh):
-// compiles the 21 GGML block types in four parallel translation units while moe.cu handles routing, staging,
-// work-tile compaction, NVFP4 Tensor Core MoE, BF16 MoE, and public API dispatch.
+// compiles the 21 GGML block types in four parallel translation units.  moe.cu chooses a call's kernels among these,
+// NVFP4's (moe_nvfp4.cu) and bf16's (moe_bf16.cu).
 #pragma once
 
 #include "backends/cuda/kernels/expert_groups.h"
@@ -162,22 +162,23 @@ constexpr bool moe_mmq_type(int dtype) {
   }
 }
 
-// dp4a: the moe_dp4a configuration of the dp4a kernel, one compiled for the type (moe_dp4a_cfg_compiled).  mma: the
-// rows of a tensor-core task (moe.cu's moe_mma_rows): 64 the prompt passes' kernel, 16 or 32 (the type's mma_rows)
-// the kernels with the rounds' bits on the tasks sc holds, 0 the dp4a kernel.
+// What moe.cu decided for a call's part on packed blocks, its rows staged and grouped in the scratch.
+struct MoeBlockRun {
+  // The rows of a tensor-core task (moe_mma_rows): 64 the prompt passes' kernel, 16 or 32 (the type's mma_rows) the
+  // kernels with the rounds' bits; 0 the dp4a kernel.
+  int mma = 0;
+  int dp4a = 0;             // the dp4a kernel's configuration, one compiled for the type (moe_dp4a_cfg_compiled)
+  int max_tiles = 0;        // the most tasks the scratch holds (0: none grouped, a row's experts by their ids)
+  bool exact_situ = false;  // gate|up: moe_situ_exact's activation, of one its betas say alone (moe_act_base)
+  bool preload = false;     // down: its weights may be read ahead of the launch's wait
+};
 struct MoeBlockOps {
   bool mins;  // F::kFlatRun != 0 (requires q8_s half-group sums during staging)
   bool mmq;   // moe_mmq_type: the prompt kernel is compiled for the type
-  // exact_situ: the rounds' kernels' activation with moe_situ=exact (moe_situ_exact), of mact's SwiGLU or SiTU alone
-  // (moe_act_base: the others have no exact form).
-  void (*gu)(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
-             MoeAct mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, int max_tiles, int mma,
-             int dp4a, const Launch& L, bf16* act_bf16, bool exact_situ, BankRange bank, const ExpertMat* W_up,
-             const ExpertGroupTable* gt, const ExpertGroupTable* gt_up);
-  bool (*down)(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
-               int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, int max_tiles, int mma,
-               int dp4a, const Launch& L, BankRange bank, const float* bias, const ExpertGroupTable* gt,
-               bool pdl_preload);
+  using GateUp = void(const MoeGateUp& p, const MoeScratch* sc, const MoeBlockRun& run, const Launch& L);
+  GateUp* gu;
+  // True: the pairs are in down_buf (down16), to be summed; false: summed in out.
+  bool (*down)(const MoeDown& p, const MoeScratch* sc, const MoeBlockRun& run, const Launch& L);
   // The hybrid cold experts' finish (hybrid.cu), of the types the mailbox takes (moe_hybrid_type).
   void (*hybrid_finish)(const HybridFinish& a, bool fuse_act, int pairs, cudaStream_t st);
   // Whole-expert hybrid down finish (hybrid.cu; moe_hybrid_down_type): coalesced copy when in time, dp4a down when
@@ -190,22 +191,15 @@ struct MoeBlockOps {
   // rows of K values: 16, or 32 where the wide kernel takes two tiles a task (moe_blocks_impl.cuh, moe_wide_rows).
   // null: 16.
   int (*mma_rows)(int M, int n_experts, int K) = nullptr;
-  // Fused gate/up dp4a -> Q8 activation output (I % 32 == 0, 1..16 rows, kNoLocalTable<F> plus 256-value
-  // kMoeDp4aTypes with Q8Local: IQ3_XXS, IQ3_S, IQ2_S, IQ2_XS, IQ2_XXS): writes int8 codes, per-32 scales, and
-  // optional half-group sums directly into q8_out (bit-identical to gu + moe_stage_q8).
-  void (*gu_q8out)(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
-                   MoeAct mact, MoeQ8Out q8_out, const MoeScratch* sc, int max_tiles, const Launch& L,
-                   bool exact_situ, BankRange bank, const ExpertMat* W_up, const ExpertGroupTable* gt,
-                   const ExpertGroupTable* gt_up) = nullptr;
-  // Fused gateless RELU2 prompt MMQ -> Q8 activation output (I % 32 == 0, K % 64 == 0, kMoeFastType<F>):
-  // contiguous 128-col tile writing int8 codes, per-32 scales, and optional half-group sums directly into q8_out
-  // (0-ULP bit-identical to k_moe_q8_0_mmq_fast + swiglu_moe_q8), relu2 of relu2_limit (0: the plain square).
-  void (*gu_mmq_q8out)(const ExpertMat& W, int I, int K, int top_k, MoeQ8Out q8_out, const MoeScratch* sc,
-                       int max_tiles, const Launch& L, const ExpertGroupTable* gt, float relu2_limit) = nullptr;
+  // gu with out_q8 (I % 32 == 0), bit for bit gu then moe_stage_q8.  In a round: kNoLocalTable<F> types and the
+  // 256-value kMoeDp4aTypes with Q8Local (IQ3_XXS, IQ3_S, IQ2_S, IQ2_XS, IQ2_XXS).
+  GateUp* gu_q8out = nullptr;
+  // In a prompt pass (mma 64): gateless RELU2 experts of kMoeFastType<F>, K % 64 == 0.
+  GateUp* gu_mmq_q8out = nullptr;
 };
 
 // The block types with a hybrid finish and a hybrid down finish: every one the mailbox takes (hybrid_mailbox.h), so
-// that the GPU can compute any visit it handed over; NVFP4's vector rounds (float32 inputs) have theirs in moe.cu.
+// that the GPU can compute any visit it handed over; bf16 rows (float32 inputs) have theirs in moe_bf16.cu.
 constexpr bool moe_hybrid_type(int dtype) { return cold_split_dot_type(dtype) && !cold_split_f32_input(dtype); }
 constexpr bool moe_hybrid_down_type(int dtype) { return cold_hybrid_down_type(dtype); }
 

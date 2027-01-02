@@ -63,7 +63,7 @@ ResourceStep step(const char* name, uint64_t workspace, std::vector<StepUse> use
   ResourceStep s;
   s.name = name;
   s.uses = std::move(uses);
-  s.workspace_ops = {{"op", workspace}};
+  s.workspace_bytes = workspace;
   return s;
 }
 
@@ -330,7 +330,7 @@ void fit_refusals_name_the_peak() {
   check(wr.valid && wr.peak_bytes == 220 && wr.host_bytes_ever_needed == 300 && wr.host_peak_bytes == 300,
         "the toy walk's peak and host bytes for the fit checks (weights live whole-pass, so peak == ever)");
   // Default held_granule_bytes is 2 MiB: the pre-mapped transient arena rounds up to 1 granule (2 MiB).
-  const uint64_t gran = plan::kLegacyVmmGranuleBytes;
+  const uint64_t gran = plan::kPoolGranuleBytes;
   check(wr.held_peak_bytes == gran, "held_peak_bytes rounds the unified transient arena to 2 MiB granules");
 
   std::string err;
@@ -406,7 +406,7 @@ void print_peak_breakdown(const char* what, const ResourceManifest& m, const pla
               static_cast<unsigned long long>(wr.host_bytes_ever_needed));
   std::map<std::string, uint64_t> by_kind;
   for (const auto& item : w.live)
-    by_kind[item.object < 0 ? "workspace" : plan::hand_plan_object_kind_name(item.kind)] += item.bytes;
+    by_kind[item.object < 0 ? "workspace" : object_kind_name(item.kind)] += item.bytes;
   for (const auto& [kind, bytes] : by_kind)
     std::printf("%s: live at peak, %-18s %llu bytes (%.1f MiB)\n", what, kind.c_str(),
                 static_cast<unsigned long long>(bytes), double(bytes) / double(1ull << 20));
@@ -483,14 +483,11 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
         weights_pageable &= !w || (pwp.host_pageable.size() == m.objects.size() && pwp.host_pageable[i] == 1);
       }
       check(weights_pageable, "pageable ring-2: every weight object's host tier is pageable");
-      plan::WalkOptions popt;
-      popt.stage_bw_bytes_per_ms = 27700000.0;
-      const auto pwr = plan::walk(m, pwp, popt);
-      check(pwr.valid && pwr.pageable_bytes > 0 && pwr.stage_ring_bytes > 0 && pwr.stage_ms_total > 0.0,
-            "pageable ring-2 walk stages and prices its pulls");
+      const auto pwr = plan::walk(m, pwp);
+      check(pwr.valid && pwr.pageable_bytes > 0 && pwr.stage_ring_bytes > 0, "pageable ring-2 walk stages its pulls");
       const auto pflat = plan::flatten_resource_plan(m, pwr, ring_req, 0, nullptr, &pwp);
       const uint64_t sim_peak =
-          test::simulate_flat_plan_held_peak(*pflat.c_pass(), pflat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes);
+          test::simulate_flat_plan_held_peak(*pflat.c_pass(), pflat.is_decode, ~0u, plan::kPoolGranuleBytes);
       check(pwr.held_peak_bytes == sim_peak,
             "synthetic ring-2-pageable walk held_peak_bytes equals backend publish sim byte-for-byte");
       std::string fit_err;
@@ -499,11 +496,10 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
       check(!plan::check_hand_plan_fit(pwr, m, plan::PrefillBudgets{pwr.held_peak_bytes - 1, 0, 0}, &fit_err),
             "synthetic ring-2-pageable refuses 1 byte under held_peak_bytes");
       std::printf("hand_plan_test inkling2(synthetic) ring-2-pageable: logical peak %llu B, held peak %llu B "
-                  "(sim %llu B), pinned host peak %llu B (step %d, ring %llu B), pageable %llu B, stage %.3f ms\n",
+                  "(sim %llu B), pinned host peak %llu B (step %d, ring %llu B), pageable %llu B\n",
                   (unsigned long long)pwr.peak_bytes, (unsigned long long)pwr.held_peak_bytes,
                   (unsigned long long)sim_peak, (unsigned long long)pwr.host_peak_bytes, pwr.host_peak_step,
-                  (unsigned long long)pwr.stage_ring_bytes, (unsigned long long)pwr.pageable_bytes,
-                  pwr.stage_ms_total);
+                  (unsigned long long)pwr.stage_ring_bytes, (unsigned long long)pwr.pageable_bytes);
     }
   }
 
@@ -534,23 +530,21 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
         check(plan::build_hand_plan_walk(pageable, m, &pwp, &err), "pageable ring-2 builds on the real manifest (" + err + ")");
         plan::WalkOptions popt;
         popt.detail = true;
-        popt.stage_bw_bytes_per_ms = 27700000.0;  // measured one-thread pageable->pinned bandwidth (home)
         const auto pwr = plan::walk(m, pwp, popt);
         check(pwr.valid, "pageable ring-2 walk is valid on the real manifest");
         const auto pflat = plan::flatten_resource_plan(m, pwr, ring_req, 0, nullptr, &pwp);
         const uint64_t sim_peak =
-            test::simulate_flat_plan_held_peak(*pflat.c_pass(), pflat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes);
+            test::simulate_flat_plan_held_peak(*pflat.c_pass(), pflat.is_decode, ~0u, plan::kPoolGranuleBytes);
         check(pwr.held_peak_bytes == sim_peak,
               "real ring-2-pageable walk held_peak_bytes equals backend publish sim byte-for-byte");
         std::printf("hand_plan_test inkling2(real model) ring-2-pageable (all pageable): logical peak %llu B (step %d), "
-                    "held peak %llu B (step %d, sim %llu B, arena %llu B, waste %llu B), pinned host peak %llu B "
-                    "(step %d, ring %llu B), pageable %llu B, private_pageable %llu B, stage %.1f ms\n",
+                    "held peak %llu B (sim %llu B, arena %llu B, waste %llu B), pinned host peak %llu B "
+                    "(step %d, ring %llu B), pageable %llu B, private_pageable %llu B\n",
                     (unsigned long long)pwr.peak_bytes, pwr.peak_step, (unsigned long long)pwr.held_peak_bytes,
-                    pwr.held_peak_step, (unsigned long long)sim_peak, (unsigned long long)pwr.stream_arena_bytes,
+                    (unsigned long long)sim_peak, (unsigned long long)pwr.stream_arena_bytes,
                     (unsigned long long)pwr.arena_packing_waste_bytes, (unsigned long long)pwr.host_peak_bytes,
                     pwr.host_peak_step, (unsigned long long)pwr.stage_ring_bytes,
-                    (unsigned long long)pwr.pageable_bytes, (unsigned long long)pwr.private_pageable_bytes,
-                    pwr.stage_ms_total);
+                    (unsigned long long)pwr.pageable_bytes, (unsigned long long)pwr.private_pageable_bytes);
         // Also simulate default decode host_read union (embed + L20-23 parts 3..15 pinned) to show session pinned peak.
         flyx::plan::KeySet dec_pinned;
         for (const auto& o : m.objects) {
@@ -564,12 +558,10 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
         const auto uwr = plan::walk(m, uwp, popt);
         check(uwr.valid, "pageable ring-2 session-union walk is valid on the real manifest");
         std::printf("hand_plan_test inkling2(real model) ring-2-pageable (session pinned union): device peak %llu B (step %d), "
-                    "pinned host peak %llu B (step %d, ring %llu B), pageable %llu B, private_pageable %llu B, "
-                    "stage %.1f ms\n",
+                    "pinned host peak %llu B (step %d, ring %llu B), pageable %llu B, private_pageable %llu B\n",
                     (unsigned long long)uwr.peak_bytes, uwr.peak_step, (unsigned long long)uwr.host_peak_bytes,
                     uwr.host_peak_step, (unsigned long long)uwr.stage_ring_bytes,
-                    (unsigned long long)uwr.pageable_bytes, (unsigned long long)uwr.private_pageable_bytes,
-                    uwr.stage_ms_total);
+                    (unsigned long long)uwr.pageable_bytes, (unsigned long long)uwr.private_pageable_bytes);
         std::printf("hand_plan_test inkling2(real model) ring-2-pageable: pinned peak by kind dense=%llu experts=%llu "
                     "embed=%llu head=%llu kv=%llu rows=%llu staging=%llu\n",
                     (unsigned long long)pwr.host_peak_by_kind[size_t(ObjectKind::dense_weights)],
@@ -644,17 +636,16 @@ void prefill_budgets_and_reserve_fit() {
             256 * kMiB,
         "explicit --vram-reserve below floor clamps up to live_reserve_floor");
 
-  // One source of truth: any plan whose held_peak_bytes <= budgets.device_bytes leaves at least carried_workspace
-  // room above reserve at lower_prefill. Model Home WDDM numbers: NVML total 15994.5 MiB, free_with_pool =
+  // One source of truth: any plan whose held_peak_bytes <= budgets.device_bytes leaves the sessions' bytes free above
+  // the reserve. Model Home WDDM numbers: NVML total 15994.5 MiB, free_with_pool =
   // 719822848 B (686.48 MiB) + 14818 MiB, unbudgeted WDDM reserve = 672636928 B (641.48 MiB -> 45.00 MiB DXGI room
-  // left above 14818 MiB), carried workspace = 2 MiB, pending unpaged session = 128 MiB.
+  // left above 14818 MiB), pending unpaged session = 128 MiB.
   plan::PrefillBudgetInputs home_in;
   home_in.device_total_bytes = 16302ull * kMiB;
   home_in.device_free_bytes = 719822848ull + (128 * kMiB) + (14818ull * kMiB);
   home_in.device_reserve_floor_bytes = 672636928ull;
   home_in.device_granularity_bytes = 2 * kMiB;
   home_in.pending_unpaged_session_device_bytes = 128 * kMiB;
-  home_in.pending_prefill_carried_device_bytes = 2 * kMiB;
   home_in.pinned_cap_bytes = 15000ull * kMiB;
   home_in.pinned_usage_bytes = 100 * kMiB;
   home_in.live_paged_pinned_bytes = 40 * kMiB;
@@ -662,8 +653,8 @@ void prefill_budgets_and_reserve_fit() {
   home_in.ram_available_bytes = 16 * kGiB;
   home_in.live_paged_host_bytes = 12 * kGiB;
   const plan::PrefillBudgets b = plan::compute_prefill_budgets(home_in);
-  const uint64_t expected_dev = (14818ull * kMiB) + 47185920ull - (2 * kMiB);
-  check(b.device_bytes == expected_dev, "compute_prefill_budgets leaves exact carried workspace above DXGI budget");
+  const uint64_t expected_dev = (14818ull * kMiB) + 47185920ull;
+  check(b.device_bytes == expected_dev, "compute_prefill_budgets: the device less the reserve and the sessions");
   check(b.pinned_bytes == (15000ull * kMiB) - (60 * kMiB + 60 * kMiB),
         "compute_prefill_budgets credits live paged pinned weights and deducts non-weight + pending session pinned");
   check(b.ram_bytes == 28 * kGiB - (60 * kMiB),
@@ -726,14 +717,6 @@ void prefill_budgets_and_reserve_fit() {
         "device budget: pending session at UINT64_MAX plus reserve saturates to no room (1), not a wrapped "
         "small need");
   dev_in.pending_unpaged_session_device_bytes = 0;
-  dev_in.pending_prefill_carried_device_bytes = kMax;
-  check(plan::compute_prefill_budgets(dev_in).device_bytes == 1,
-        "device budget: carried workspace at UINT64_MAX plus reserve saturates to no room (1)");
-  dev_in.pending_unpaged_session_device_bytes = kMax;
-  check(plan::compute_prefill_budgets(dev_in).device_bytes == 1,
-        "device budget: both pending device legs at UINT64_MAX saturate to no room (1)");
-  dev_in.pending_unpaged_session_device_bytes = 0;
-  dev_in.pending_prefill_carried_device_bytes = 0;
   dev_in.device_free_bytes = kMax;
   dev_in.live_paged_pool_device_bytes = kMax;
   dev_in.reclaimable_device_bytes = kMax;
@@ -747,10 +730,9 @@ void prefill_budgets_and_reserve_fit() {
   dev_in.device_reserve_floor_bytes = 256;
   dev_in.device_granularity_bytes = 2 * kMiB;
   dev_in.device_free_bytes = 1000;
-  dev_in.pending_unpaged_session_device_bytes = 200;
-  dev_in.pending_prefill_carried_device_bytes = 44;
+  dev_in.pending_unpaged_session_device_bytes = 244;
   check(plan::compute_prefill_budgets(dev_in).device_bytes == 500,
-        "device budget: ordinary inputs unchanged (1000 - 256 reserve - 200 pending - 44 carried)");
+        "device budget: ordinary inputs unchanged (1000 - 256 reserve - 244 pending)");
   dev_in.device_free_bytes = 502;
   check(plan::compute_prefill_budgets(dev_in).device_bytes == 2, "device budget: one byte above the need is 2");
   dev_in.device_free_bytes = 500;
@@ -844,7 +826,7 @@ ResourceStep toy_step(const char* name, interfaces::StepKind kind, int visit, in
   s.physical_layer = layer;
   s.rows = 16;
   s.uses = std::move(uses);
-  s.workspace_ops = {{"op", 16}};
+  s.workspace_bytes = 16;
   return s;
 }
 
@@ -895,7 +877,7 @@ test::OnePassPrompt toy_input(const ResourceManifest& m) {
   in.budgets.device_bytes = 100000;
   in.budgets.pinned_bytes = 100000;
   in.budgets.ram_bytes = 100000;
-  in.contract.held_granule_bytes = 1;
+  in.walk.held_granule_bytes = 1;
   in.speeds.step_compute_ms = {1.0, 10.0, 10.0, 1.0};
   in.speeds.pcie_h2d_bytes_per_ms = 10.0;
   in.speeds.pcie_d2h_bytes_per_ms = 10.0;
@@ -947,7 +929,7 @@ plan::WalkPlan check_solve_round_trip(const ResourceManifest& m, const test::One
   check(same, label + ": the file reads back as the solve's plan (" + err + ")");
   plan::WalkPlan at_runtime = rebuilt;
   at_runtime.moves_off_device_in_other_phase = in.moves_off_device_in_other_phase;
-  const plan::WalkOptions wo = plan::pass_walk_options(in.contract);
+  const plan::WalkOptions wo = in.walk;
   const plan::WalkResult wr_s = plan::walk(m, res.walk_plan, wo);
   const plan::WalkResult wr_r = plan::walk(m, at_runtime, wo);
   check(wr_s.valid && wr_r.valid && wr_r.held_peak_bytes == wr_s.held_peak_bytes &&
@@ -1044,7 +1026,7 @@ void solve_round_trip_keeps_kv_and_ownership() {
     const plan::WalkPlan back = check_solve_round_trip(m, in, res, "mixed single-copy and keep-host residents");
     if (back.keep.size() == n) {
       check(back.moves_off_device_in_other_phase.empty(), "mixed: the plan file carries no moves_off");
-      const plan::WalkOptions wo = plan::pass_walk_options(in.contract);
+      const plan::WalkOptions wo = in.walk;
       const auto without = plan::walk(m, back, wo);
       const auto solved = plan::walk(m, wp, wo);
       check(without.valid && solved.valid && without.host_peak_bytes + 100 == solved.host_peak_bytes,
@@ -1118,7 +1100,7 @@ void a_plan_no_file_can_state_is_refused() {
   m.steps.push_back(toy_step("a", StepKind::layer, 0, -1, {{a, 0, 100, Access::read}}));
   m.steps.push_back(toy_step("b", StepKind::layer, 1, -1, {{b, 0, 100, Access::read}}));
   m.steps.push_back(toy_step("tail", StepKind::head, -1, -1, {}));
-  m.steps.back().workspace_ops = {{"op", 300}};
+  m.steps.back().workspace_bytes = 300;
   test::OnePassPrompt in = toy_input(m);
   in.speeds.step_compute_ms = {10.0, 10.0, 10.0};
   plan::ResidencySolverResult r;

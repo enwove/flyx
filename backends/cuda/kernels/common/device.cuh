@@ -383,7 +383,7 @@ struct Out {
   // W4A4 kernels round once from these values
   float* f32 = nullptr;
   // [rows][K] in float32 beside whichever form the GEMM reads (null: none): the rows a block's adapters read
-  // (regions/layers.cpp norm_project_adapted, lora_begin) when the GEMM's own input is in 8 bits or bf16 pairs.
+  // (regions/adapters.cpp norm_project_adapted, lora_begin) when the GEMM's own input is in 8 bits or bf16 pairs.
   // Written by put, put_q8, put_q8_groups and put_q8_pairs where their ALSO is true: the producers handed it
   // (rmsnorm_split, swiglu_split, gdn_round's gated norm, k_attention_combine, round_glu) take those; every other
   // kernel leaves the store out of its code.
@@ -820,6 +820,24 @@ __device__ __forceinline__ uint2 ldg_stream2(const void* p) {
   return v;
 }
 
+// Stores of values that another block of the kernel reads soon: the L2 evicts them after everything else, so what
+// streams through it meanwhile (a layer's weights) does not write them out to the GPU's memory.
+__device__ __forceinline__ uint64_t l2_evict_last_policy() {
+  uint64_t policy;
+  asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+  return policy;
+}
+__device__ __forceinline__ void st_keep_l2(float2* p, float2 v) {
+  asm volatile("st.global.L2::cache_hint.v2.f32 [%0], {%1,%2}, %3;"
+               ::"l"(p), "f"(v.x), "f"(v.y), "l"(l2_evict_last_policy())
+               : "memory");
+}
+__device__ __forceinline__ void st_keep_l2(float4* p, float4 v) {
+  asm volatile("st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
+               ::"l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w), "l"(l2_evict_last_policy())
+               : "memory");
+}
+
 // cp.async into shared memory: 4 and 8 bytes through L1 (.ca), 16 around it (.cg).  With `pred` false the
 // destination gets zeros and nothing is read.
 __device__ __forceinline__ void cp_async4(void* smem, const void* gmem) {
@@ -833,6 +851,26 @@ __device__ __forceinline__ void cp_async4(void* smem, const void* gmem, bool pre
 __device__ __forceinline__ void cp_async8(void* smem, const void* gmem, bool pred) {
   const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
   asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(s), "l"(gmem), "r"(pred ? 8 : 0));
+}
+// D (+)= A B on mma.m16n8k32: int8 inputs, int32 sums (exact).
+__device__ __forceinline__ void mma_s8_k32(int* c, const uint32_t* a, const uint32_t* b) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+// D = A B on mma.m16n8k32 from zero (the sums alone, no accumulator to set first): int8 inputs, int32 sums.
+__device__ __forceinline__ void mma_s8_k32_zero(int* d, const uint32_t* a, const uint32_t* b) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(0));
+}
+// Fixed balanced binary tree over a warp's lanes: (((0+1)+(2+3))+((4+5)+(6+7))) + ...
+__device__ __forceinline__ float warp_tree_sum(float v) {
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  return v;
 }
 // v, opaque to the optimizer: a shared memory address indexed with it shares no intermediate with one indexed with v.
 // k_moe_blocks_q8_mma's staging loops, the MXFP4 pass and round kernels' (bf16, MXFP8 and 8-bit inputs),
@@ -899,7 +937,10 @@ __device__ __forceinline__ void ldmatrix_x4_t(uint32_t* r, const void* smem) {
                : "r"(s));
 }
 
-// ldmatrix_x4 and ldmatrix_x4_t of a shared memory address.
+// ldmatrix_x2, ldmatrix_x4 and ldmatrix_x4_t of a shared memory address.
+__device__ __forceinline__ void ldmatrix_x2_s(uint32_t* r, uint32_t s) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r[0]), "=r"(r[1]) : "r"(s));
+}
 __device__ __forceinline__ void ldmatrix_x4_s(uint32_t* r, uint32_t s) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])

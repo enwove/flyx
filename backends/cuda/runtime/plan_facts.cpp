@@ -12,7 +12,6 @@
 #include <utility>
 
 #include "backends/cuda/backend.h"
-#include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/offload/dense_read.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
@@ -22,11 +21,39 @@
 
 namespace flyx::cuda {
 namespace {
-void scan_moe_dtypes(const MoeBlock& moe, bool* has_q4k, bool* has_nvfp4, bool* has_bf16) {
-  for (const ExpertMatFormat& w : expert_formats(moe)) {
-    if (w.planes.blk_data) *has_q4k |= w.mat.blk.q8 && w.mat.blk.dtype == FLYX_DT_GGML_Q4_K;
-    else if (w.planes.q) *has_nvfp4 = true;
-    else if (w.planes.w) *has_bf16 = true;
+// The rates of the CPU pool's kernels over the experts the rounds may give it (`values` of each type), as one: every
+// type's by the share of the experts it holds.  A type with no rate is priced as the others.
+Q4KPanelRates cold_cpu_rates(const BackendOptions& o, const std::map<int, double>& values) {
+  double bytes = 0, flops = 0, read_ns = 0, dot_ns = 0;
+  for (const auto& [dtype, n] : values) {
+    const Q4KPanelRates r = cached_cold_rates(o, dtype);
+    if (!(r.bw_gbs > 0) || !(r.gflops > 0)) continue;
+    const int block = cold_split_block_align(dtype);
+    const double read = n * double(cold_row_payload_bytes(dtype, block) + cold_row_scale_bytes(dtype, block)) / block;
+    bytes += read, read_ns += read / r.bw_gbs;
+    flops += 2 * n, dot_ns += 2 * n / r.gflops;
+  }
+  Q4KPanelRates all{};
+  if (bytes > 0) all.bw_gbs = bytes / read_ns, all.gflops = flops / dot_ns;
+  return all;
+}
+
+// What the CPU and the GPU read of the host's memory at the same time, measured once a model (cached per machine),
+// into `out`: the CPU's work on weights runs beside the ring's copies, whichever kernel does it.  Under plan_rates_mu.
+void report_shared_ddr(flyx_bmodel* m, flyx_plan_facts* out) {
+  if (m->ddr.points.empty()) {
+    m->ddr = machine_ddr_envelope(m->opt, m->verbose);
+    const int beside = threads_beside_gpu_reads(m->ddr);
+    if (m->verbose && beside > 0)
+      std::fprintf(stderr, "flyx-cuda: staging copies beside the GPU's DMA take up to %d threads (DDR envelope)\n",
+                   beside);
+  }
+  out->n_ddr = int32_t(std::min<size_t>(m->ddr.points.size(), FLYX_MAX_DDR_POINTS));
+  for (int i = 0; i < out->n_ddr; ++i) {
+    const DdrPoint& at = m->ddr.points[size_t(i)];
+    out->ddr[i].cpu_threads = at.cpu_threads;
+    out->ddr[i].gpu_read = at.gpu_read;
+    out->ddr[i].cpu_read = at.cpu_read;
   }
 }
 }  // namespace
@@ -71,29 +98,29 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     out->exact_situ = exact_situ;
     if (!has_paged_moe) {
       // Pure dense Q4_K model: the dense MLP kernel's rates by round width, its one-row DRAM BW and its compute ceiling
-      // (cached_dense_cpu_mlp_rates: no MoE NVFP4 probes needed; < 1 ms on cached loads).
+      // (cached_dense_cpu_mlp_rates: no MoE NVFP4 probes needed; < 1 ms on cached loads), and the shared DDR envelope,
+      // which bounds them beside the streamed layers' copies.
       out->rounds = kNvfp4RoundsQ8;
       out->cpu_gpu_order = exact_situ;
       Q4KPanelRates qr{};
-      const int eff_threads = dense_cpu_mlp_threads(m->opt);
       {
         std::lock_guard<std::mutex> lock(m->plan_rates_mu);
-        if (!m->plan_q4k_rates_ready) {
-          m->plan_q4k_rates = cached_dense_cpu_mlp_rates(m->opt);
-          m->plan_q4k_rates_ready = true;
+        if (!m->plan_rates_ready) {
+          m->plan_cpu_rates = cached_dense_cpu_mlp_rates(m->opt);
+          m->plan_rates_ready = true;
         }
-        qr = m->plan_q4k_rates;
-        out->cold_worker_threads = eff_threads;
+        qr = m->plan_cpu_rates;
+        report_shared_ddr(m, out);
       }
-      out->hybrid_dot[kNvfp4RoundsQ8] = qr.bw_gbs * 1e9;
-      out->cpu_cold_flops[kNvfp4RoundsQ8] = qr.gflops * 1e9;
+      out->cold_worker_threads = dense_cpu_mlp_threads(m->opt);
+      out->cpu_cold_read = qr.bw_gbs * 1e9;
+      out->cpu_cold_flops = qr.gflops * 1e9;
       static_assert(Q4KPanelRates::kWidths == FLYX_DENSE_CPU_WIDTHS);
       for (int k = 0; k < FLYX_DENSE_CPU_WIDTHS; ++k) {
         out->dense_cpu_rows[k] = qr.widths[k];
         out->dense_cpu_read[k] = qr.width_read_gbs[k] * 1e9;
       }
       out->dense_cpu_repack = qr.repack_gbs * 1e9;
-      out->hybrid_threads = eff_threads;
       return 0;
     }
     out->rounds = m->opt.kernels.moe_nvfp4_rounds;
@@ -105,25 +132,14 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     // evidence agree.
     bool all_moe_bit_exact = out->exact_situ;
     bool any_moe = false;
-    bool has_q4k_moe = false;
-    bool has_nvfp4_moe = false;
-    bool has_bf16_moe = false;
     bool cache_mxfp4 = paged::cache_split_auto(m);
-    int latent = 0, inter = 0;
-    int expert_k = 0;  // the first target MoE block's hidden size: the K of its cold experts' gate|up dots
+    std::map<int, double> cold_values;  // the target's experts, by the type the CPU takes them in
     for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
       if (beside[bi] || m->of_drafter(bi) || !std::holds_alternative<MoeBlock>(m->blocks[bi])) continue;
       const auto& moe = std::get<MoeBlock>(m->blocks[bi]);
-      if (!any_moe) {
-        latent = moe.latent;
-        inter = moe.inter;
-      }
-      // The hardware registry has a single pair of active CPU rates. A mixed target
-      // must not price its cache with another layer's arithmetic or dimensions.
-      cache_mxfp4 = cache_mxfp4 && moe.latent == latent && moe.inter == inter && paged::cache_split_shape(moe);
-      if (!any_moe) expert_k = moe.hidden;
+      cache_mxfp4 = cache_mxfp4 && paged::cache_split_shape(moe);
       any_moe = true;
-      scan_moe_dtypes(moe, &has_q4k_moe, &has_nvfp4_moe, &has_bf16_moe);
+      paged::add_cold_cpu_values(moe, out->rounds, &cold_values);
       if (all_moe_bit_exact && !paged::moe_cold_cpu_bit_exact(moe, out->rounds)) {
         all_moe_bit_exact = false;
       }
@@ -134,58 +150,25 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
       // Squared ReLU always uses the shared exact sequence regardless of moe_situ.
       out->exact_situ = out->cpu_gpu_order = 1;
       out->rounds = kNvfp4RoundsQ8;
-      expert_k = latent;
     }
-    PathRates r{};
     {
       std::lock_guard<std::mutex> lock(m->plan_rates_mu);
       if (!m->plan_rates_ready) {
-        m->plan_rates = expert_path_rates(m->opt, nullptr, expert_k, cache_mxfp4 ? inter : 0);
+        m->plan_link_rates = expert_path_rates(m->opt);
+        m->plan_cpu_rates = cold_cpu_rates(m->opt, cold_values);
         m->plan_rates_ready = true;
       }
-      if (has_paged_moe && m->ddr.points.empty()) {
-        m->ddr = machine_ddr_envelope(m->opt, m->verbose);
-        const int beside = threads_beside_gpu_reads(m->ddr);
-        if (m->verbose && beside > 0)
-          std::fprintf(stderr, "flyx-cuda: staging copies beside the GPU's DMA take up to %d threads (DDR envelope)\n",
-                       beside);
-      }
-      r = m->plan_rates;
-      out->cold_worker_threads = effective_hybrid_threads(m->opt);
+      report_shared_ddr(m, out);
+      out->link = m->plan_link_rates.link * 1e9;
+      out->link_mapped = m->plan_link_rates.link_mapped * 1e9;
+      out->cpu_cold_read = m->plan_cpu_rates.bw_gbs * 1e9;
+      out->cpu_cold_flops = m->plan_cpu_rates.gflops * 1e9;
     }
-    out->link = r.link * 1e9;
-    out->link_mapped = r.link_mapped * 1e9;
-    out->cpu_dot[0] = r.cpu_ggml * 1e9;
-    out->hybrid_dot[kNvfp4RoundsQ8] = r.exact_q8 * 1e9;
-    out->cpu_cold_flops[kNvfp4RoundsQ8] = r.exact_q8_gflops * 1e9;
-    // Calibrate Q4_K 16-row panel CUDA-exact throughput (panel_cu32) when target MoE blocks use Q4_K so the planner
-    // sees the true ~45-51 GB/s panel streaming rate and multi-row GFLOP/s instead of the NVFP4 probe or zero.
-    if (has_q4k_moe && out->rounds >= 0 && out->rounds < 3 &&
-        (!has_nvfp4_moe || out->rounds == kNvfp4RoundsMma)) {
-      const Q4KPanelRates qr = cached_q4k_panel_rates(m->opt);
-      if (qr.bw_gbs > 0.0) out->hybrid_dot[out->rounds] = qr.bw_gbs * 1e9;
-      if (qr.gflops > 0.0) out->cpu_cold_flops[out->rounds] = qr.gflops * 1e9;
-    }
-    // The same for experts held as bf16 rows (cold_bf16.cpp's kernel), beside NVFP4 ones only in rounds that leave
-    // those to the GPU; Q4_K ones beside them are priced for both.
-    if (has_bf16_moe && !has_q4k_moe && out->rounds >= 0 && out->rounds < 3 &&
-        (!has_nvfp4_moe || out->rounds == kNvfp4RoundsMma)) {
-      const Q4KPanelRates br = cached_cold_bf16_rates(m->opt);
-      if (br.bw_gbs > 0.0) out->hybrid_dot[out->rounds] = br.bw_gbs * 1e9;
-      if (br.gflops > 0.0) out->cpu_cold_flops[out->rounds] = br.gflops * 1e9;
-    }
+    out->cold_worker_threads = effective_hybrid_threads(m->opt);
     double pg_r1_ovh = 0.0, pg_r1_save = 0.0, pg_m_ovh = 0.0, pg_m_save = 0.0;
     if (paged::read_paged_gather_probe(m, &pg_r1_ovh, &pg_r1_save, &pg_m_ovh, &pg_m_save)) {
       if (pg_r1_ovh > 0.0) out->gather_overhead_ms = pg_r1_ovh;
       out->gather_save_per_cold_ms = pg_r1_save;
-    }
-    out->cpu_threads = r.cpu_threads;
-    out->hybrid_threads = r.hybrid_threads;
-    out->n_ddr = int32_t(std::min<size_t>(m->ddr.points.size(), FLYX_MAX_DDR_POINTS));
-    for (int i = 0; i < out->n_ddr; ++i) {
-      out->ddr[i].cpu_threads = m->ddr.points[size_t(i)].cpu_threads;
-      out->ddr[i].gpu_read = m->ddr.points[size_t(i)].gpu_read;
-      out->ddr[i].cpu_read = m->ddr.points[size_t(i)].cpu_read;
     }
     return 0;
   } catch (const std::exception& e) {

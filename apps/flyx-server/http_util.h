@@ -163,6 +163,9 @@ bool require_auth(const Server& s, const httplib::Request& req, httplib::Respons
 bool require_access(const Server& s, const httplib::Request& req, httplib::Response& res, Access level,
                     const char* what);
 bool parse_json_object(const httplib::Request& req, httplib::Response& res, ojson* out, bool anthropic = false);
+// What every generating endpoint does first: require_auth, then parse_json_object.
+bool read_body(const Server& s, const httplib::Request& req, httplib::Response& res, ojson* body,
+               bool anthropic = false);
 
 // Query parameter parsers backed by apps::parse_whole / apps::parse_seed (falling back to dflt if absent/non-numeric).
 int query_int(const httplib::Request& req, const char* name, int dflt, int lo, int hi);
@@ -200,6 +203,11 @@ bool read_sampling(const ojson& body, bool thinking, apps::SamplingOverrides* ou
 // "ignore_eos" (a benchmark's fixed-length reply): true goes on past the model's end-of-sequence tokens, so a reply
 // ends only at its token limit or a stop string.  Missing, null or false keeps the default: the model's end ends it.
 bool read_ignore_eos(const ojson& body, Request* in, std::string* err);
+// "workload" ("auto", "chat", "agent" or "batch") and "first_output_weight" (a number from 0 to 1e6).
+// Missing or null leaves a request's field unset. POST /v1/load supplies load_defaults to inherit those fields
+// from the server and accepts "auto" to clear its weight. A refusal leaves `out` unchanged.
+bool read_workload(const ojson& body, plan::WorkloadChoice* out, std::string* err,
+                   const plan::WorkloadChoice* load_defaults = nullptr);
 // "stop": a string or a list of strings.
 bool read_stop(const ojson& v, std::vector<std::string>* out, std::string* err);
 

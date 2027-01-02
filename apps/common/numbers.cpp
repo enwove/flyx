@@ -1,7 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "apps/common/numbers.h"
 
-#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -9,36 +8,26 @@
 #include <iterator>
 
 #include "apps/common/defaults.h"
+#include "core/interfaces/read_number.h"
 #include "core/os/path.h"
 
 namespace flyx::apps {
 
 bool parse_whole(const std::string& text, long long lo, long long hi, long long* out) {
   long long v = 0;
-  const char* end = text.data() + text.size();
-  const auto r = std::from_chars(text.data(), end, v, 10);
-  if (text.empty() || r.ec != std::errc() || r.ptr != end || v < lo || v > hi) return false;
+  if (!interfaces::read_number(text, &v) || v < lo || v > hi) return false;
   *out = v;
   return true;
 }
 
 bool parse_number(const std::string& text, double lo, double hi, double* out) {
   double v = 0;
-  const char* end = text.data() + text.size();
-  const auto r = std::from_chars(text.data(), end, v, std::chars_format::general);
-  if (text.empty() || r.ec != std::errc() || r.ptr != end || !std::isfinite(v) || v < lo || v > hi) return false;
+  if (!interfaces::read_number(text, &v) || !std::isfinite(v) || v < lo || v > hi) return false;
   *out = v;
   return true;
 }
 
-bool parse_seed(const std::string& text, uint64_t* out) {
-  uint64_t v = 0;
-  const char* end = text.data() + text.size();
-  const auto r = std::from_chars(text.data(), end, v, 10);
-  if (text.empty() || r.ec != std::errc() || r.ptr != end) return false;
-  *out = v;
-  return true;
-}
+bool parse_seed(const std::string& text, uint64_t* out) { return interfaces::read_number(text, out); }
 
 bool gb_to_bytes(double gb, int64_t* bytes_out) {
   if (!std::isfinite(gb) || gb < 0.0 || gb > kMaxGb) return false;

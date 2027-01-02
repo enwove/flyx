@@ -175,7 +175,9 @@ void DensePacker::pack(const DenseItem& it) {
   obj.blocks = it.blocks;
   obj.dflash2_codebooks = it.dflash2_codebooks;
   const bool gpu = device || load_.tbl.get(it.tid).is_host_gpu_accessible();
+  std::vector<BlockStart> first;
   for (int bi : it.blocks) {
+    first.push_back({align_up_256(sink.cursor), obj.fixups.size()});
     if (it.dflash2_codebooks) {
       bind_codebooks(it, bi, slab, &obj);
     } else {
@@ -188,7 +190,10 @@ void DensePacker::pack(const DenseItem& it) {
   }
   obj.packed_bytes = sink.cursor;
   obj.slab_bytes = it.slab_bytes;
-  if (slab && it.kind == ObjectClass::dense_weights) note_cpu_mlp(m_, obj, slab);
+  if (slab && it.kind == ObjectClass::dense_weights) {
+    note_cpu_mlp(m_, obj, slab);
+    note_ring_lead(obj, first);
+  }
   load_.dense_bytes += sink.cursor;
   settle(it, slab);
   load_.loader.trim_read();

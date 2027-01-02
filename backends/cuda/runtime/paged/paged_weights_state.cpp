@@ -89,45 +89,18 @@ std::unordered_map<int, WeightHostRef> build_weight_host_map(const PagedWeightsS
 void wait_evictions_before_copy(PagedRuntime& rt, cudaStream_t stream, int tid, size_t pool_offset, size_t bytes,
                                 bool host_gpu_accessible) {
   if (pool_offset != ObjectRecord::kNoPoolOffset) {
-    rt.wait_evict_fences_for_range(stream, pool_offset, pool_offset + bytes);
+    rt.evictions().before_write(stream, pool_offset, pool_offset + bytes);
   }
-  if (rt.has_pending_eviction_for_object(tid)) {
-    rt.wait_evict_for_object(tid, stream, /*host_cpu_read=*/!host_gpu_accessible);
-  }
+  rt.evictions().before_read(host_gpu_accessible ? stream : nullptr, tid);
 }
 
 bool upload_layer_dev_hosts(TransferLanes& lanes, ExpertLayer& el) {
   if (!el.dev_hosts) return false;
   std::vector<const uint8_t*> host_ptrs(el.groups.size(), nullptr);
   for (size_t gi = 0; gi < el.groups.size(); ++gi) host_ptrs[gi] = el.groups[gi].host_ptr;
-  upload_h2d_vec(lanes, el.dev_hosts, host_ptrs);
+  upload_h2d_vec(lanes, el.dev_hosts.get(), host_ptrs);
   el.last_hosts = std::move(host_ptrs);
   return true;
-}
-
-// A group's matrices of `count` experts bound to its object at `base` (its layout describe_paged_group's, or
-// paged_group_layout's from the model description): gate|up (or a separately stored gate), down, and a separately
-// stored up on planes of its own (else none).  Every binding of a group (publish, a step's rebind, restore) goes
-// through here, so the up moves with its object like gate and down.
-void bind_paged_group_mats(PagedExpertGroup& pg, const PagedGroupLayout& lo, uint8_t* base,
-                           int count) {
-  lo.bind(pg, base, count);
-}
-
-// The layer's whole-layer matrices (every expert, group 0's pointers): the shape and dtype the predicates and the
-// grouped kernels' tables read (ExpertGroupTable resolves each expert's group).  A separately stored up's too, so
-// moe.up never keeps the migrated MappedExpertPair's pages.
-void bind_paged_layer_mats(MoeBlock& moe, int n_experts) {
-  if (moe.paged_groups.empty()) return;
-  const auto& g0 = moe.paged_groups[0];
-  auto whole = [n_experts](ExpertMat& mat, const ExpertMat& group) {
-    mat = group;
-    mat.n_experts = n_experts;
-    if (mat.blk.data) mat.blk.rows = n_experts * mat.N;
-  };
-  whole(moe.gate_up, g0.gate_up);
-  whole(moe.down, g0.down);
-  if (moe.separate_gate_up) whole(moe.up, g0.up);
 }
 
 bool is_object_resident(const PagedRuntime& rt, int tid) {
@@ -164,7 +137,8 @@ void copy_resident_object(PagedRuntime& rt, int tid, const uint8_t* host_src, si
 
 // The MTP layer whose weights are drafter_weights parts (models/drafters/drafter_tree.h, mtp_weight_parts_refusal):
 // every valid MTP block (HC or non-HC, dense MLP or MoE, shared or own embed/head).  The CUDA bind unpacks the same
-// blocks (loader/bind.cpp, mtp_part_blocks_of), and the prefill traversal opens its context as a drafter context step.
+// blocks (loader/bind_drafters.cpp, mtp_part_blocks_of), and the prefill traversal opens its context as a drafter
+// context step.
 int mtp_part_block(const flyx_bmodel* m) {
   const int at = m ? m->drafters.block_of(DrafterKind::kMtp) : -1;
   if (at < 0 || size_t(at) >= m->blocks.size()) return -1;
@@ -176,9 +150,7 @@ int mtp_part_block(const flyx_bmodel* m) {
   if (t->has_hc && (!is_hc(t->hc_attn) || !is_hc(t->hc_ffn) || !is_hc(t->hc_head))) return -1;
   if (t->attn < 0 || size_t(t->attn) >= m->blocks.size() || !std::holds_alternative<AttnBlock>(m->blocks[size_t(t->attn)]))
     return -1;
-  if (t->mlp < 0 || size_t(t->mlp) >= m->blocks.size() ||
-      (!std::holds_alternative<MlpBlock>(m->blocks[size_t(t->mlp)]) &&
-       !std::holds_alternative<MoeBlock>(m->blocks[size_t(t->mlp)])))
+  if (t->mlp < 0 || size_t(t->mlp) >= m->blocks.size() || !is_a<MlpBlock, MoeBlock>(&m->blocks[size_t(t->mlp)]))
     return -1;
   return at;
 }
@@ -264,17 +236,9 @@ int paged_sign_head_drafter_part(const flyx_bmodel* m, const std::vector<Drafter
     for (int bi : part_blocks[k].blocks) {
       if (bi < 0 || size_t(bi) >= m->blocks.size()) continue;
       const Block& blk = m->blocks[size_t(bi)];
-      if (std::holds_alternative<MtpBlock>(blk) || std::holds_alternative<DFlashBlock>(blk) ||
-          std::holds_alternative<DSparkBlock>(blk) || std::holds_alternative<Eagle4Block>(blk)) {
-        has_context_header = true;
-      }
-      if (std::holds_alternative<DFlashLayer>(blk) || std::holds_alternative<KvSharedMtpBlock>(blk) ||
-          std::holds_alternative<MlpBlock>(blk) || std::holds_alternative<MoeBlock>(blk)) {
-        has_decode_only = true;
-      }
-      if (const auto* hc = std::get_if<HcBlock>(&blk); hc && hc->phase == FLYX_HC_COLLAPSE) {
-        has_decode_only = true;
-      }
+      if (is_a<MtpBlock, DFlashBlock, DSparkBlock, Eagle4Block>(&blk)) has_context_header = true;
+      if (is_a<DFlashLayer, KvSharedMtpBlock, MlpBlock, MoeBlock>(&blk)) has_decode_only = true;
+      if (const auto* hc = std::get_if<HcBlock>(&blk); hc && hc->phase == FLYX_HC_COLLAPSE) has_decode_only = true;
     }
     if (has_decode_only && !has_context_header) return int(k);
   }
@@ -377,30 +341,12 @@ int paged_mtp_part_block(const flyx_bmodel* m) { return mtp_part_block(m); }
 void PagedWeightsDeleter::operator()(PagedWeightsState* p) const noexcept { delete p; }
 
 // Holds exactly `bytes` of pageable expert stage (none: 0).  The caller holds residency_mu exclusive (a publish) or,
-// for a round's growth, its sequence's stream is synchronized: cudaFree waits for any kernel still reading the old one.
-// The old buffer goes first, so a refused allocation leaves none (a round then grows it again or fails as before).
+// for a round's growth, its sequence's stream is synchronized: no kernel reads the old one.  That goes first, so a
+// refused allocation leaves none (a round then grows it again or fails as before).
 void hold_pageable_stage(flyx_bmodel* m, PagedWeightsState& st, size_t bytes) {
-  if (st.pageable_decode_buf_bytes == bytes && (bytes == 0 || st.pageable_decode_buf)) return;
-  st.pageable_decode_vmm.release();
-  if (st.pageable_decode_raw) {
-    CK(cudaFree(st.pageable_decode_raw));
-    st.pageable_decode_raw = nullptr;
-  }
-  st.pageable_decode_buf = nullptr;
-  st.pageable_decode_buf_bytes = 0;
-  m->pageable_stage_bytes.store(0, std::memory_order_relaxed);
-  if (bytes == 0) return;
-  if (m->paged && vmm_supported()) {
-    st.pageable_decode_vmm.allocate(&m->paged->device_pool(), bytes);
-    st.pageable_decode_buf = st.pageable_decode_vmm.bytes_ptr();
-    st.pageable_decode_buf_bytes = bytes;
-    // Accounted inside m->paged_dev_bytes via PagePool; keep pageable_stage_bytes at 0 to avoid double-counting.
-  } else {
-    st.pageable_decode_raw = device_malloc(bytes);
-    st.pageable_decode_buf = static_cast<uint8_t*>(st.pageable_decode_raw);
-    st.pageable_decode_buf_bytes = bytes;
-    m->pageable_stage_bytes.store(bytes, std::memory_order_relaxed);
-  }
+  if (st.pageable_stage.asked_bytes() == bytes) return;
+  st.pageable_stage.release();
+  st.pageable_stage.hold(pool_of(m), bytes);
 }
 
 }  // namespace flyx::cuda::paged

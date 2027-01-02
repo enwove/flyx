@@ -182,6 +182,7 @@ add_library(flyx_core STATIC
   core/os/cgroup_memory.cpp
   core/os/os.cpp
   core/os/disk_bytes.cpp
+  core/os/fs_ops.cpp
   core/os/http.cpp
   core/os/log.cpp
   core/hub/hub_names.cpp
@@ -194,9 +195,17 @@ add_library(flyx_core STATIC
   core/modelfile/flyx_format.cpp
   core/modelfile/flyx_pack.cpp
   core/modelfile/gguf_format.cpp
+  core/modelfile/gguf_tokenizer.cpp
   core/modelfile/drafter_dir.cpp
+  core/modelfile/lora_adapter.cpp
+  core/modelfile/module_pattern.cpp
+  core/modelfile/packed_lora.cpp
   core/modelfile/peft_dir.cpp
+  core/tokenizer/added_tokens.cpp
+  core/tokenizer/piece_cache.cpp
+  core/tokenizer/pretokenize.cpp
   core/tokenizer/tokenizer.cpp
+  core/tokenizer/tokenizer_load.cpp
   core/grammar/grammar.cpp
   core/render/chat.cpp
   core/render/chat_json.cpp
@@ -204,7 +213,13 @@ add_library(flyx_core STATIC
   core/document/inflate.cpp
   core/document/ooxml.cpp
   core/document/pdf.cpp
+  core/document/pdf_file.cpp
+  core/document/pdf_filters.cpp
+  core/document/pdf_fonts.cpp
   core/document/pdf_glyphs.cpp
+  core/document/pdf_images.cpp
+  core/document/pdf_object.cpp
+  core/document/pdf_page.cpp
   core/document/xml.cpp
   core/document/zip.cpp
   core/vision/image.cpp
@@ -213,11 +228,12 @@ add_library(flyx_core STATIC
   core/plan/host_keep.cpp
   core/plan/hand_plan.cpp
   core/plan/hardware_speeds.cpp
+  core/plan/speed_learning.cpp
+  core/plan/step_speeds.cpp
   core/plan/dense_offload.cpp
-  core/plan/host_tier_allocator.cpp
+  core/plan/step_geometry.cpp
   core/plan/step_work.cpp
   core/plan/decode_round_cost.cpp
-  core/plan/steady_knapsack_dp.cpp
   core/plan/candidate_shapes.cpp
   core/plan/hand_plan_export.cpp
   core/plan/transfer_lanes.cpp
@@ -238,9 +254,12 @@ add_library(flyx_core STATIC
   core/plan/piece_runs.cpp
   core/plan/stage_ring.cpp
   core/plan/walk_host.cpp
-  core/plan/walk_device.cpp
   core/plan/flat_plan.cpp
+  core/plan/pinned_spill.cpp
+  core/plan/pool_entries.cpp
+  core/plan/pool_gaps.cpp
   core/plan/pool_layout.cpp
+  core/plan/prefill_slots.cpp
   core/plan/walk_projection.cpp
   core/plan/arena_blocks.cpp
   core/plan/arena_packer.cpp
@@ -249,10 +268,23 @@ add_library(flyx_core STATIC
   core/plan/stream_arena_check.cpp
   core/plan/expert_heat.cpp
   core/plan/prompt_touch.cpp
+  core/plan/batch_schedule.cpp
+  core/plan/bound_pass.cpp
+  core/plan/heat_check.cpp
+  core/plan/idle_states.cpp
+  core/plan/in_flight.cpp
+  core/plan/layout_choice.cpp
+  core/plan/layout_prices.cpp
+  core/plan/layout_times.cpp
+  core/plan/plan_request.cpp
+  core/plan/planner_layouts.cpp
+  core/plan/reply_objective.cpp
+  core/plan/round_choice.cpp
   core/plan/unified_planner.cpp
   core/plan/load_placement.cpp
   core/plan/prefill_passes.cpp
   core/plan/prefill_pricing.cpp
+  core/plan/quote_workers.cpp
   core/plan/file_fit.cpp
   core/plan/decode_placement.cpp
   core/plan/request_walk.cpp
@@ -261,7 +293,6 @@ add_library(flyx_core STATIC
   core/plan/decode_host_copies.cpp
   core/plan/decode_dense_paths.cpp
   core/plan/decode_cold_experts.cpp
-  core/plan/decode_round_price.cpp
   core/plan/decode_layout.cpp
   core/plan/decode_search.cpp
   core/plan/move_in_source.cpp
@@ -276,8 +307,15 @@ add_library(flyx_core STATIC
   core/plan/auto_config.cpp
   core/session/session.cpp
   core/session/prefix_cache.cpp
+  core/session/session_acquire.cpp
   core/session/store.cpp
+  core/exec/bound_pass_rows.cpp
   core/exec/engine.cpp
+  core/exec/engine_images.cpp
+  core/exec/engine_load.cpp
+  core/exec/engine_passes.cpp
+  core/exec/engine_room.cpp
+  core/exec/engine_rounds.cpp
   core/exec/committed_sessions.cpp
   core/exec/host_keep_monitor.cpp
   core/exec/placement_options.cpp
@@ -285,14 +323,24 @@ add_library(flyx_core STATIC
   core/exec/execution_loop.cpp
   core/exec/budget.cpp
   core/exec/plans.cpp
+  core/exec/step_workspaces.cpp
+  core/exec/bound_weights.cpp
   core/exec/plan_allocator.cpp
+  core/exec/plan_compile.cpp
+  core/exec/plan_publish.cpp
   core/exec/hardware_probe_registry.cpp
   core/exec/generation.cpp
+  core/exec/generation_admit.cpp
+  core/exec/generation_home.cpp
+  core/exec/generation_prompt.cpp
+  core/exec/generation_rounds.cpp
+  core/exec/generation_score.cpp
   core/exec/activations.cpp
   core/exec/score.cpp
   core/exec/input_prep.cpp
   core/exec/prefill_checkpoints.cpp
   core/exec/request_plans.cpp
+  core/exec/image_prompt.cpp
   core/exec/request.cpp
   core/exec/reply_text.cpp
   core/exec/thinking_budget.cpp
@@ -308,42 +356,54 @@ add_library(flyx_core STATIC
   core/speculation/tree_calibration.cpp
   core/speculation/lookup.cpp
   core/speculation/chooser.cpp
-  core/speculation/batch_schedule.cpp
   core/speculation/calibrate.cpp)
 target_include_directories(flyx_core PUBLIC ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                            ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(flyx_core PUBLIC flyx_utf8proc ${CMAKE_DL_LIBS} Threads::Threads)
 target_link_libraries(flyx_core PRIVATE flyx_jinja flyx_xgrammar)
+# The planner's arithmetic rounds as written on every toolchain (GCC and Clang fuse a multiply and an add where their
+# default is x86-64-v3, here and there by what they inline): a price has the same bits whichever function works it out.
+if(NOT MSVC)
+  get_target_property(plan_sources flyx_core SOURCES)
+  list(FILTER plan_sources INCLUDE REGEX "^core/plan/")
+  set_property(SOURCE ${plan_sources} APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+endif()
 flyx_for_size(flyx_core FAST
-  core/hub/sha256.cpp core/tokenizer/tokenizer.cpp core/grammar/grammar.cpp core/document/inflate.cpp
+  core/hub/sha256.cpp core/grammar/grammar.cpp core/document/inflate.cpp
+  core/tokenizer/added_tokens.cpp core/tokenizer/piece_cache.cpp core/tokenizer/pretokenize.cpp
+  core/tokenizer/tokenizer.cpp core/tokenizer/tokenizer_load.cpp
   core/vision/image.cpp core/speculation/lookup.cpp
   core/plan/byte_spans.cpp core/plan/piece_runs.cpp core/plan/stage_ring.cpp core/plan/walk_host.cpp
-  core/plan/walk_device.cpp core/plan/flat_plan.cpp
+  core/plan/flat_plan.cpp
   core/plan/transfer_lanes.cpp core/plan/pass_timing.cpp core/plan/decode_return.cpp core/plan/deeper_depth.cpp
   core/plan/move_in.cpp core/plan/candidate_measure.cpp core/plan/tier_demotion.cpp core/plan/residency_candidate.cpp
   core/plan/row_holds.cpp core/plan/residency_allocation.cpp core/plan/shape_search.cpp
-  core/plan/steady_knapsack_dp.cpp core/plan/residency_solver.cpp core/plan/walk_index.cpp core/plan/resource_walk.cpp
-  core/plan/pool_layout.cpp core/plan/walk_projection.cpp core/plan/arena_blocks.cpp core/plan/arena_packer.cpp
+  core/plan/residency_solver.cpp core/plan/walk_index.cpp core/plan/resource_walk.cpp
+  core/plan/pool_entries.cpp core/plan/pool_gaps.cpp core/plan/pool_layout.cpp core/plan/prefill_slots.cpp
+  core/plan/walk_projection.cpp core/plan/arena_blocks.cpp core/plan/arena_packer.cpp
   core/plan/arena_promotion.cpp core/plan/stream_arena.cpp core/plan/stream_arena_check.cpp core/plan/unified_planner.cpp
+  core/plan/batch_schedule.cpp core/plan/bound_pass.cpp core/plan/heat_check.cpp core/plan/idle_states.cpp
+  core/plan/in_flight.cpp core/plan/layout_choice.cpp core/plan/layout_prices.cpp core/plan/layout_times.cpp
+  core/plan/plan_request.cpp core/plan/planner_layouts.cpp core/plan/reply_objective.cpp core/plan/round_choice.cpp
   core/plan/request_walk.cpp core/plan/decode_facts.cpp core/plan/decode_residency.cpp
   core/plan/decode_host_copies.cpp core/plan/decode_dense_paths.cpp core/plan/decode_cold_experts.cpp
-  core/plan/decode_round_price.cpp core/plan/decode_layout.cpp core/plan/decode_search.cpp
+  core/plan/decode_layout.cpp core/plan/decode_search.cpp
   core/plan/move_in_source.cpp core/plan/plan_contents.cpp core/plan/prefill_pricer.cpp
   core/plan/prefill_by_hand.cpp core/plan/prefill_home_pool.cpp core/plan/prefill_stay_home.cpp
   core/plan/prefill_shapes.cpp core/plan/prefill_search.cpp core/plan/prefill_layout.cpp
-  core/exec/plan_allocator.cpp)
+  core/exec/bound_weights.cpp core/exec/plan_allocator.cpp core/exec/plan_compile.cpp core/exec/plan_publish.cpp)
 
 # ---- model definitions and chat formats: core reaches them only through core/interfaces/
 # (interfaces::open_model, interfaces::open_chat); their objects go into the core library, so whatever links
 # core has them.
-add_library(flyx_models OBJECT models/model.cpp
+add_library(flyx_models OBJECT models/model.cpp models/projections.cpp
             models/common/model_tree_builder.cpp models/common/tree_manifest.cpp
             models/common/tree_objects.cpp models/common/tree_steps.cpp
             models/common/decoder_tree.cpp models/drafters/drafter_tree.cpp
             models/drafters/dflash2.cpp models/drafters/dspark.cpp models/drafters/dspine.cpp
-            models/drafters/eagle4.cpp
+            models/drafters/eagle4.cpp models/adapter.cpp
             models/drafters/registry.cpp models/llama/llama.cpp models/qwen35/qwen35.cpp models/inkling2/inkling2.cpp models/inkling2/model_tree.cpp
-            models/qwen4exp/qwen4exp.cpp models/qwen4exp/model_tree.cpp
+            models/qwen4exp/qwen4exp.cpp
             models/gpt_oss/gpt_oss.cpp models/nemotron_h/nemotron_h.cpp
             models/gemma4/gemma4.cpp models/gemma4/assistant.cpp
             models/muse_glimmer/muse_glimmer.cpp
@@ -413,7 +473,9 @@ target_compile_definitions(flyx_app_support PRIVATE ${FLYX_VERSION_DEFS})
 flyx_for_size(flyx_app_support)
 # Both executables share the commands and server. Only the entry point registers built-in backends.
 add_library(flyx_cli_objects OBJECT
-    apps/flyx-cli/main.cpp apps/flyx-cli/bench_url.cpp apps/flyx-cli/monitor.cpp apps/flyx-cli/pack.cpp
+    apps/flyx-cli/main.cpp apps/flyx-cli/args.cpp apps/flyx-cli/commands.cpp apps/flyx-cli/chat.cpp
+    apps/flyx-cli/bench.cpp apps/flyx-cli/bench_url.cpp apps/flyx-cli/inspect.cpp apps/flyx-cli/solve_plan.cpp
+    apps/flyx-cli/monitor.cpp apps/flyx-cli/pack.cpp
     apps/flyx-server/main.cpp apps/flyx-server/openai_chat.cpp apps/flyx-server/activations.cpp
     apps/flyx-server/score.cpp
     apps/flyx-server/openai_responses.cpp apps/flyx-server/anthropic_messages.cpp
@@ -570,7 +632,13 @@ foreach(src IN LISTS FLYX_COLD_AVX2_SOURCES FLYX_COLD_AVX512_SOURCES FLYX_COLD_Q
   endif()
 endforeach()
 
-add_library(flyx-cpu_ref MODULE backends/cpu_ref/cpu_ref.cpp)
+set(FLYX_CPU_REF_SOURCES backends/cpu_ref/cpu_ref.cpp backends/cpu_ref/description.cpp backends/cpu_ref/weights.cpp
+                         backends/cpu_ref/adapters.cpp backends/cpu_ref/attention.cpp backends/cpu_ref/draft_blocks.cpp
+                         backends/cpu_ref/draft_steps.cpp backends/cpu_ref/drafters.cpp backends/cpu_ref/experts.cpp
+                         backends/cpu_ref/head.cpp backends/cpu_ref/parts.cpp backends/cpu_ref/recurrent.cpp
+                         backends/cpu_ref/run.cpp backends/cpu_ref/sequence.cpp backends/cpu_ref/snapshots.cpp
+                         backends/cpu_ref/streams.cpp backends/cpu_ref/vision.cpp)
+add_library(flyx-cpu_ref MODULE ${FLYX_CPU_REF_SOURCES})
 target_include_directories(flyx-cpu_ref PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                            ${CMAKE_SOURCE_DIR}/third_party)
 set_target_properties(flyx-cpu_ref PROPERTIES PREFIX "lib")
@@ -684,7 +752,7 @@ if(_flyx_ui_enabled)
 endif()
 
 if(FLYX_STANDALONE_EXE)
-  add_library(flyx_cpu_ref_static STATIC backends/cpu_ref/cpu_ref.cpp)
+  add_library(flyx_cpu_ref_static STATIC ${FLYX_CPU_REF_SOURCES})
   target_compile_definitions(flyx_cpu_ref_static PRIVATE FLYX_STATIC_BACKEND)
   target_include_directories(flyx_cpu_ref_static PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                              ${CMAKE_SOURCE_DIR}/third_party)

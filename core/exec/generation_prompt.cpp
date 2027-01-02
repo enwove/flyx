@@ -1,0 +1,584 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// A prompt's passes: the split of the solve they follow, each pass's input and checkpoints, and what it teaches of the
+// device's speeds.
+#include "core/exec/generation.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <mutex>
+#include <utility>
+
+#include "core/exec/input_prep.h"
+#include "core/os/log.h"
+#include "core/os/os.h"
+#include "core/vision/media_span.h"
+
+namespace flyx {
+
+const flyx_seq_limits& Generation::prefill_limits() {
+  if (!prefill_limits_) prefill_limits_ = e_->pass_limits(*s_, n_);
+  return *prefill_limits_;
+}
+
+plan::FreshPasses Generation::fresh_passes() const {
+  plan::FreshPasses fresh;
+  fresh.n = n_;
+  // The load's own passes (prefill_base), of which wider ones join whole ones, or the session's where they are
+  // narrower: which rows a fresh prefill computes as a round's does not depend on how wide its passes join, and the
+  // passes the session runs can follow it.
+  const int width = std::min(e_->prefill_base(), s_->pass_rows());
+  if (e_->prefill_align() != 1 || width <= FLYX_MAX_ROWS) return fresh;
+  fresh.width = width;
+  // A backend that keeps the state at a cut inside a pass restarts its passes at none; one that keeps none at each of a
+  // fresh request's cuts (prefill()).
+  const int lag = api_->prefill_snapshot ? e_->pass_limits(*s_, n_).max_snap_lag : 0;
+  if (lag <= 0)
+    for (const int at : message_cuts(req_.checkpoints, 0, n_, e_->prefill_align(), req_.media_spans))
+      fresh.add_restart(at);
+  return fresh;
+}
+
+int Generation::explicit_chunk() const {
+  // The bench override belongs to this generation: lowering the engine's row buffers does not change its load options.
+  return e_->explicit_chunk(req_.prefill_chunk_override);
+}
+
+void Generation::read_ahead(int pos) {
+  if (std::exchange(read_ahead_pos_, pos) == pos) return;  // asked as the request was admitted
+  input_prep::prefetch_prompt_tables(api_, e_->bmodel(), s_->seq(), req_.prompt, pos, explicit_chunk());
+}
+
+flyx_prefill_input Generation::prefill_input(const plan::PrefillPass& pass, int kept_at,
+                                             std::vector<int32_t>* embed_rows) const {
+  const int pos = int(pass.pos), end = int(pass.end());
+  flyx_prefill_input in{};
+  in.tokens = req_.prompt.data() + pos;
+  in.n = pass.rows;
+  // The plan goes back to the decode layout right after this pass, so the backend may preload decode weights during it.
+  // Only the prompt's last pass: finish_prefill publishes the decode home after it, prefill_only's too (its end
+  // checkpoint reads that layout), whether the pass samples or not.  An earlier pass is followed by another prefill
+  // pass, or by none where the request is cancelled before it.
+  in.return_to_decode = pass.last ? 1 : 0;
+  // The tokens just before the pass, so that a backend knows every n-gram row (PLE) the pass reads before it runs and
+  // can fetch the ones on disk ahead of it.
+  in.n_prev_tokens = std::min(pos, input_prep::kMaxPrevTokens);
+  if (in.n_prev_tokens > 0) in.prev_tokens = in.tokens - in.n_prev_tokens;
+  in.capture = req_.capture ? &req_.capture->abi : nullptr;
+
+  const auto& rows = held_from_ == SIZE_MAX ? req_.prompt_embed_rows : held_rows_;
+  const auto& embeds = held_from_ == SIZE_MAX ? req_.prompt_embeds : held_embeds_;
+  const auto lo = std::lower_bound(rows.begin(), rows.end(), pos), hi = std::lower_bound(lo, rows.end(), end);
+  if (lo != hi) {
+    embed_rows->clear();
+    for (auto it = lo; it != hi; ++it) embed_rows->push_back(*it - pos);
+    in.embeds = embeds.data() + size_t(lo - rows.begin()) * size_t(e_->model().desc().hidden);
+    in.embed_rows = embed_rows->data();
+    in.n_embeds = static_cast<int32_t>(embed_rows->size());
+  }
+  if (!req_.pos_3d.empty()) in.pos_3d = req_.pos_3d.data() + size_t(pos) * 3;
+  if (!req_.has_mrope) return in;
+
+  auto delta_at = [&](int at, int32_t* delta) {
+    if (at < 0 || vision::inside_media_span(req_.media_spans, at)) return false;
+    if (size_t(at) < req_.pos_rope_deltas.size()) return *delta = req_.pos_rope_deltas[size_t(at)], true;
+    if (at == n_) return *delta = req_.rope_delta, true;
+    return false;
+  };
+  in.set_rope_delta = delta_at(end, &in.rope_delta) ? 1 : 0;
+  in.has_snap_rope_delta = delta_at(kept_at, &in.snap_rope_delta) ? 1 : 0;
+  return in;
+}
+
+int Generation::launch_pass(flyx_plan* plan, const flyx_prefill_input& in, const flyx_gen_params* sample) {
+  e_->device_clock().begin_pass(&pass_, os::now_ms());
+  const int rc = api_->prefill_ex(plan, s_->seq(), &in, sample);
+  if (rc == 0) pass_.watched_ms = os::now_ms();
+  return rc;
+}
+
+bool Generation::prefill() {
+  const auto& prompt = req_.prompt;
+  if (cancelled()) {  // between passes: only expose live state if it does not split a MediaSpan
+    if (ckpts_.in_media(pos_)) {
+      s_->reset_after_error();
+    } else {
+      s_->advanced(prompt, pos_, media());
+      if (ran_) take_checkpoints(ckpts_.before(*ran_, nullptr, -1));
+    }
+    result_.usage.prefill_ms = os::now_ms() - started_ms_;
+    return ended(FLYX_FINISH_CANCEL);
+  }
+  read_ahead(pos_);
+  // Held until the pass is submitted: no other session's resource plan comes between this pass's and the pass.
+  std::unique_lock<std::recursive_mutex> resource_lock(e_->resource_plan_mu(), std::defer_lock);
+  if (unified_active_) resource_lock.lock();
+  end_prefill_timing();
+  plan::PrefillPass pass;
+  flyx_plan* pass_plan = nullptr;
+  if (!next_prefill_pass(&pass, &pass_plan)) return false;
+
+  // A last pass of a round's rows or fewer, where the engine's passes are longer, computes as a round (numerics.md:
+  // K): the state after it is not what a fresh prefill of a longer prompt reproduces, which runs these rows in a
+  // longer pass.  Where the state it starts from is one a fresh prefill reproduces (Session::canonical()), or the end
+  // of such a tail of an earlier request, its rows are a round tail from there (Session::round_tail): a longer prompt
+  // prefills them again from that start, and the end's checkpoint serves only the same prompt again.  The start gets
+  // a checkpoint where it can hold one (PrefillCheckpoints::before): the pass's own start past the reused state, else
+  // whatever restore point the session has there or before it.  Live state with a reply's rows keeps the checkpoint at
+  // the prompt's end, as before.  With an alignment above 1 the backend's checkpoint already is such a pass's start
+  // where that is aligned (the multiple it crosses), and a pass starting elsewhere is no restore point.
+  if (pass.last && pass.rows <= FLYX_MAX_ROWS && ckpts_.align == 1 && s_->pass_rows() > FLYX_MAX_ROWS)
+    tail_start_ = s_->canonical() == pos_ ? pos_ : s_->tail_to() == pos_ ? s_->tail_from() : -1;
+  if (ran_) {
+    const auto takes = ckpts_.before(*ran_, &pass, tail_start_);
+    if (!takes.empty() && !ckpts_.in_media(pos_)) s_->advanced(prompt, pos_, media());
+    take_checkpoints(takes);
+  }
+  if (tail_start_ > 0 && ckpts_.keep == n_) s_->touch_checkpoint(prompt, tail_start_, true, false, media());
+
+  const PassSnapshot kept = ckpts_.inside(pass, [this] { return prefill_limits().max_snap_lag; });
+  if (kept.tell && api_->prefill_snapshot) {
+    if (const int snap_rc = api_->prefill_snapshot(s_->seq(), *kept.tell); snap_rc != 0)
+      return refused("prefill_snapshot", snap_rc);
+  }
+  if (unified_active_) timed_pass_ = {pos_, pass.rows, os::now_ms()};
+  std::vector<int32_t> embed_rows;
+  flyx_prefill_input in = prefill_input(pass, kept.at, &embed_rows);
+  std::vector<int32_t> score_targets;
+  std::vector<flyx_token_logprob> score_out;
+  flyx_score_spec score_spec{};
+  if (pass.last && req_.score) {
+    score_targets.assign(size_t(pass.rows), -1);
+    score_targets.back() = req_.score->continuations[0][0];
+    score_out.resize(size_t(pass.rows));
+    score_spec = {score_targets.data(), req_.score->top_logprobs, score_out.data()};
+    in.score = &score_spec;
+  }
+  const bool sample = pass.last && req_.shows_output();
+  int rc = 0;
+  {
+    // The next pass's bind compiles while this pass runs, reading this generation's plan and the allocator that
+    // resource_plan_mu guards.  `compiling` joins it as this block ends, however the pass ends (a throw too), and so
+    // before the lock is let go.
+    const exec::PlanAllocator::CompilingAhead compiling =
+        unified_active_ && !pass.last ? compile_next_pass_ahead() : exec::PlanAllocator::CompilingAhead{};
+    rc = launch_pass(pass_plan, in, sample ? &g_ : nullptr);
+  }
+  if (resource_lock.owns_lock()) resource_lock.unlock();
+  if (rc != 0) return refused("prefill_ex", rc);
+  if (pass.last && req_.score) {
+    score_first_lp_ = score_out.back();
+    score_first_ready_ = true;
+  }
+  ran_ = pass;
+  s_->prefilled(pos_, int(pass.end()));
+  pos_ = int(pass.end());
+  if (req_.on_prefill) req_.on_prefill(pos_, n_);
+  if (!pass.last) return true;
+
+  s_->advanced(prompt, n_, media());
+  if (tail_start_ >= 0) s_->round_tail(tail_start_, n_);
+  warm_lookup();
+  g_.mask = nullptr;  // rounds run unmasked unless a token has to be chosen again
+  phase_ = Phase::kFinishPrefill;
+  return true;
+}
+
+void Generation::warm_lookup() {
+  if (req_.shows_output() && e_->options().lookup && !e_->lookup_widths().empty() &&
+      !(req_.grammar && req_.grammar_reference) && e_->options().cycle.empty())
+    s_->rounds().warm_lookup(s_->tokens());
+}
+
+bool Generation::checkpoint_prompt_end(bool* oom) {
+  if (oom) *oom = false;
+  // A checkpoint at the end of the prompt (nothing in flight now): a retry
+  // with an edited reply, or a client that rewrites the reply, starts here. The backend keeps the last multiple of
+  // its alignment the prompt reaches; when the last pass crossed the kept cut, that is it.
+  // A follow-up can reuse a long decoded tail. Its end-of-prefill checkpoint can now own those staged
+  // KV pages and a restorable recurrent state. Short continuations keep their usual cheap checkpoint.
+  if (ran_) {
+    // The cuts' states first, then the prompt end's below, with its pre-head vector (backend_abi.h: checkpoint).
+    if (!take_checkpoints(ckpts_.crossed(*ran_), oom)) return false;
+  } else {  // the whole prompt was reused: the checkpoint it came from, where one holds its head too
+    if (s_->touch_checkpoint(req_.prompt, n_, ckpts_.keep == n_, /*require_head=*/true, media())) return true;
+    if (n_ % ckpts_.align != 0) return true;
+  }
+  return take_checkpoints(ckpts_.at_end(ran_ ? &*ran_ : nullptr, tail_start_, s_->system_checkpoint()), oom);
+}
+
+bool Generation::settle_after_prompt() {
+  // The touch table keeps what one pass of a size touched: a prompt that ran in several passes is no observation.
+  const int new_rows = n_ - result_.usage.reused_tokens;
+  const bool whole = unified_active_ && new_rows > 0 && ran_ && ran_->rows == new_rows;
+  if (unified_active_ && new_rows > 0)
+    e_->ingest_router_hits(/*is_decode=*/false, /*mid_decode=*/false, whole ? new_rows : 0);
+  if (!req_.shows_output()) return require_decode_home();
+  // Only an uncut pass has the quoted transfers. Other replies still count in the workload.
+  plan::PromptTransfers prompt;
+  if (whole) {
+    const auto& p = unified_prefill_plan_;
+    if (bound_prompt_) prompt = *bound_prompt_;
+    else if (solved_pass_ && new_rows == solved_pass_->rows && p.ok && !p.manual_origin)
+      prompt = {new_rows, p.move_in_ms + p.exposed_transfer_ms, p.move_to_decode_ms};
+  }
+  return require_decode_home(nullptr, prompt);
+}
+
+bool Generation::finish_prefill() {
+  if (req_.capture) {
+    req_.capture->canonicalize(e_->model().desc());
+    result_.capture = req_.capture;
+  }
+  if (req_.score) return run_score();
+  if (req_.prefill_only) {
+    // No ring entry was requested. Capturing the end checkpoint waits for the last prefill pass.
+    // The checkpoint copies the prompt's K/V and ShortConv state, which the paged prefill released
+    // per visit: publish the decode plan (resident pins filled from the write-backs) first. A fully
+    // reused prompt ran no prefill (its pins are already resident with the live state).
+    if (result_.usage.reused_tokens < n_ && !require_decode_home()) return false;
+    bool ckpt_oom = false;
+    if (!checkpoint_prompt_end(&ckpt_oom)) return fail("could not checkpoint the prefilled prompt", true, ckpt_oom);
+    result_.usage.prefill_ms = os::now_ms() - started_ms_;
+    const int finish = cancelled() ? FLYX_FINISH_CANCEL : FLYX_FINISH_LENGTH;
+    keep_conversation({}, 0, -1);
+    return ended(finish);
+  }
+  flyx_round_result r{};
+  const double asked_at = os::now_ms();
+  if (const int rc = api_->read(s_->seq(), &r); rc != 0) return refused("read", rc);
+  e_->device_clock().found_done(pass_, asked_at, os::now_ms());
+  flyx_token_logprob lps[FLYX_MAX_WIDE_ROWS]{};
+  if (!read_round_logprobs(r, lps)) return false;
+  end_prefill_timing();
+  s_->record(r, -2);
+  if (rejected(r, false) >= 0) return fail("the first token does not fit the reply's grammar", true);
+  // The first token goes out before the decode home and the checkpoint: nothing is in flight until the rounds below, so
+  // both find the same state after it, and their copies (the weights the prefill displaced; a slot's first use pins its
+  // host memory, ~30 ms on the 27B) stay off the time to the first token.
+  const bool more = deliver(r, req_.logprobs ? lps : nullptr);
+  note_shown();
+  // Prefill released each visit's K/V after its visit; the checkpoint below and every round read
+  // them again. Transition to the canonical steady decode layout(n_) via the unified loop so its cost rides in
+  // prefill_ms (off the unified loop there is no resource plan to publish).
+  if (!settle_after_prompt()) return false;
+  result_.usage.prefill_ms = os::now_ms() - started_ms_;
+  checkpoint_prompt_end();
+  begin_rounds(more);
+  return true;
+}
+
+plan::PrefillPassInputs Generation::prefill_pass_inputs() const {
+  plan::PrefillPassInputs in;
+  in.begin = pos_;
+  in.end = n_;
+  in.align = e_->prefill_align();
+  in.explicit_chunk = explicit_chunk();
+  in.base_chunk = e_->prefill_base();
+  in.prefill_snapshot = api_->prefill_snapshot != nullptr;
+  // K/V by position alone: a state behind the pass's end is still there after it, unless the decode positions of the
+  // prompt moved off its tokens' (prefill_snapshot names one with the offset at the pass's end).
+  in.keeps_any = in.prefill_snapshot && in.align == 1 && req_.rope_delta == 0;
+  in.fresh = fresh_;
+  // admit() keeps the last kMaxCuts cuts, ascending: one more is refused by the split, never dropped here.
+  for (const int at : ckpts_.cuts)
+    if (at > pos_ && !in.add_cut(at)) in.cut_count = plan::PrefillPassInputs::kMaxCuts + 1;
+  return in;
+}
+
+exec::PreparedStep Generation::preview_prefill(Engine& engine, int rows, exec::PrefillPreview& preview) {
+  exec::PreparedStep rejected;
+  rejected.failure = exec::PrepareFailure::rejected;
+  if (rows <= 0 || rows > engine.options().max_ctx) {
+    rejected.error = "prefill rows outside the loaded context";
+    return rejected;
+  }
+  if (!engine.unified_loop_available()) {
+    rejected.error = "solve-plan requires the unified execution loop";
+    return rejected;
+  }
+  Session session(&engine);
+  if (!session.init(&rejected.error)) return rejected;
+  GenerateRequest request;
+  Generation gen(&session, request, {});
+  gen.n_ = rows;
+  gen.fresh_ = gen.fresh_passes();
+  std::lock_guard<std::recursive_mutex> lock(engine.resource_plan_mu());
+  gen.unified_bind_session(0);
+  return gen.plan_remaining_prefill(&preview);
+}
+
+plan::PrefillPassLimitsReader Generation::pass_limits_reader() {
+  // The same limits filtered the checkpoints (admit).
+  return [this] { return plan::PrefillPassLimits{prefill_limits().max_rows, prefill_limits().max_snap_lag}; };
+}
+
+exec::PreparedStep Generation::plan_remaining_prefill(exec::PrefillPreview* preview) {
+  plan::WorkBatch work = unified_work_batch(std::max(1, n_ - pos_), pos_, false);
+  work.prefill_passes = prefill_pass_inputs();
+  return unified_loop_.prepare_step(work, pass_limits_reader(), preview);
+}
+
+bool Generation::next_load_pass(plan::PrefillPass* out, flyx_plan** pass_plan) {
+  const bool reset = ran_.has_value();
+  plan::PrefillPassSchedule& sched = prefill_schedule_;
+  if (!sched.split) {
+    plan::HandPlanShape shape;
+    shape.rows = n_ - pos_;
+    shape.pass_rows = s_->pass_rows();
+    plan::PrefillPassSplit split;
+    std::string err;
+    if (plan::PrefillPassSplit::make(prefill_pass_inputs(), shape, pass_limits_reader(), &split, &err) !=
+        plan::PrefillSplitStatus::ok)
+      return fail(err, reset);
+    sched.begin(std::move(split));
+  }
+  *pass_plan = e_->prefill_plan();
+  if (!*pass_plan) return fail("prefill refused: no lowered prefill plan handle", reset);
+  return sched.next(out) || fail("prefill pass schedule exhausted", reset);
+}
+
+flyx_plan* Generation::lowered_pass(const plan::HandPlanShape& shape, bool reset) {
+  std::string err;
+  bool oom = false;
+  flyx_plan* const handle = e_->acquire_unified_prefill_plan(shape, &err, &oom);
+  if (!handle) fail(err.empty() ? "unified prefill plan lowering failed" : err, reset, oom);
+  return handle;
+}
+
+bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan) {
+  if (!unified_active_) return next_load_pass(out, pass_plan);
+  // Pass 1 has not moved device state yet, so failing it preserves prior idle session state; Pass 2+ already advanced
+  // the device sequence, so any failure resets the session to avoid desyncing state_pos_ from device position.
+  const bool reset = ran_.has_value();
+  plan::PrefillPassSchedule& sched = prefill_schedule_;
+  // At most one recompute a pass, always of the whole remaining prompt from pos_ (its split replaces the later
+  // passes; one pass is never re-solved alone under the old split): for a solve another session's publish made stale
+  // (allocator epoch), or a pass the allocator refused before touching the backend (rejected, e.g. a projection over
+  // the pass's live budget).  A failed set_resource_plan leaves the residency unknown and is never retried.
+  bool recomputed = false;
+  if (sched.split && !sched.serves(pos_, e_->plan_allocator().epoch())) {
+    sched.clear();
+    recomputed = true;
+  }
+  if (!sched.split && unified_bound_prefill_pass(out, pass_plan)) return true;
+  if (failed_) return false;
+  for (;; recomputed = true) {
+    exec::PreparedExecution bound;
+    bool again = false;  // refused as another solve of the remaining prompt may not be
+    if (sched.split) {
+      if (!sched.next(out)) return fail("unified prefill pass schedule exhausted", reset);
+      bound = unified_loop_.prepare_prefill_pass(unified_work_batch(out->rows, pos_, false), unified_prefill_plan_,
+                                                 *out, *sched.split);
+      again = bound.failure == exec::PrepareFailure::rejected;
+    } else {
+      bound = solve_prompt(&again);
+      if (bound.ok && !sched.next(out)) return fail("unified prefill pass schedule exhausted", reset);
+    }
+    if (bound.ok) {
+      e_->note_resource_phase(bound.phase);
+      sched.epoch = e_->plan_allocator().epoch();
+      unified_prefill_pass_shape_ = bound.shape;
+      if (e_->options().verbose && !bound.shared_bind_refusal.empty())
+        log::info("flyx: the prompt's passes of %d rows each bind their own manifest: %s", out->rows,
+                  bound.shared_bind_refusal.c_str());
+      *pass_plan = lowered_pass(bound.shape, reset);
+      return *pass_plan != nullptr;
+    }
+    if (!again || recomputed) return fail(bound.error, reset, exec::is_backend_oom(bound.failure));
+    sched.clear();
+  }
+}
+
+namespace {
+
+// `rows` from `pos`: what the solve chose and what it expects of it; `home`: whether the planner had the decode layout.
+void log_prompt_solve(const exec::PreparedStep& step, int rows, int pos, const std::string& home) {
+  const plan::UnifiedPlan& plan = step.plan;
+  log::info("flyx: unified plan (rows=%d, pos=%d): pass_rows=%d order=%s sub_rows=%d cache_hit=%d | "
+            "plan=%.1f ms alloc=%.1f ms | est move_in=%.1f exec=%.1f move_to_decode=%.1f ms | held=%.1f MiB | "
+            "passes=%d width=%d first=%d | walk_pull=%d walk_stage=%d solver_walks=%zu "
+            "probe_pull=%d probe_stage=%d probe_walks=%zu probe_truncated=%d probe_won_in_solver=%d%s",
+            rows, pos, step.passes->planned_pass(),
+            plan.shape.order == interfaces::ManifestOrder::layer_by_layer ? "lbl" : "pbp", plan.shape.sub_rows,
+            plan.cache_hit ? 1 : 0, step.plan_ms, step.allocate_ms, plan.move_in_ms, plan.exec_ms,
+            plan.move_to_decode_ms, double(plan.held_peak_bytes) / double(1ull << 20), step.passes->passes(),
+            step.passes->width(), step.passes->first().rows, plan.walk_plan.pull_ahead, plan.walk_plan.stage_ahead,
+            plan.prefill_solver_walks_evaluated, plan.prefill_depth_probe_pull, plan.prefill_depth_probe_stage,
+            plan.prefill_depth_probe_walks, plan.prefill_depth_probe_truncated ? 1 : 0,
+            plan.prefill_depth_probe_won ? 1 : 0, home.c_str());
+}
+
+}  // namespace
+
+exec::PreparedExecution Generation::solve_prompt(bool* again) {
+  // Planned once across the whole remaining prompt (e.g. 32K or 128K) so multi-pass chunked prefill never
+  // ping-pongs back to decode layout between chunks.  The solve binds its real first pass (prefill_passes.h), checked
+  // with the whole cover first: a first pass narrower than the plan's (a cut, the backend's limit or --prefill-chunk)
+  // is bound alone, never the plan's width first and the pass's again.
+  //
+  // Verbose, the generation's first solve only: whether the planner had the decode layout seeded at load, by its
+  // counters around the call.  Every solve runs under the caller's resource_plan_mu, so none moves them in between.
+  const plan::UnifiedPlanner& planner = e_->unified_planner();
+  const bool tells_home = e_->options().verbose && !unified_prefill_plan_.ok;
+  const uint64_t hits = tells_home ? planner.decode_layout_cache_hits() : 0;
+  const uint64_t misses = tells_home ? planner.decode_layout_cache_misses() : 0;
+  exec::PreparedStep step = plan_remaining_prefill();
+  result_.plan_ms += step.plan_ms;
+  if (!step.ok || !step.passes) {
+    // Solved once more where a narrowed first pass, a live-budget drift between plan() and prepare(), or a backend
+    // device/host OOM (its emergency reclaim updated the live host tiers) refused the bind.
+    const bool bind_refused = step.plan.ok && !step.allocated.ok;
+    const bool narrowed = step.passes && step.passes->first().narrowed;
+    *again = !step.ok && (step.failure == exec::PrepareFailure::rejected
+                              ? narrowed || (bind_refused && step.allocated.budget_checked)
+                              : bind_refused && exec::is_backend_oom(step.failure));
+    exec::PreparedExecution refused;
+    refused.failure = step.failure;
+    refused.error = step.ok ? "unified prefill: the solve came back without its passes" : std::move(step.error);
+    return refused;
+  }
+  if (e_->options().verbose) {
+    std::string home;
+    if (tells_home)
+      home = " | decode_cache_hit=" + std::to_string(planner.decode_layout_cache_hits() - hits) +
+             " decode_cache_miss=" + std::to_string(planner.decode_layout_cache_misses() - misses) +
+             " wide_hit=" + std::to_string(step.plan.cache_hit ? 1 : 0);
+    log_prompt_solve(step, std::max(1, n_ - pos_), pos_, home);
+  }
+  solved_pass_.reset();
+  if (step.passes->passes() == 1 && !step.passes->first().narrowed)
+    solved_pass_ = {pos_, step.passes->first().rows,
+                    plan::mapped_equivalent_host_read_bytes(*step.plan.manifest, step.plan.walk_result,
+                                                            *unified_loop_.context().speeds)};
+  unified_prefill_plan_ = std::move(step.plan);
+  prefill_schedule_.begin(*step.passes);
+  return std::move(step.allocated);
+}
+
+exec::PlanAllocator::CompilingAhead Generation::compile_next_pass_ahead() {
+  const plan::PrefillPassSchedule& sched = prefill_schedule_;
+  plan::PrefillPassCursor at = sched.cursor;
+  plan::PrefillPass next;
+  if (!sched.split || !sched.split->next(&at, &next)) return {};
+  return unified_loop_.compile_prefill_pass_ahead(unified_work_batch(next.rows, next.pos, false), unified_prefill_plan_,
+                                                  next, *sched.split);
+}
+
+void Generation::end_prefill_timing() {
+  if (const auto pass = std::exchange(timed_pass_, std::nullopt))
+    unified_record_prefill_metrics(pass->rows, pass->pos, std::max(0.0, os::now_ms() - pass->began_ms));
+}
+
+bool Generation::unified_bound_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan) {
+  const int64_t rows = int64_t(n_) - pos_;
+  // The planner (which snapshots the runtime's state) is asked only where the session's decode layout is bound and the
+  // sequence keeps room for the pass (flyx_seq_limits::bound_rows; none at EngineOptions::bound_pass_rows 0), and the
+  // rest of the prompt is one pass of the split its own layout would take.  A pass wider than the load's own runs the
+  // bound plan, in the row buffers the sequence keeps for it.
+  const plan::WorkBatch work = unified_work_batch(int(rows), pos_, false);
+  if (rows <= 0 || !unified_loop_.decode_layout_published(work)) return false;
+  const flyx_seq_limits& lim = prefill_limits();
+  const bool wide = rows > e_->prefill_chunk();
+  if (rows > lim.bound_rows || (wide && !e_->bound_prefill_plan())) return false;
+  plan::HandPlanShape shape;
+  shape.rows = shape.pass_rows = int(rows);
+  shape.order = interfaces::ManifestOrder::pass_by_pass;
+  // The rest of the prompt as one pass, cut by the rules every pass is (its checkpoints, the session's limits, an
+  // explicit prefill_chunk, a fresh prefill's passes): where they cut it, it is solved as any prompt.
+  plan::PrefillPassSplit split;
+  std::string split_err;
+  if (plan::PrefillPassSplit::make(prefill_pass_inputs(), shape, pass_limits_reader(), &split, &split_err) !=
+          plan::PrefillSplitStatus::ok ||
+      split.passes() != 1)
+    return false;
+  // The plan its rows run on, before the session joins the layout: one refused fails the request, as any pass's does.
+  flyx_plan* const handle = wide ? e_->bound_prefill_plan() : lowered_pass(shape, ran_.has_value());
+  if (!handle) return false;
+  // A session the layout was not walked for joins it as the decode home of the round after the prompt.
+  const plan::WorkBatch first_round = unified_work_batch(1, std::max<int64_t>(n_, 1), true);
+  if (!unified_loop_.prompt_on_bound_decode(work, &first_round)) return false;
+  plan::PrefillPassSchedule& sched = prefill_schedule_;
+  sched.begin(std::move(split));
+  sched.epoch = e_->plan_allocator().epoch();
+  sched.next(out);  // its one pass
+  unified_prefill_pass_shape_ = shape;
+  solved_pass_.reset();  // no solve priced it: no sample (the bound layout's in-place reads are in its kernels)
+  bound_prompt_ = plan::PromptTransfers{int(rows), e_->unified_planner().last_bound_pass_stage().routed_ms, 0.0};
+  if (e_->options().verbose) log_bound_pass(int(rows));
+  *pass_plan = handle;
+  return true;
+}
+
+void Generation::log_bound_pass(int rows) const {
+  // Its pageable expert groups (price_bound_pass_stage): the routed ones staged layer by layer, as priced.
+  const plan::BoundPassStagePrice& st = e_->unified_planner().last_bound_pass_stage();
+  char staged[256] = "";
+  if (st.layers > 0)
+    std::snprintf(staged, sizeof(staged),
+                  "; pageable experts in %d layers: %.0f of %.0f MiB expected routed, priced %.1f ms against %.1f ms "
+                  "for the prompt's own layout",
+                  st.layers, st.routed_bytes / 1048576.0, double(st.all_bytes) / 1048576.0, st.routed_ms,
+                  st.own_layout_ms);
+  const double join_ms = unified_loop_.prompt_join_ms();
+  char joined[96] = "nothing solved or published";
+  if (join_ms >= 0.0)
+    std::snprintf(joined, sizeof(joined), "nothing solved, the session's objects published onto it (%.1f ms)",
+                  join_ms);
+  log::info("flyx: prompt pass (rows=%d, pos=%d) on the bound decode layout: %s%s", rows, pos_, joined, staged);
+}
+
+void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, double elapsed_ms) {
+  if (!unified_active_ || bound_prompt_ || rows <= 0 || !(elapsed_ms > 0.0)) return;
+  // A sample is this pass's alone: another generation's kernels and copies would run inside its windows (and could
+  // replace the backend's last-pass telemetry), so a shared device gives none.  The host clock (elapsed_ms) is never
+  // taken for device time: without the backend's separated event windows nothing here is identifiable.
+  const flyx_backend_api* api = e_->api();
+  if (e_->generations() != 1 || !api || !api->last_pass_telemetry || !e_->bmodel()) return;
+  std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());  // as passes and solves hold it
+  flyx_pass_telemetry pt{};
+  if (api->last_pass_telemetry(e_->bmodel(), &pt) != 0 || pt.valid == 0) return;
+
+  // The kernel width is the slice the pass was lowered with (a layer-major pass's sub-batch); the placement is the
+  // solve it ran under.  Mapped reads or CPU cold experts put PCIe/CPU time inside the kernels' window.
+  const plan::HandPlanShape& shape =
+      unified_prefill_pass_shape_.rows > 0 ? unified_prefill_pass_shape_ : unified_prefill_plan_.shape;
+  const int slice = (shape.order == interfaces::ManifestOrder::layer_by_layer && shape.sub_rows > 0)
+                        ? std::min(rows, shape.sub_rows)
+                        : rows;
+  const plan::UnifiedPlan& placed = unified_prefill_plan_;
+  const auto places = [&placed](interfaces::ObjectLocation at) {
+    return std::find(placed.object_locations.begin(), placed.object_locations.end(), at) !=
+           placed.object_locations.end();
+  };
+  plan::ExecutionMetrics m;
+  m.rows = slice;
+  m.ctx_pos = pos_begin;
+  m.is_decode_round = false;
+  m.step_count = pt.steps_executed;
+  m.cpu_in_kernels = !placed.host_compute_keys.empty() || places(interfaces::ObjectLocation::host_compute);
+  m.host_in_kernels = m.cpu_in_kernels || placed.walk_result.host_read_total > 0 ||
+                      places(interfaces::ObjectLocation::host_read);
+  // The one pass a one-pass solve priced: its walk's in-place reads are this pass's own, taken once.
+  if (solved_pass_ && pos_begin == solved_pass_->pos && rows == solved_pass_->rows)
+    m.host_read_bytes = solved_pass_->host_read_bytes;
+  // Every window as the backend separated it; HardwareSpeeds::ingest decides which ran their resource alone.
+  m.h2d_bytes = pt.h2d_bytes;
+  m.h2d_ms = pt.h2d_ms;
+  m.d2h_bytes = pt.d2h_bytes;
+  m.d2h_ms = pt.d2h_ms;
+  m.stage_bytes = pt.stage_bytes;
+  m.stage_ms = pt.stage_ms;  // a sum over stage workers, beside the copies: never stage_exclusive
+  m.compute_ms = pt.compute_ms;
+  m.compute_events = pt.compute_ms > 0.0;
+  if (const plan::ExactStepWorkModel* sw = e_->step_work_model(); sw && m.compute_events) {
+    const plan::PrefillPassWork w = sw->prefill_pass_work(rows, pos_begin, slice);
+    m.total_flops = w.gemm_flops + w.attn_flops;
+    m.attn_flops = w.attn_flops;
+    m.held_hbm_bytes = w.held_bytes;
+    m.tail_rows = w.tail_rows;
+    m.tail_flops = w.tail_gemm_flops;
+  }
+  unified_loop_.observe_step(m);
+}
+
+}  // namespace flyx

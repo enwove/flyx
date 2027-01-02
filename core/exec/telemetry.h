@@ -50,6 +50,11 @@ struct RequestRecord {
 // The loaded model, as of its load.
 struct ModelInfo {
   std::string device, backend, drafter, draft_weights, chat_format, memory;  // memory: Engine::memory_report()
+  std::string workload_text;  // the load's choice of objective as its log says it (Engine::workload_text)
+  // The load's objective as `flyx bench --json` records it (plan::reported_objective): the workload in force for a
+  // request with no choice of its own, and the weight of that request's first output when it is streamed.
+  std::string workload;
+  double first_output_weight = 0;
   bool chat_ok = false, chat_native = false;
   bool vision = false;
   std::string vision_device, vision_quant;

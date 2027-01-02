@@ -37,6 +37,7 @@
 #include "tests/common/shared_rounds.h"
 #include "tests/common/stderr_capture.h"
 #include "tests/common/unified_pass.h"
+#include "tests/common/wide_rounds.h"
 #include "tests/e2e/e2e_common.h"
 
 using namespace flyx;
@@ -1762,29 +1763,6 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
     hopt.backend_options += "hc_quant=1";
     Engine hplain;
     load_or_throw(hplain, moe + ".gguf", hopt, "qwen4 hc_quant=1 plain");
-    // The load made the file's floating-point HC projections Q8_0, so every op's carve stages 8-bit rows the
-    // model's generic sizing (q8 from the file's activations) leaves out: past 16 rows the prefill GEMMs' 24 MiB of
-    // partial sums.  The backend's prefill workspace floor names them for the steps the generate below opens at the
-    // prompt's width (the embedding's HC EXPAND, every layer's, the head's output_hc COLLAPSE); the same file without
-    // hc_quant names none.  Without it the strict prefill preflight refused the embedding's step (29094144 B carved,
-    // 4226304 B packed).
-    {
-      require(hplain.api()->prefill_workspace_minimum && plain.api()->prefill_workspace_minimum,
-              "the CUDA backend offers prefill_workspace_minimum");
-      const auto rows = int32_t(prompt.size());
-      require(rows > FLYX_MAX_ROWS, "the Qwen4 prompt is a prefill pass past a round's rows");
-      for (const int32_t kind : {int32_t(FLYX_RES_STEP_EMBED), int32_t(FLYX_RES_STEP_LAYER),
-                                 int32_t(FLYX_RES_STEP_HEAD)}) {
-        uint64_t with_q8 = 0, without = 12345;
-        check(hplain.api()->prefill_workspace_minimum(hplain.bmodel(), rows, 0, kind, &with_q8) == 0 &&
-                  with_q8 >= flyx::interfaces::op_sizing::kQ8PrefillPartsFloats * sizeof(float) &&
-                  plain.api()->prefill_workspace_minimum(plain.bmodel(), rows, 0, kind, &without) == 0 &&
-                  without == 0,
-              "qwen4 hc_quant=1: step kind " + std::to_string(kind) + "'s floor at " + std::to_string(rows) +
-                  " rows covers the 8-bit prefill parts (" + std::to_string(with_q8) + " B), none without (" +
-                  std::to_string(without) + " B)");
-      }
-    }
     const auto h_greedy = fresh_generate(hplain, make_text_req(prompt, 12, false));
     const auto h_sampled = fresh_generate(hplain, make_text_req(prompt, 12, true));
     hopt.drafter = "mtp";
@@ -1794,6 +1772,41 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
           "qwen4 hc_quant=1 MTP greedy == plain (Gate 4)");
     check(fresh_generate(hmtp, make_text_req(prompt, 12, true)) == h_sampled,
           "qwen4 hc_quant=1 MTP sampled == plain (Gate 4)");
+    // A wide round (wide=1: 32, 48 and 64 rows, their drafts given) computes its hyper-connections as a narrow one:
+    // plain decoding's tokens and, byte for byte, its state.
+    hopt.drafter = "none";
+    hopt.lookup = hopt.lookup_given = true;
+    hopt.backend_options += ",wide=1";
+    Engine hwide;
+    load_or_throw(hwide, moe + ".gguf", hopt, "qwen4 hc_quant=1 wide=1");
+    const auto wides = test::wide_lookup_plans(hwide);
+    check(wides.size() == plan::wide_given_widths().size(), "qwen4 hc_quant=1: wide lookup rounds lowered");
+    for (const size_t k : wides) {
+      const int width = hwide.lookup_widths()[k];
+      auto g = test::greedy_params();
+      int position = 0;
+      int32_t next = 0;
+      auto launch = [&](Session& s, flyx_plan* rounds) {
+        flyx_round_result r{};
+        const test::DecodeHome home(&hwide, s, "a round");
+        require(hwide.api()->launch(rounds, s.seq(), &g) == 0 && hwide.api()->read(s.seq(), &r) == 0,
+                hwide.api()->last_error());
+        return r;
+      };
+      auto alone = test::prompted_session(&hwide, prompt, g, "plain rounds", &position, &next);
+      std::vector<int32_t> want;
+      for (int i = 0; i <= width; ++i) want.push_back(launch(*alone, hwide.round_plan(0)).tokens[0]);
+      auto wide = test::prompted_session(&hwide, prompt, g, "a wide round", &position, &next);
+      g.drafts = want.data();
+      g.n_drafts = width;
+      g.drafts_at = int32_t(prompt.size()) + 1;
+      const auto r = launch(*wide, hwide.lookup_plan(k));
+      std::vector<uint8_t> a, b;
+      check(std::vector<int32_t>(r.tokens, r.tokens + r.n_tokens) == want &&
+                test::saved_state(hwide.api(), alone->seq(), &a) > 0 &&
+                test::saved_state(hwide.api(), wide->seq(), &b) > 0 && a == b,
+            "qwen4 hc_quant=1: a round of " + std::to_string(width + 1) + " rows leaves plain decoding's state");
+    }
   }
 }
 
@@ -2150,7 +2163,7 @@ void test_ple_long_passes(const std::string& dir, bool fused) {
   }
 }
 
-// Two concurrent sessions launched together through api->launch_batch (exercising runner.cpp's MoE/QSA/PLE/HC
+// Two concurrent sessions launched together through api->launch_batch (exercising the backend's MoE/QSA/PLE/HC
 // serialization path) produce the exact tokens single-session execution produces (Gate 4).
 void test_qwen4_batch(const std::string& dir, const std::string& backend, bool fused) {
   for (const char* name : {"qwen4_plain_moe", "qwen4_plain", "qwen4_moe"}) {

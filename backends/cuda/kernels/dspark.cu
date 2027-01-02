@@ -12,6 +12,7 @@
 #include "backends/cuda/kernels/launchers/draft.cuh"
 #include "backends/cuda/kernels/launchers/kv.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
+#include "backends/cuda/kernels/split_rows.cuh"
 
 namespace flyx::cuda {
 namespace {
@@ -190,8 +191,7 @@ __device__ __forceinline__ void dspark_attn_split_tile(const float* __restrict__
                                                        int ring, float scale, const DevParams* P,
                                                        float* __restrict__ part, int splits, int r0) {
   constexpr int DPL = HD / 32;
-  __shared__ float s_m[4][RT], s_l[4][RT];
-  __shared__ float s_acc[4][RT][HD];
+  __shared__ typename SplitRows<HD, RT>::Shared shared;
   const int h = blockIdx.x, sp = blockIdx.y;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int kvh = h / (nh / nkv);
@@ -207,108 +207,30 @@ __device__ __forceinline__ void dspark_attn_split_tile(const float* __restrict__
   const int ks = min(total, first + sp * chunk);
   const int ke = min(total, ks + chunk);
 
-  float qv[RT][DPL], acc[RT][DPL], m[RT], l[RT];
+  SplitRows<HD, RT> softmax;
 #pragma unroll
-  for (int i = 0; i < RT; ++i) {
-    m[i] = -INFINITY;
-    l[i] = 0.f;
-#pragma unroll
-    for (int e = 0; e < DPL; ++e) {
-      acc[i][e] = 0.f;
-      qv[i][e] = i < nrows ? q[(size_t(r0 + i) * nh + h) * HD + lane * DPL + e] : 0.f;
-    }
-  }
+  for (int i = 0; i < RT; ++i)
+    softmax.start(i, i < nrows ? q + (size_t(r0 + i) * nh + h) * HD : nullptr, lane);
 
   for (int j = ks < ke ? ks + ((warp - ks) & 3) : ke; j < ke; j += 4) {
     const int cell = ring > 0 ? (j % ring) : j;
     const size_t at = (size_t(cell) * nkv + kvh) * HD + lane * DPL;
     float kf[DPL], vf[DPL];
-    if constexpr (DPL == 4) {
-      const uint2 kr = *reinterpret_cast<const uint2*>(Kc + at);
-      const uint2 vr = *reinterpret_cast<const uint2*>(Vc + at);
-      const float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kr.x));
-      const float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kr.y));
-      const float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(&vr.x));
-      const float2 v1 = __half22float2(*reinterpret_cast<const __half2*>(&vr.y));
-      kf[0] = k0.x; kf[1] = k0.y; kf[2] = k1.x; kf[3] = k1.y;
-      vf[0] = v0.x; vf[1] = v0.y; vf[2] = v1.x; vf[3] = v1.y;
-    } else if constexpr (DPL == 8) {
-      const uint4 kr = *reinterpret_cast<const uint4*>(Kc + at);
-      const uint4 vr = *reinterpret_cast<const uint4*>(Vc + at);
-      const uint32_t kwords[4] = {kr.x, kr.y, kr.z, kr.w};
-      const uint32_t vwords[4] = {vr.x, vr.y, vr.z, vr.w};
+    kv_lane(Kc + at, kf);
+    kv_lane(Vc + at, vf);
 #pragma unroll
-      for (int q = 0; q < 4; ++q) {
-        const float2 kf2 = __half22float2(*reinterpret_cast<const __half2*>(&kwords[q]));
-        const float2 vf2 = __half22float2(*reinterpret_cast<const __half2*>(&vwords[q]));
-        kf[2 * q] = kf2.x; kf[2 * q + 1] = kf2.y;
-        vf[2 * q] = vf2.x; vf[2 * q + 1] = vf2.y;
-      }
-    } else {
-#pragma unroll
-      for (int e = 0; e < DPL; ++e) {
-        kf[e] = __half2float(Kc[at + e]);
-        vf[e] = __half2float(Vc[at + e]);
-      }
-    }
-#pragma unroll
-    for (int i = 0; i < RT; ++i) {
-      if (i >= nrows) break;
-      float d = 0.f;
-#pragma unroll
-      for (int e = 0; e < DPL; ++e) d = __fmaf_rn(qv[i][e], kf[e], d);
-      const float s = warp_sum(d) * scale;
-      const float nm = fmaxf(m[i], s);
-      const float ew = m[i] == -INFINITY ? 0.f : __expf(m[i] - nm);
-      const float w = __expf(s - nm);
-      l[i] = l[i] * ew + w;
-#pragma unroll
-      for (int e = 0; e < DPL; ++e) acc[i][e] = acc[i][e] * ew + w * vf[e];
-      m[i] = nm;
-    }
+    for (int i = 0; i < RT; ++i)
+      if (i < nrows) softmax.add(i, softmax.dot(i, kf) * scale, vf);
   }
 
 #pragma unroll
-  for (int i = 0; i < RT; ++i) {
-    if (i >= nrows) break;
-    if (lane == 0) {
-      s_m[warp][i] = m[i];
-      s_l[warp][i] = l[i];
-    }
-#pragma unroll
-    for (int e = 0; e < DPL; ++e) s_acc[warp][i][lane * DPL + e] = acc[i][e];
-  }
+  for (int i = 0; i < RT; ++i)
+    if (i < nrows) softmax.share(shared, i, warp, lane);
   __syncthreads();
-
   if (warp == 0) {
 #pragma unroll
-    for (int i = 0; i < RT; ++i) {
-      if (i >= nrows) break;
-      float M = -INFINITY;
-#pragma unroll
-      for (int w = 0; w < 4; ++w) M = fmaxf(M, s_m[w][i]);
-      float L = 0.f;
-      float out_v[DPL];
-#pragma unroll
-      for (int e = 0; e < DPL; ++e) out_v[e] = 0.f;
-      if (M != -INFINITY) {
-#pragma unroll
-        for (int w = 0; w < 4; ++w) {
-          if (s_m[w][i] == -INFINITY) continue;
-          const float f = __expf(s_m[w][i] - M);
-          L += s_l[w][i] * f;
-#pragma unroll
-          for (int e = 0; e < DPL; ++e) out_v[e] = __fmaf_rn(s_acc[w][i][lane * DPL + e], f, out_v[e]);
-        }
-      }
-      float* dst = part + ((size_t(r0 + i) * nh + h) * splits + sp) * (HD + 2);
-      if (lane == 0) {
-        dst[0] = M;
-        dst[1] = L;
-      }
-#pragma unroll
-      for (int e = 0; e < DPL; ++e) dst[2 + lane * DPL + e] = out_v[e];
-    }
+    for (int i = 0; i < RT; ++i)
+      if (i < nrows) softmax.merge(shared, i, lane, part + ((size_t(r0 + i) * nh + h) * splits + sp) * (HD + 2));
   }
 }
 

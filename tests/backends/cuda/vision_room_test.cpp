@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// vision_room (backends/cuda/runtime/runner.cpp) against what encode_vision allocates, on the tiny VLM.  The device's
+// vision_room (runtime/vision_encode.cpp) against what encode_vision allocates, on the tiny VLM.  The device's
 // free memory is set (device_spare and device_room, through FLYX_TEST_DEVICE_ALLOC), and each allocation takes whole
 // pages of the device's allocation granularity from it, as the driver maps them.  Then:
 //   - without a prefill workspace (no prefill plan lowered), the encoder allocates its own buffers: an image of the
@@ -346,7 +346,7 @@ void vision_prefetch() {
 }
 
 // Vision borrowing the model's shared prefill workspace between a strata session's decode rounds and before a later
-// prefill pass: the session's low-bit KV copies are unaffected by vision's writes to prefill_vmm, and a subsequent
+// prefill pass: the session's low-bit KV copies are unaffected by vision's writes to prefill_mem, and a subsequent
 // prefill sees its scratch header cleanly re-zeroed (prefill_dirty).
 void borrow_keeps_session() {
   constexpr int kLongCtx = 262144;
@@ -364,14 +364,12 @@ void borrow_keeps_session() {
     check(false, v.name + ": open: " + api->last_error());
     return;
   }
-  const ResidentPlans vlm_plans = materialize_tiny_vlm(api, v.bm, /*second_attn=*/true, v.name);
+  const ResidentPlans vlm_plans = materialize_tiny_vlm(api, v.bm, vlm, v.name);
   const int attn2 = vlm.attn2;
   std::vector<flyx_node> vision_nodes = {{FLYX_NODE_RUN, 7, 0, 0}, {FLYX_NODE_RUN, 8, 0, 0},
                                          {FLYX_NODE_RUN, 9, 0, 0}, {FLYX_NODE_RUN, 10, 0, 0}};
   const flyx_program vp{FLYX_PHASE_VISION, 0, 64, int32_t(vision_nodes.size()), vision_nodes.data()};
-  std::vector<flyx_node> prefill_nodes = {{FLYX_NODE_RUN, 0, 0, 0},     {FLYX_NODE_RUN, 1, 0, 0},
-                                          {FLYX_NODE_RUN, 2, 0, 0},     {FLYX_NODE_RUN, attn2, 0, 0},
-                                          {FLYX_NODE_CONTEXT, 6, 0, 0}, {FLYX_NODE_RUN, 3, 1, 0}};
+  const std::vector<flyx_node> prefill_nodes = vlm.prefill_program();
   std::vector<flyx_node> round_nodes = {{FLYX_NODE_RUN, 0, 0, 0},    {FLYX_NODE_RUN, 1, 0, 0},
                                         {FLYX_NODE_RUN, 2, 0, 0},    {FLYX_NODE_RUN, attn2, 0, 0},
                                         {FLYX_NODE_RUN, 3, 0, 0},    {FLYX_NODE_ACCEPT, 0, 0, 0},
@@ -415,7 +413,7 @@ void borrow_keeps_session() {
         for (int i = 0; i < rr.n_tokens; ++i) out.push_back(rr.tokens[i]);
         if (image_between && !encoded && out.size() >= 8) {
           check(v.encode(16, flyx::cuda::kDevice) == 0, v.name + ": an image encodes between two rounds");
-          check(v.bm->prefill_dirty, v.name + ": vision borrowing prefill_vmm marks prefill_dirty");
+          check(v.bm->prefill_dirty, v.name + ": vision borrowing prefill_mem marks prefill_dirty");
           encoded = true;
         }
       }
@@ -453,9 +451,8 @@ void inputs_in_row_buffers() {
       check(false, name + ": open: " + api->last_error());
       continue;
     }
-    materialize_tiny_vlm(api, bm, /*second_attn=*/false, name);
-    std::vector<flyx_node> nodes = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
-                                    {FLYX_NODE_CONTEXT, 6, 0, 0}, {FLYX_NODE_RUN, 3, 1, 0}};
+    materialize_tiny_vlm(api, bm, vlm, name);
+    const std::vector<flyx_node> nodes = vlm.prefill_program();
     flyx_program pp{FLYX_PHASE_PREFILL, 0, kPass, int32_t(nodes.size()), nodes.data()};
     pp.temporary = 1;
     pp.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;

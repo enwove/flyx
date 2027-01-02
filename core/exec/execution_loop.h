@@ -34,16 +34,6 @@
 
 namespace flyx::exec {
 
-// Cumulative since the last ingest. A different session mix or placement starts a new observation.
-struct DecodeRoutes {
-  plan::RouterHits hits;
-  int rounds = 0;
-  uint64_t generation_epoch = 0, layout_epoch = 0;
-  double validated_ms = 0.0;  // savings through this cutoff, discarded with its counters
-
-  plan::RouterHits since(const DecodeRoutes& prefix) const;
-};
-
 // What a decode layout's publish costs past the transfers it was priced for (plan, bind, the backend's mappings): the
 // first swap's solve until a swap has run, then the mean residual of the swaps run.  Each request's loop binds anew,
 // so the engine keeps it for every request after the swaps that measured it.
@@ -75,14 +65,12 @@ struct LoopContext {
   // snapshot without calling snapshot_state() (avoiding kv_pool_usage() and ledger locks). Unset or 0 disables snapshot
   // reuse so dynamic callers always query snapshot_state().
   std::function<uint64_t()> decode_state_epoch;
-  // Optional per-solve budget scope toggle for prefill prepare_step(): called with true before snapshot_state +
-  // UnifiedPlanner::plan() and false on exit so Engine captures shape-independent OS/driver memory queries once.
-  std::function<void(bool)> set_prefill_budget_scope;
-  // Optional manifest builder override (e.g. applies backend-probed packed weight sizes from ABI 109).
+  // One memory reading for the prompt and its return to decode. A solve can refresh the round it prices;
+  // a preview only reads. Null on leaving the solve.
+  std::function<void(plan::WorkBatch* prompt, bool preview)> prefill_budget_scope;
+  // Optional manifest builder override (e.g. applies backend-probed packed weight sizes from ABI 109); called from any
+  // thread, several at once (PlanRequest::build_manifest).
   std::function<interfaces::ResourceManifest(const interfaces::ManifestRequest&)> build_manifest;
-  // build_manifest's manifest where it needs no backend call (AllocateRequest::build_manifest_ahead); unset beside a
-  // build_manifest: nothing is compiled ahead.
-  std::function<std::optional<interfaces::ResourceManifest>(const interfaces::ManifestRequest&)> build_manifest_ahead;
   // Exact per-step work model callback (derived from ExactStepWorkModel) injected into UnifiedPlanner.
   plan::EstimateWorkForStepFn estimate_step_work;
   const plan::HandPlan* hand_plan_override = nullptr;
@@ -149,7 +137,7 @@ class UnifiedExecutionLoop {
                             PrefillPreview* preview = nullptr);
 
   // The planner's request for `work` on the bound session with the runtime state as it is now: what a solve of a decode
-  // layout other than the active one starts from (Engine::weigh_decode_layouts).
+  // layout other than the active one starts from (plan::DecodeHome::request).
   plan::PlanRequest plan_request(const plan::WorkBatch& work) const;
 
   // Bind an existing solve without copying its key sets or step lists.
@@ -191,9 +179,10 @@ class UnifiedExecutionLoop {
   // Observe only actual expert swaps, never a prefill return or a KV bucket change.
   void observe_rebalance(double transfer_ms, const PreparedStep& step);
 
-  // Rank on the prefix and price on later routes. Neither sample mutates the planner cache or residency.
-  plan::RebalanceEval evaluate_mid_decode_rebalance(const plan::WorkBatch& work, const DecodeRoutes& prefix,
-                                                    const DecodeRoutes& current, double remaining_rounds_cap) const;
+  // What the mid-decode heat check reads of the bound layout for decode round `work` (UnifiedPlanner::
+  // check_heat_rebalance), but what the engine alone knows (keeps_every_expert, sample_routes).  Read before the routes
+  // are sampled, which write none of it.  Under the engine's resource plan lock.
+  plan::HeatCheckSource heat_check_source(const plan::WorkBatch& work) const;
   // Whether the bound decode plan leaves experts off the device only in layers with a live expert cache, whose rounds
   // bring in the experts they route to: a rebalance has nothing to move, and its routes nothing to tell.
   bool expert_cache_takes_every_miss() const;
@@ -211,6 +200,9 @@ class UnifiedExecutionLoop {
   // refinement that never bumps HardwareSpeeds::version mid-decode (prepare's stage 0).
   static constexpr size_t kMaxDecodeDrain = 4;
   bool sample_decode_round(double round_ms);
+  // What a decode round of `rows` rows at `ctx` reads on the published layout (plan::decode_round_reads); none where no
+  // decode layout is, or its reads do not say its time.  Under the engine's resource_plan_mu, as solves are.
+  std::optional<plan::ReadBytes> round_reads(int rows, int64_t ctx) const;
   // Pushes the round sample_decode_round just granted (once); anything else is dropped, so a refused or
   // already-pushed claim never carries into another round.
   void push_decode_sample(const plan::ExecutionMetrics& metrics);
@@ -230,7 +222,7 @@ class UnifiedExecutionLoop {
   size_t drain_feedback(bool decode_round);
   // The reply is over: its samples go in as on a decode round, not with the next prompt's first prepare, which comes
   // after what is decided for that prompt by the measured rates (whether another conversation's checkpoint is worth
-  // copying to its session: snapshot_worth.h).
+  // copying to its session: plan::snapshot_worth).
   void reply_ended();
 
   uint64_t steps_planned() const { return steps_planned_; }
@@ -239,38 +231,44 @@ class UnifiedExecutionLoop {
   uint64_t metrics_ingested() const { return metrics_ingested_; }
 
  private:
-  struct SteadyDecodeCache {
-    bool valid = false;
-    uint64_t state_epoch = 0;
-    uint64_t allocator_epoch = 0;
-    uint64_t inputs_version = 0;
-    uint64_t session_layout_hash = 0;
-    bool active_kv_indexed = false;
-    uint64_t last_decode_resident_hash = 0;
-    uint64_t speeds_version = 0;
-    uint64_t heat_version = 0;
-    uint64_t session_id = 0;
-    int64_t bucket_end = 0;
-    int64_t max_ctx = 0;
-    std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry;
-    int round_width = 0;
-    int widest_round_rows = 0;
-    kv_storage::KvFormat kv_format = kv_storage::KvFormat::fp8;
-    bool kv_draft = false;
-    std::optional<bool> force_kv_indexed;
-    bool speculation = false;
-    bool allow_host_compute = false;
-    bool force_host_compute = false;
-    int expert_group_size = 8;
-    // Scalar-only slice of RuntimeStateSnapshot read by active_decode() + try_active_decode() (no sets/vectors).
-    plan::RuntimeStateSnapshot light_state;
+  // What the engine's state for a decode round follows from (snapshot_state): its epoch, what the allocator published,
+  // and how far the work's session may grow.  The same as at the last round read: that round's state is still the live
+  // one.  (Which layout serves the round is the planner's to say from the rest: UnifiedPlanner::active_decode.)
+  struct SteadyKey {
+    uint64_t state_epoch = 0, allocator_epoch = 0, inputs_version = 0, session_id = 0;
+    int64_t bucket_end = 0, max_ctx = 0;
+    bool operator==(const SteadyKey&) const = default;
   };
-  bool matches_steady_decode(const plan::WorkBatch& work) const;
-  void record_steady_decode(const plan::WorkBatch& work, const plan::RuntimeStateSnapshot& state);
+  struct SteadyDecode {
+    SteadyKey key;
+    plan::RuntimeStateSnapshot state;  // snapshot_state's, without the allocator's sets (fill_snapshot)
+  };
+  std::optional<SteadyKey> steady_key(const plan::WorkBatch& work) const;
+  void keep_steady_state(const plan::WorkBatch& work, plan::RuntimeStateSnapshot state);
+
+  // The active decode layout as a round of `request.work` finds it; `layout` null: it is not the round's.
+  struct ActiveDecode {
+    plan::PlanRequest request;
+    std::shared_ptr<const plan::UnifiedPlan> layout;
+    bool state_read = false;  // `request.state` is the live one, read for this round
+  };
+  ActiveDecode active_decode(const plan::WorkBatch& work);
+  void read_state(ActiveDecode* a) const;
+  // `layout`, already bound, serves `work`: nothing is published.  False: it is bound no more.
+  bool borrow(const plan::UnifiedPlan& layout, const plan::WorkBatch& work, const plan::RuntimeStateSnapshot& state,
+              PreparedExecution* out);
+  bool launch_active(ActiveDecode* a, PreparedExecution* out);
+
   // What bound_decode reads of `work`: the live state, the bound layout's identity for the work's session.
   plan::PlanRequest bound_request(const plan::WorkBatch& work);
-  PreparedStep prepare(const plan::WorkBatch& work, const plan::PrefillPassLimitsReader& read_limits,
-                       PrefillPreview* preview, bool launch_only);
+  // The start of every prepare: the binding at the work's position and flags, the queued speeds taken in.
+  void begin_step(const plan::WorkBatch& work);
+  // prepare_step past begin_step.  `live`: the state, where it is read already.
+  PreparedStep solve_step(const plan::WorkBatch& work, const plan::PrefillPassLimitsReader& read_limits,
+                          PrefillPreview* preview, std::optional<plan::RuntimeStateSnapshot> live);
+  // Its stages past the solve; what a stage refuses (empty: nothing).
+  std::string split_prompt(plan::PlanRequest* req, PreparedStep* step);
+  void publish(const plan::PlanRequest& req, PreparedStep* step);
   // `pass` is one of `split`'s at `work`'s rows and position, of a solved prompt plan, on a bound loop.
   bool pass_matches(const plan::WorkBatch& work, const plan::UnifiedPlan& solved, const plan::PrefillPass& pass,
                     const plan::PrefillPassSplit& split) const;
@@ -280,7 +278,7 @@ class UnifiedExecutionLoop {
                                        const interfaces::BoundModelTree& bound) const;
   LoopContext ctx_;
   interfaces::BoundModelTree bound_model_;
-  SteadyDecodeCache steady_decode_;
+  std::optional<SteadyDecode> steady_decode_;
   DecodeCadenceController decode_cadence_;
   double prompt_join_ms_ = -1.0;
   uint64_t bound_layout_joins_ = 0;

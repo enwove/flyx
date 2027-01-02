@@ -5,6 +5,7 @@
 #include <cuda.h>
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -247,7 +248,7 @@ void load_graph_kernels(cudaGraph_t g) {
 void plan_lowered(flyx_bmodel* m, const flyx_plan* p) {
   PlanGraph g;
   for (size_t i = 0; i < p->nodes.size(); ++i)
-    if (p->nodes[i].kind == FLYX_NODE_DRAFT && p->block[i] && std::holds_alternative<MtpBlock>(*p->block[i]))
+    if (p->nodes[i].kind == FLYX_NODE_DRAFT && is_a<MtpBlock>(p->block[i]))
       g.mtp_steps += std::max(0, p->nodes[i].arg0);
   std::lock_guard<std::mutex> lock(m->graph_mu);
   m->round_graphs[p] = g;
@@ -260,7 +261,7 @@ size_t count_gatherable_moe(const flyx_bmodel* m) {
   size_t n = 0;
   for (const Block& blk : m->blocks) {
     const auto* moe = std::get_if<MoeBlock>(&blk);
-    if (!moe || moe->paged_groups.empty() || moe->paged_all_resident || moe->act.bias || moe->down_b || moe->lora)
+    if (!moe || !moe->in_groups() || moe->paged_all_resident || moe->act.bias || moe->down_b || moe->lora)
       continue;
     ++n;
   }
@@ -272,7 +273,7 @@ size_t count_gathered_moe(const flyx_bmodel* m, const flyx_plan* p) {
   size_t n = 0;
   for (const Block& blk : m->blocks) {
     const auto* moe = std::get_if<MoeBlock>(&blk);
-    if (!moe || moe->paged_groups.empty() || moe->paged_all_resident || moe->act.bias || moe->down_b || moe->lora)
+    if (!moe || !moe->in_groups() || moe->paged_all_resident || moe->act.bias || moe->down_b || moe->lora)
       continue;
     if (multi ? moe->paged_gather_multi : moe->paged_gather_r1) ++n;
   }
@@ -366,7 +367,7 @@ size_t pending_round_graph_bytes(const flyx_bmodel* m, const flyx_plan* p, const
     if (n.block >= 0 && size_t(n.block) < run.size()) run[size_t(n.block)] = 1;
     if (n.kind != FLYX_NODE_DRAFT) continue;
     ++drafting;
-    drafter_layers = drafter_layers || !(p->block[i] && std::holds_alternative<MtpBlock>(*p->block[i]));
+    drafter_layers = drafter_layers || !is_a<MtpBlock>(p->block[i]);
   }
   if (drafter_layers) nodes += size_t(std::count(run.begin(), run.end(), char(0)));
   nodes = std::max<size_t>(nodes, 1);
@@ -378,7 +379,7 @@ size_t pending_round_graph_bytes(const flyx_bmodel* m, const flyx_plan* p, const
 }
 
 bool model_supports_batch_graphs(const flyx_bmodel* m) {
-  // Static model blockers matching launch_batch() in runtime/runner.cpp: a model with what only a stack of a shared
+  // Static model blockers matching launch_batch() (batch_rounds.cpp): a model with what only a stack of a shared
   // round runs (needs_stack) shares rounds on its stack alone (BatchRounds::stack, decided at open). Dynamic
   // residency flags (paged_any_cpu_decode / paged_any_pageable_decode / paged_streamed_dense_decode /
   // paged_any_cpu_dense_decode) can flip on relayout and are not checked here so seq_size never under-reserves if a
@@ -505,8 +506,13 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
     const size_t uncached = missing(cacheable.blocks, g.cached_at_count);
     const size_t unsplit = missing(cacheable.split, g.split_at_count);
     const size_t inline_splits = missing(cacheable.side, g.side_at_count);
+    // Each added visit already pays for its own settlement. Inserting it between two counted visits can
+    // also split their batch. At most one extra settlement per insertion and one per gap in the old visits.
+    const size_t cache_gaps = g.cached_at_count ? g.cached_at_count - 1 : 0;
+    const size_t extra_settles = std::min(uncached, cache_gaps);
     const size_t plan_kernels = kernels + ungathered * 10 + qsa_split_k + qsa_host_k +
-                                uncached * paged::kExpertCacheKernels + unsplit * paged::kExpertCacheSplitKernels;
+                                uncached * paged::kExpertCacheKernels + 2 * extra_settles +
+                                unsplit * paged::kExpertCacheSplitKernels;
     const size_t plan_forks =
         forks + ungathered * 3 + uncached * kExpertCacheForks + inline_splits * paged::kExpertCacheSplitForks;
     // a graph's first branch kGraphForkBytes (the plan's count may hold none), each other kGraphForkMoreBytes
@@ -541,7 +547,11 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
     const size_t max_extra = paged::paged_dense_max_extra_segments(m, plan);
     const size_t total_forks = (g.counted ? g.forks_at_count : (max_extra ? max_extra + 1 : 0)) + plan_forks;
     const size_t max_fork_extra = std::min(max_extra, total_forks > 1 ? total_forks - 1 : 0);
-    const size_t max_seg = max_extra * kGraphBytes + max_fork_extra * kSegForkSurcharge;
+    // A segment boundary ends every cache's pending batch, even when no layer changed placement.
+    // At worst every counted visit settles separately. Some gaps are already covered by insertions.
+    const size_t segment_settles = max_extra ? cache_gaps - extra_settles : 0;
+    const size_t max_seg = max_extra * kGraphBytes + max_fork_extra * kSegForkSurcharge +
+                           2 * segment_settles * m->graph_prices.kernel;
     // The pool fixes each layer's capabilities at attach. Changes in CPU placement invalidate the old graph.
     max_seg_solo = std::max(max_seg_solo, base_round + max_seg);
     if (envelope_subsumed && dblk_subsumed >= 0) {
@@ -584,20 +594,16 @@ namespace {
 
 // Room for `bytes` more in the session's graphs.  A graph no round launches again goes first, its own before a batch
 // graph it is in, however lately it ran, once its last launch is read: one captured at an earlier opened_epoch of a
-// paged model (gather_gen: paged weights or K/V relayout), before the session's last restart and a publish
-// (graph_restarted) or on expert group addresses that moved (expert_base_epoch), which the runner drops at its next
-// lookup.  Then the graph it ran least lately, its own or a batch graph it is in alike (both by its own rounds' seq_no:
-// a batch graph a session left behind for rounds alone gives way to them however few batches run since), once that
-// launch was read (finished: what the graph holds is the driver's pool's again at once, for the next graph) and it ran
-// the graph in none of its last kGraphRecent rounds (0: made ahead, launched by none yet: at once).  B: the model's,
-// its lock held.  False: no room.
-bool make_room(flyx_seq* s, size_t bytes, BatchRounds* B) {
-  const size_t room = active_graph_keep(*s);
+// paged model (gather_gen: paged weights or K/V relayout), or before the session's last restart and a publish
+// (graph_restarted), which the runner drops at its next lookup.  Then the graph it ran least lately, its own or a batch
+// graph it is in alike (both by its own rounds' seq_no: a batch graph a session left behind for rounds alone gives way
+// to them however few batches run since), once that launch was read (finished: what the graph holds is the driver's
+// pool's again at once, for the next graph) and it ran the graph in none of its last kGraphRecent rounds (0: made
+// ahead, launched by none yet: at once).  B: the model's, its lock held.  False: no room.
+bool make_room(flyx_seq* s, size_t bytes, size_t room, BatchRounds* B) {
   const uint64_t ggen = s->m->paged ? s->m->opened_epoch.load(std::memory_order_relaxed) : 0;
-  const uint64_t bepoch = s->m->expert_base_epoch.load(std::memory_order_relaxed);
   auto stale_own = [&](const flyx_seq::RoundGraph& g) {
-    return g.gather_gen != ggen || graph_restarted(s, g.restart_gen, g.layout_gen) ||
-           (g.expert_base_epoch && g.expert_base_epoch != bepoch);
+    return g.gather_gen != ggen || graph_restarted(s, g.restart_gen, g.layout_gen);
   };
   auto idle = [&](unsigned long long ran) {
     return ran == 0 || (ran <= s->read_no && ran + kGraphRecent <= s->seq_no);
@@ -624,8 +630,7 @@ bool make_room(flyx_seq* s, size_t bytes, BatchRounds* B) {
       for (auto g = B->graphs.begin(); g != B->graphs.end() && stale_batch == B->graphs.end(); ++g)
         for (int j = 0; j < g->first.n; ++j)
           if (g->first.seqs[j].seq == uintptr_t(s) && g->second.ran[j] <= s->read_no &&
-              (g->second.gather_gen != ggen || graph_restarted(s, g->second.restart_gen[j], g->second.layout_gen) ||
-               (g->second.expert_base_epoch && g->second.expert_base_epoch != bepoch))) {
+              (g->second.gather_gen != ggen || graph_restarted(s, g->second.restart_gen[j], g->second.layout_gen))) {
             stale_batch = g;
             break;
           }
@@ -659,14 +664,41 @@ bool make_room(flyx_seq* s, size_t bytes, BatchRounds* B) {
   return true;
 }
 
+// A failed capture can try again when enough of the protected graphs could have aged out.
+// This only schedules an attempt. make_room rechecks the last use and completion of every launch.
+unsigned long long retry_round(const flyx_seq& s, size_t bytes, size_t room, const BatchRounds* batches) {
+  if (bytes > room) return s.seq_no + kGraphRecent;
+  std::array<size_t, kGraphRecent> released{};
+  const auto count = [&](unsigned long long used, size_t held) {
+    const auto expires = used + kGraphRecent;
+    const auto wait = expires > s.seq_no ? expires - s.seq_no : 1;
+    if (wait < kGraphRecent) released[wait] += held;
+  };
+  for (const auto& [key, graph] : s.graph) count(graph.used, graph.bytes);
+  if (batches)
+    for (const auto& [key, graph] : batches->graphs)
+      for (int j = 0; j < key.n; ++j)
+        if (key.seqs[j].seq == uintptr_t(&s)) count(graph.ran[j], graph.share);
+  const size_t held = s.graph_held;
+  size_t available = room - bytes;
+  for (unsigned long long wait = 1; wait < kGraphRecent; ++wait) {
+    available += released[wait];
+    if (available >= held) return s.seq_no + wait;
+  }
+  return s.seq_no + kGraphRecent;
+}
+
 }  // namespace
 
 bool make_graph_room(flyx_seq* s, size_t bytes) {
   if (s->graph_held + bytes <= active_graph_keep(*s)) return true;
   BatchRounds* B = s->m->batch.get();
-  if (!B) return make_room(s, bytes, nullptr);
-  std::lock_guard<std::mutex> lock(B->mu);
-  return make_room(s, bytes, B);
+  std::unique_lock<std::mutex> lock;
+  if (B) lock = std::unique_lock<std::mutex>(B->mu);
+  const size_t room = active_graph_keep(*s);
+  if (make_room(s, bytes, room, B)) return true;
+  s->graph_retry = retry_round(*s, bytes, room, B);
+  return false;
 }
 
 void drop_round_graphs(flyx_bmodel* m, uint32_t kinds) {
@@ -712,7 +744,7 @@ BatchGraphs::iterator drop_batch_graph(BatchRounds& B, BatchGraphs::iterator it,
 
 bool make_batch_room(BatchRounds& B, flyx_seq* const* seqs, int n, size_t share) {
   for (int i = 0; i < n; ++i)
-    if (!make_room(seqs[i], share, &B)) return false;
+    if (!make_room(seqs[i], share, active_graph_keep(*seqs[i]), &B)) return false;
   return true;
 }
 

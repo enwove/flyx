@@ -13,6 +13,10 @@
 //     runs (an 8 GB card's plain decode keeps it resident);
 //   - a drafter's parts the rounds of a layout do not read (draft share 0) leave the device for the CPU layers' ring
 //     before a layer does;
+//   - a move between the decode layouts prepared for a drafter's rounds and the others' pays for laying out the MLPs
+//     it puts on the CPU (UnifiedPlanner::prepare_decode_layouts with the CPU's MLP fits);
+//   - the sessions decoding together weighed on layouts solved for them (UnifiedPlanner::weigh_decode_layouts): both
+//     layouts rated for the sessions measured, a loss kept until it pays the move or one session decodes alone;
 //   - a prompt shorter than the first wide shape prefills on the decode layout, streaming in a pass wider than a round
 //     the dense layers the decode reads in place, and reading them in place in a pass of a round's rows; either gives
 //     up the layers its arena needs to leave the decode's slots in place;
@@ -45,6 +49,7 @@
 #include "flyx/backend_types.h"
 #include "models/common/model_tree_builder.h"
 #include "tests/common/check.h"
+#include "tests/common/layer_workspaces.h"
 
 using namespace flyx;
 using namespace flyx::plan;
@@ -55,7 +60,6 @@ using interfaces::ModuleKind;
 using interfaces::ModuleNode;
 using interfaces::ObjectKind;
 using interfaces::ResourceManifest;
-using interfaces::WorkspaceOp;
 namespace op_sizing = interfaces::op_sizing;
 
 namespace {
@@ -189,27 +193,47 @@ void test_prices_follow_formulas() {
   }
 }
 
-// The decode dense ring's round: with no copy the serial sum, bit for bit; a copy starts with the carried piece before
-// its own (the first with the round), runs beside what follows, and stalls its piece by what it outlasts them.
+// The decode dense ring's round: with no copy the serial sum, bit for bit; a slot's copies follow its reads, the link
+// takes them in turn beside what runs, and a piece stalls by what is left of the copies up to its own.
 void test_ring_round() {
   std::vector<DenseRingPiece> plain;
   for (double v : {0.1, 0.30000000000000004, 1e-17, 2.5, 0.7}) plain.push_back({v});
   double sum = 0.0;
   for (const DenseRingPiece& p : plain) sum += p.serial_ms;
-  check(dense_ring_round_ms(plain) == sum, "no copy: the round is the serial sum, bit for bit");
-  // 1 ms of other work, A (0.5 ms, landed by a 3 ms copy), 2 ms, B (0.25 ms, a 4 ms copy), 1 ms: A's copy runs
-  // beside the first 1 ms and stalls A by 2; B's starts with A and runs beside A and the 2 ms, stalling B by 1.5.
-  const std::vector<DenseRingPiece> two = {{1.0}, {0.5, 3.0}, {2.0}, {0.25, 4.0}, {1.0}};
-  check(near(dense_ring_round_ms(two), 1.0 + 2.0 + 0.5 + 2.0 + 1.5 + 0.25 + 1.0),
-        "a copy runs beside what runs from the start of the carried piece before it");
+  check(dense_ring_round(plain).ms == sum && dense_ring_round(plain).cuts == 0,
+        "no copy: the round is the serial sum, bit for bit, in one launch");
+  // Two layers of a 0.5 ms lead (a 3 ms copy) and a 2 ms rest (4 ms), 1 ms of other work before each.  A's lead lands
+  // 2 ms after the first work, its rest 3.5 ms after the lead ran; B's lead is copied from A's rest on and lands just
+  // as B starts, B's rest from the work between them on, 3.5 ms short.
+  const std::vector<DenseRingPiece> two = {{1.0}, {0.5, 3.0, 0}, {2.0, 4.0, 1}, {1.0}, {0.5, 3.0, 0}, {2.0, 4.0, 1}};
+  const double work = 1.0 + 0.5 + 2.0 + 1.0 + 0.5 + 2.0;
+  check(near(dense_ring_round(two).ms, work + 2.0 + 3.5 + 0.0 + 3.5), "a slot is filled again once its part is read");
+  check(dense_ring_round(two).cuts == 5, "a launch for each part, and one where a slot is free for a later part");
   std::vector<DenseRingPiece> held = two;
-  held[2].holds_link = true;
-  check(near(dense_ring_round_ms(held), 1.0 + 2.0 + 0.5 + 2.0 + 3.5 + 0.25 + 1.0),
+  held[3].holds_link = true;
+  check(near(dense_ring_round(held).ms, work + 2.0 + 3.5 + 1.0 + 3.5),
         "no copy advances beside a piece reading in place over the link");
-  // Two slots: the third copy waits for the second piece to start, however long the first runs.
-  const std::vector<DenseRingPiece> chain = {{5.0, 1.0}, {0.5, 1.0}, {0.5, 4.0}};
-  check(near(dense_ring_round_ms(chain), 1.0 + 5.0 + 0.5 + 3.5 + 0.5),
-        "a copy starts as the carried piece before it does, not earlier");
+  // An MLP on the CPU between two leads: the copy runs beside it, and the launch after it is the next lead's.
+  const std::vector<DenseRingPiece> cpu = {{1.0}, {0.5, 1.0, 0}, {3.0, -1.0, 1, false, true}, {0.5, 2.0, 0}, {1.0}};
+  check(near(dense_ring_round(cpu).ms, 1.0 + 0.5 + 3.0 + 0.5 + 1.0) && dense_ring_round(cpu).cuts == 2,
+        "a copy runs beside an MLP on the CPU, which is no launch");
+}
+
+// A layer's lead and rest take a slot each; layers of one part take the slots in turn, each the room of its largest.
+void test_ring_slots() {
+  const auto is = [](const RingSlots::Parts& p, uint64_t lead, uint64_t rest) {
+    return p.bytes[0] == lead && p.bytes[1] == rest;
+  };
+  RingSlots cut;
+  check(is(cut.take(1000, 300), 300, 700) && is(cut.take(900, 400), 400, 500) && cut.bytes() == 512 + 768,
+        "layers cut in two: a slot for the largest lead, one for the largest rest");
+  RingSlots whole;
+  check(is(whole.take(1000, 0), 1000, 0) && whole.bytes() == 1024, "one layer of one part: the room of that layer");
+  check(is(whole.take(500, 0), 0, 500) && is(whole.take(700, 0), 700, 0) && whole.bytes() == 1024 + 512,
+        "layers of one part take the slots in turn");
+  check(is(whole.take(1000, 300), 300, 700) && is(whole.take(600, 0), 600, 0) && is(whole.take(0, 0), 0, 0) &&
+            is(whole.take(600, 0), 0, 600),
+        "a layer of one part goes where the one before it does not end");
 }
 
 DenseChoice choose_one(const HardwareSpeeds& sp, int R, int n = 8, bool bit_exact = true, bool streaming = true,
@@ -294,14 +318,20 @@ double ring_round_of(const DenseChoice& c, const std::vector<DenseOffloadObject>
                      double tail) {
   const DenseRates r = DenseRates::of(sp);
   std::vector<DenseRingPiece> pieces;
+  RingSlots slots;
   for (size_t i = 0; i < objects.size(); ++i) {
-    const DensePathPrice p = price_dense_paths(objects[i], 1, sp, r);
-    if (c.path[i] == DensePath::streamed) pieces.push_back({p.gpu_ms, p.streamed_copy_ms()});
-    else if (c.path[i] == DensePath::cpu) pieces.push_back({p.cpu_ms, p.rest_dma_ms});
-    else pieces.push_back({p.host_read_ms, -1.0, true});
+    const DenseOffloadObject& o = objects[i];
+    const DensePathPrice p = price_dense_paths(o, 1, sp, r);
+    if (c.path[i] == DensePath::streamed)
+      add_ring_layer(&pieces, slots.take(o.bytes, o.lead_bytes), p.streamed_copy_ms(), p.gpu_ms, 0.0, false);
+    else if (c.path[i] == DensePath::cpu)
+      add_ring_layer(&pieces, slots.take(o.bytes - o.cpu.mlp_bytes, o.lead_bytes), p.rest_dma_ms, p.cpu_ms,
+                     p.cpu_mlp_ms, false);
+    else
+      pieces.push_back({.serial_ms = p.host_read_ms, .holds_link = true});
   }
   pieces.push_back({tail});
-  return dense_ring_round_ms(pieces);
+  return dense_ring_round(pieces).ms;
 }
 
 void test_cpu_rests_ride_the_ring() {
@@ -419,24 +449,10 @@ struct DenseModel {
 
 ModuleNode build_dense_tree(const DenseModel& dm) {
   models::common::ModelTreeBuilder tb;
-  const int H = dm.hidden, F = dm.inter;
-  op_sizing::GenericWorkspaceDims ws{};
-  ws.hidden = H;
-  ws.k_max = F;
-  ws.proj = 2 * F;
-  ws.act = F;
-  ws.q = dm.n_heads * dm.head_dim;
-  ws.n_heads = dm.n_heads;
-  ws.head_dim = dm.head_dim;
-  ws.q8_parts = true;
-  ws.has_global_attn = true;
-  auto layer_ws = [ws](int rows, bool prefill) -> std::vector<WorkspaceOp> {
-    const uint64_t b = op_sizing::generic_workspace_bytes(rows, ws, prefill);
-    return {{"layer workspace", b, {{"layer workspace", b}}}};
-  };
+  const int H = dm.hidden;
   ModuleNode root = tb.make_node("dense30b", ModuleKind::model);
   root.dims.hidden = H;
-  root.children.push_back(tb.make_embed(H, dm.vocab, dm.embed_bytes, FLYX_DT_GGML_Q4_K, nullptr));
+  root.children.push_back(tb.make_embed(H, dm.vocab, dm.embed_bytes));
   ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
   body.dims.hidden = H;
   const uint64_t mlp = dm.layer_bytes * dm.mlp_num / dm.mlp_den, attn = dm.layer_bytes - mlp;
@@ -446,26 +462,20 @@ ModuleNode build_dense_tree(const DenseModel& dm) {
     layer.dims.hidden = H;
     ModuleNode a = tb.make_node(lp + ".attn", ModuleKind::attention, p);
     a.dims.hidden = H;
-    a.dims.n_heads = dm.n_heads;
-    a.dims.n_kv = dm.n_kv;
-    a.dims.head_dim = dm.head_dim;
     KvCache kv{};
     kv.n_kv = dm.n_kv;
     kv.head_dim = dm.head_dim;
     models::common::ModelTreeBuilder::add_kv_states(a, kv, /*attach_rebuildable_draft_2bit=*/false);
-    models::common::ModelTreeBuilder::add_dense_weights(a, lp + " attn", attn, FLYX_DT_GGML_Q4_K);
-    a.scratch_fn = layer_ws;
+    models::common::ModelTreeBuilder::add_dense_weights(a, lp + " attn", attn);
     ModuleNode f = tb.make_node(lp + ".mlp", ModuleKind::mlp, p);
     f.dims.hidden = H;
-    f.dims.inter = F;
-    models::common::ModelTreeBuilder::add_dense_weights(f, lp + " mlp", mlp, FLYX_DT_GGML_Q4_K);
-    f.scratch_fn = layer_ws;
+    models::common::ModelTreeBuilder::add_dense_weights(f, lp + " mlp", mlp);
     layer.children.push_back(std::move(a));
     layer.children.push_back(std::move(f));
     body.children.push_back(std::move(layer));
   }
   root.children.push_back(std::move(body));
-  root.children.push_back(tb.make_head(H, dm.vocab, dm.head_bytes, /*tied=*/false, true, FLYX_DT_GGML_Q6_K));
+  root.children.push_back(tb.make_head(H, dm.vocab, dm.head_bytes, /*tied=*/false));
   return root;
 }
 
@@ -475,9 +485,12 @@ struct DenseRig {
   PlanRequest req;
   DenseRig(const DenseModel& dm, const HardwareSpeeds& speeds) : tree(build_dense_tree(dm)), hw(speeds) {
     req.speeds = &hw;
-    req.build_manifest = [this](const ManifestRequest& mr) {
-      interfaces::ManifestGenOptions opts;
-      return models::common::generate_tree_manifest(tree, mr, opts).manifest;
+    // The MLP's rows (gate, up, their product), the attention's and the 8-bit split sums.
+    const uint64_t row = 4 * (3 * uint64_t(dm.inter) + 3 * uint64_t(dm.n_heads) * dm.head_dim);
+    req.build_manifest = [this, row](const ManifestRequest& mr) {
+      ResourceManifest m = models::common::generate_tree_manifest(tree, mr, {}).manifest;
+      test::state_layer_workspaces(&m, 24 * kMiB, row);
+      return m;
     };
     req.estimate_step_work = [](const ResourceManifest& m, int s, int rows, int64_t ctx) {
       StepWorkEstimate w = estimate_manifest_step_work(m, s, ctx);
@@ -623,14 +636,15 @@ void test_measured_dense_rate() {
   check(count_path(c, DensePath::streamed) == 8, "a slow in-place read holds the link: every layer streams");
   check(c.round_ms >= link_ms * (1.0 - 1e-9) && c.round_ms < 0.6 * c.host_read_round_ms,
         "the streamed round is the copies' link time, about half the in-place reads'");
-  // The decode layout: unmeasured, an even link reads the overflow layers in place; measured, they stream, and the
+  // The decode layout: unmeasured, an even link reads most overflow layers in place; measured, they stream, and the
   // layout that reads them in place is priced at the same rate (else it would look twice as fast as it runs).
   DenseModel dm;
   DenseRig even(dm, machine(26.0, 26.0, 40.0, 200.0, false));
   even.budgets(7 * kGiB, 13 * kGiB, 30 * kGiB);
   even.req.state.decode_streamed_weights = true;
   const UnifiedPlan e = even.solve();
-  check(e.ok && census(e).streamed == 0, "unmeasured even link: overflow layers are read in place");
+  const Census ce = census(e);
+  check(e.ok && ce.host_read > 4 * ce.streamed, "unmeasured even link: most overflow layers are read in place");
   HardwareSpeeds measured = machine(26.0, 26.0, 40.0, 200.0, false);
   measured.dense_host_read_bytes_per_ms = 13.0e6;
   DenseRig rig(dm, measured);
@@ -750,8 +764,8 @@ void check_30b_layout(const UnifiedPlan& p, uint64_t device, uint64_t pinned, ui
   if (mlp_bytes > 0)
     for (int l = 0; l < 52; ++l) fits.push_back({l, mlp_bytes, 0.0, 6656, true, true});
   const uint64_t ring = decode_ring_bytes(*p.manifest, p.walk_plan, fits);
-  std::printf("%s: resident %d host_read %d streamed %d cpu %d pageable %d | arena %.0f MiB, ring 2 x %.0f MiB, held "
-              "%.2f GiB (ring %.0f MiB of it), pinned peak %.2f GiB, %.2f ms a round\n",
+  std::printf("%s: resident %d host_read %d streamed %d cpu %d pageable %d | arena %.0f MiB, largest in the ring "
+              "%.0f MiB, held %.2f GiB (ring %.0f MiB of it), pinned peak %.2f GiB, %.2f ms a round\n",
               what.c_str(), c.resident, c.host_read, c.streamed, c.cpu, c.pageable,
               double(p.walk_result.stream_arena_bytes) / double(kMiB), double(largest) / double(kMiB),
               double(p.held_peak_bytes) / double(kGiB), double(ring) / double(kMiB),
@@ -763,11 +777,9 @@ void check_30b_layout(const UnifiedPlan& p, uint64_t device, uint64_t pinned, ui
   check(walk_device_need(p.walk_result) <= device && p.walk_result.held_peak_bytes == p.held_peak_bytes,
         what + ": the walk the engine admits a context with says the same device need");
   if (largest > 0) {
-    // The backend's ring: 2 slots of 256-byte strides of the largest streamed layer or CPU layer's rest, the decode
-    // plan's span of the pool.
-    const uint64_t slots = 2 * ((largest + 255) / 256 * 256);
-    check(ring == slots && p.held_peak_bytes >= ring,
-          what + ": the decode dense ring's two slots of the largest object it carries are in the device peak (" +
+    // The backend's ring, the decode plan's span of the pool: the room of one layer cut in two, of two of one part.
+    check(ring >= largest && ring <= 2 * ((largest + 255) / 256 * 256) && p.held_peak_bytes >= ring,
+          what + ": the decode dense ring's slots are in the device peak (" +
               std::to_string(ring >> 20) + " MiB)");
   } else {
     check(ring == 0, what + ": no streamed layer nor CPU layer, no ring");
@@ -857,18 +869,18 @@ void test_head_resident_beside_cpu_layers() {
   }
 }
 
-// Muse-30B Q4_K with a block drafter on a 16 GB card, in the layout of rounds that do not draft (draft share 0, the
-// context step waiting for kept taps): the drafter's parts are worth little there, so where the placement filled the
-// room left beside the layers with its context part and the CPU layers' ring then needs room, that part leaves the
-// device before a layer does.  Over a sweep of budgets, a layout holding a drafter part never leaves out a layer that
-// the part's room, with what lies unused, would hold.
-void test_unread_drafter_weights_give_the_ring_room() {
-  DenseModel muse = shape30b(260 * kMiB);
-  const uint64_t mlp_bytes = muse.layer_bytes * muse.mlp_num / muse.mlp_den;
-  const double mlp_flops = 6.0 * double(muse.hidden) * double(muse.inter);
+// A 16 GB card's machine beside a CPU that reads Q4_K in place at 71.8 GB/s, bit exact.
+HardwareSpeeds muse_drafter_machine() {
   HardwareSpeeds sp = machine(21.8, 20.7, 71.8, 1395.0, /*bit_exact=*/true);
   sp.dense_host_read_bytes_per_ms = 19.7e6;
-  DenseRig rig(muse, sp);
+  return sp;
+}
+
+// Muse-30B Q4_K (`muse`, rig's model) beside a block drafter: a context part of 157 MiB, its step waiting for kept taps
+// read once in 64 rows, and four draft parts of 273 MiB; every layer's MLP may run on the CPU.
+void add_muse_drafter(DenseRig& rig, const DenseModel& muse) {
+  const uint64_t mlp_bytes = muse.layer_bytes * muse.mlp_num / muse.mlp_den;
+  const double mlp_flops = 6.0 * double(muse.hidden) * double(muse.inter);
   models::common::ModelTreeBuilder tb;
   ModuleNode drafter = tb.make_node("drafter", ModuleKind::drafter);
   drafter.dims.hidden = muse.hidden;
@@ -889,11 +901,22 @@ void test_unread_drafter_weights_give_the_ring_room() {
   rig.req.state.decode_streamed_weights = true;
   rig.req.work.allow_host_compute = true;
   rig.req.work.speculation = true;
-  rig.req.work.draft_share = 0.0;
   rig.req.work.draft_steps = 1;
   rig.req.work.context_read_rows = 64;
   for (int l = 0; l < muse.layers; ++l)
     rig.req.dense_cpu_fits.push_back({l, mlp_bytes, mlp_flops, muse.hidden, true, true});
+}
+
+// Muse-30B Q4_K with a block drafter on a 16 GB card, in the layout of rounds that do not draft (draft share 0, the
+// context step waiting for kept taps): the drafter's parts are worth little there, so where the placement filled the
+// room left beside the layers with its context part and the CPU layers' ring then needs room, that part leaves the
+// device before a layer does.  Over a sweep of budgets, a layout holding a drafter part never leaves out a layer that
+// the part's room, with what lies unused, would hold.
+void test_unread_drafter_weights_give_the_ring_room() {
+  const DenseModel muse = shape30b(260 * kMiB);
+  DenseRig rig(muse, muse_drafter_machine());
+  add_muse_drafter(rig, muse);
+  rig.req.work.draft_share = 0.0;
 
   int cpu_layouts = 0, part_held = 0;
   for (uint64_t device = 12800 * kMiB; device <= 13600 * kMiB; device += 16 * kMiB) {
@@ -917,6 +940,116 @@ void test_unread_drafter_weights_give_the_ring_room() {
   check(cpu_layouts > 0 && part_held > 0, "Muse-30B + drafter, draft share 0: the sweep meets CPU layers and a held "
                                           "drafter part (" + std::to_string(cpu_layouts) + ", " +
                                           std::to_string(part_held) + " budgets)");
+}
+
+// The rounds decoded on the same load: plain decoding, a chain of 7 drafts giving `chain` tokens, and lookups.
+LayoutRounds muse_drafter_rounds(const DenseRig& rig, const std::vector<int>& lookups, double chain) {
+  LayoutRounds rounds;
+  rounds.plans.resize(2);
+  rounds.plans[1] = {.width = 7, .drafter = 0, .tokens = chain};
+  rounds.lookup_widths = lookups;
+  rounds.context_read_rows = rig.req.work.context_read_rows;
+  rounds.estimate = rig.req.estimate_step_work;
+  rounds.speeds = &rig.hw;
+  rounds.dense_cpu = &rig.req.dense_cpu_fits;
+  return rounds;
+}
+std::vector<PreparedLayout> muse_drafter_layouts(const DenseRig& rig, const Workload& workload,
+                                                 const LayoutRounds& rounds) {
+  PlanRequest req = rig.req;
+  class_round(workload, ReplyClass::drafted).stamp(&req);
+  UnifiedPlanner planner;
+  UnifiedPlan decode = planner.solve_decode_layout(req, req.work.post_ctx());
+  return planner.prepare_decode_layouts(req, req.work.post_ctx(), std::move(decode), workload, rounds, 64, nullptr);
+}
+
+// UnifiedPlanner::prepare_decode_layouts on the same load, its replies' rounds those of plan::workload_prior (7 drafts
+// drafted, a plain one, a lookup of 15), where its layouts run different layers' MLPs on the CPU: a move between them
+// is priced with the MLPs it puts on the CPU laid out for the CPU's kernel (plan::layout_move_ms with the fits
+// LayoutRounds::dense_cpu names, here at 2 GB/s), which a price without the fits leaves out.
+void test_prepared_layouts_lay_out_cpu_mlps() {
+  const DenseModel muse = shape30b(260 * kMiB);
+  HardwareSpeeds sp = muse_drafter_machine();
+  sp.dense_cpu_repack_bytes_per_ms = 2.0e6;
+  DenseRig rig(muse, sp);
+  add_muse_drafter(rig, muse);
+  const std::vector<int> lookups = {3, 7, 15};
+  const Workload workload = workload_prior(/*drafts=*/true, 7, lookups, /*first_output_weight=*/0.0);
+  const LayoutRounds rounds = muse_drafter_rounds(rig, lookups, 3.0);
+  const std::vector<DenseCpuFit> no_fits;
+  int moves = 0, laid_out = 0;
+  bool as_priced = true;
+  for (uint64_t device = 12800 * kMiB; device <= 13600 * kMiB; device += 16 * kMiB) {
+    rig.budgets(device, 14 * kGiB, 30 * kGiB);
+    const std::vector<PreparedLayout> layouts = muse_drafter_layouts(rig, workload, rounds);
+    for (size_t from = 0; from < layouts.size(); ++from)
+      for (size_t to = 0; to < layouts.size(); ++to) {
+        if (to == from) continue;
+        const double with = layout_move_ms(layouts[from].plan, layouts[to].plan, rig.hw, rig.req.dense_cpu_fits);
+        as_priced = as_priced && layouts[from].move_ms[to] == with;
+        ++moves;
+        laid_out += with != layout_move_ms(layouts[from].plan, layouts[to].plan, rig.hw, no_fits);
+      }
+  }
+  std::printf("Muse-30B + drafter, prepared layouts from 12.5 to 13.3 GiB: %d moves, %d laying out MLPs for the CPU\n",
+              moves, laid_out);
+  check(as_priced && laid_out > 0,
+        "Muse-30B + drafter, prepared layouts: each move priced with the MLPs it lays out for the CPU");
+}
+
+// The layout plain rounds are fastest in, on the same load: it runs the MLPs of the layers left off the device on the
+// CPU, whose rows the lookups' layout reads over the link instead.  At every budget no prepared layout runs a plain
+// round faster than plain decoding's own, where it has one; and decoding whose drafter gives a round little starts as
+// fast as in the layout of a load without one (within 1%: a drafter's context part is read once in 64 rows), where one
+// whose drafter gives much starts with the drafter's weights held.
+void test_plain_rounds_have_their_layout() {
+  const DenseModel muse = shape30b(260 * kMiB);
+  DenseRig rig(muse, muse_drafter_machine());
+  add_muse_drafter(rig, muse);
+  const std::vector<int> lookups = {3, 7, 15};
+  const Workload workload = workload_prior(/*drafts=*/true, 7, lookups, /*first_output_weight=*/0.0);
+  const LayoutRounds poor = muse_drafter_rounds(rig, lookups, 1.2), rich = muse_drafter_rounds(rig, lookups, 7.0);
+  int budgets = 0, own_layout = 0, cpu_apart = 0, starts_plain = 0, starts_drafted = 0;
+  double best_gain = 0.0;
+  for (uint64_t device = 12800 * kMiB; device <= 13600 * kMiB; device += 16 * kMiB) {
+    rig.budgets(device, 14 * kGiB, 30 * kGiB);
+    const std::string what = "Muse-30B + drafter, plain rounds on " + std::to_string(device >> 20) + " MiB";
+    const std::vector<PreparedLayout> layouts = muse_drafter_layouts(rig, workload, poor);
+    if (layouts.empty() || !layouts[0].plan.ok) continue;
+    ++budgets;
+    const PreparedLayout *plain = nullptr, *lookup = nullptr;
+    for (const PreparedLayout& l : layouts) {
+      if (l.round.cls == ReplyClass::plain) plain = &l;
+      if (l.round.cls == ReplyClass::lookup) lookup = &l;
+    }
+    double least = std::numeric_limits<double>::infinity();
+    for (const PreparedLayout& l : layouts) least = std::min(least, l.prices.ms[0]);
+    if (plain) {
+      ++own_layout;
+      check(plain->prices.ms[0] <= least * 1.001, what + ": fastest in their own layout");
+      best_gain = std::max(best_gain, layouts[0].prices.ms[0] / plain->prices.ms[0]);
+    }
+    cpu_apart += plain && lookup && census(plain->plan).cpu > census(lookup->plan).cpu;
+
+    const int start = start_layout(layouts, poor).entered;
+    starts_plain += layouts[size_t(start)].round.cls == ReplyClass::plain;
+    PlanRequest alone = rig.req;
+    alone.work.speculation = false;
+    class_round(workload_prior(false, 0, {}, 0.0), ReplyClass::plain).stamp(&alone);
+    UnifiedPlanner planner;
+    const UnifiedPlan never = planner.solve_decode_layout(alone, alone.work.post_ctx());
+    const double drafting = prepared_rates(layouts, poor, {})[size_t(start)];
+    const LayoutRoundPrices prices = price_layout_rounds(poor, never, *never.manifest, 64, never.expert_cache_layers);
+    check(never.ok && drafting >= (1.0 / prices.ms[0]) * 0.99,
+          what + ": decoding starts no slower than without a drafter (" + std::to_string(1000.0 * drafting) +
+              " tokens/s, " + std::to_string(1000.0 / prices.ms[0]) + ")");
+    starts_drafted += layouts[size_t(start_layout(layouts, rich).entered)].round.cls == ReplyClass::drafted;
+  }
+  std::printf("Muse-30B + drafter: %d budgets, plain rounds' own layout at %d (up to %.2fx the drafted one's speed), "
+              "more MLPs on the CPU than the lookups' at %d; decoding starts in it at %d, in the drafted one at %d\n",
+              budgets, own_layout, best_gain, cpu_apart, starts_plain, starts_drafted);
+  check(own_layout > 0 && cpu_apart > 0 && starts_plain > 0 && starts_drafted > 0,
+        "Muse-30B + drafter: plain rounds have a layout of their own, and decoding starts by what a draft gives");
 }
 
 // A prompt shorter than the first wide shape prefills on the decode layout.  A pass wider than a round streams the
@@ -1071,6 +1204,52 @@ void test_short_prompt_arena_in_bound_pool() {
   check(laid_plans_repack > 0, "a plan made for the pool a fresh layout lays would move slots of the pool as bound");
 }
 
+// A short prompt's stream arena that is a little too large for the room above the decode's pool: the layers next to that
+// room make up what is missing, so no more of them leave than hold it (or than the pass's own workspace needs gone),
+// however much more the arena would take at the pool's bottom, below the head.
+void test_short_prompt_arena_takes_nearest_room() {
+  DenseModel muse = shape30b(260 * kMiB);
+  const uint64_t mlp_bytes = muse.layer_bytes * muse.mlp_num / muse.mlp_den;
+  HardwareSpeeds sp = machine(26.1, 24.8, 72.0, 1760.0, /*bit_exact=*/true);
+  sp.dense_host_read_bytes_per_ms = 14.6e6;
+  for (int step = 0; step < 8; ++step) {
+    DenseRig rig(muse, sp);
+    rig.budgets(9 * kGiB + uint64_t(step) * muse.layer_bytes / 8, 14 * kGiB, 30 * kGiB);
+    rig.req.state.decode_streamed_weights = true;
+    const UnifiedPlan home = rig.solve();
+    check(home.ok, "the decode layout solves: " + home.error);
+    if (!home.ok) return;
+    PlanRequest pf = rig.req;
+    pf.work.rows = 48;
+    pf.work.pos_begin = 0;
+    pf.work.is_decode_round = false;
+    const UnifiedPlan p = UnifiedPlanner().plan(pf);
+    const std::string what = "48-row prompt, " + std::to_string(step) + "/8 of a layer more memory";
+    check(p.ok && p.manifest, what + ": a prefill plan: " + p.error);
+    if (!p.ok || !p.manifest) continue;
+    uint64_t resident_bytes[2] = {0, 0};
+    int layers[2] = {0, 0};
+    for (const bool pass : {false, true}) {
+      const UnifiedPlan& plan = pass ? p : home;
+      for (const auto& o : plan.manifest->objects) {
+        if (plan.walk_plan.keep[size_t(o.id)] != Keep::resident || !is_weight_object_kind(o.kind)) continue;
+        resident_bytes[pass] += o.bytes;
+        layers[pass] += o.kind == ObjectKind::dense_weights;
+      }
+    }
+    const uint64_t need = walk_device_need(p.walk_result), budget = rig.req.state.budgets.device_bytes;
+    const uint64_t arena = p.walk_result.stream_arena_bytes;
+    // What the pass has for its arena and the weights together.
+    const uint64_t room = resident_bytes[1] + arena + (budget - std::min(budget, need));
+    const uint64_t missing = resident_bytes[0] + arena - std::min(resident_bytes[0] + arena, room);
+    const int fewest = int((missing + muse.layer_bytes - 1) / muse.layer_bytes);
+    std::printf("%s: %d dense layers of the decode's %d stay, arena %.0f MiB, %.0f MiB missing\n", what.c_str(),
+                layers[1], layers[0], double(arena) / double(kMiB), double(missing) / double(kMiB));
+    check(need <= budget && layers[0] - layers[1] == fewest,
+          what + ": " + std::to_string(layers[0] - layers[1]) + " layers leave, " + std::to_string(fewest) + " needed");
+  }
+}
+
 // A large-vocabulary dense model on a tight pinned budget: the embed and head (936 MiB each) and every dense layer
 // read in place cannot all be pinned.  The layout moves dense layers to pageable (streamed) until what stays pinned
 // fits, or refuses with a reason: it never hands the bind a host_read object it must promote past the budget.
@@ -1189,6 +1368,131 @@ void test_multi_session_keeps_batched_host_read() {
   const Census c2_pg = census(p2_pg);
   check(p2_pg.ok && c2_pg.streamed > 0 && c2_pg.pageable > 0,
         "planner multi-session: 8G+16G pageable overflow at S=2 still streams cleanly");
+}
+// The sessions decoding together weighed on layouts the planner solves (UnifiedPlanner::weigh_decode_layouts): plain
+// decoding on the machine above, where one session's layout streams and two sessions' keeps batched host_read.
+void test_sessions_weighing() {
+  constexpr double kSolveMs = 1000.0;  // so long that a few tokens' loss does not pay for a move
+  DenseModel dm;
+  DenseRig rig(dm, machine(26.0, 13.0, 1.0, 1.0, false));
+  rig.budgets(7 * kGiB, 13 * kGiB, 30 * kGiB);
+  rig.req.state.decode_streamed_weights = true;
+  LayoutRounds rounds;
+  rounds.plans.resize(1);
+  rounds.estimate = rig.req.estimate_step_work;
+  rounds.speeds = &rig.hw;
+  const int64_t post_ctx = rig.req.work.post_ctx();
+
+  // The weighing written out on another planner's solves.
+  const Workload one = workload_prior(/*drafts=*/false, 0, {}, /*first_output_weight=*/0.0);
+  DecodeLayoutRound round = class_round(one, ReplyClass::plain);
+  PlanRequest alone = rig.req, pair = rig.req;
+  round.stamp(&alone);
+  round.sessions = 2;
+  round.stamp(&pair);
+  UnifiedPlanner solver;
+  const UnifiedPlan from = solver.solve_decode_layout(alone, post_ctx), to = solver.solve_decode_layout(pair, post_ctx);
+  check(from.ok && to.ok && from.manifest && to.manifest, "sessions weighing: the layouts for one and for two solve");
+  if (!from.ok || !to.ok || !from.manifest || !to.manifest) return;
+  const auto plain = [](double tokens) {
+    return DecodedMix{.tokens = tokens, .round_tokens = tokens, .rounds = {tokens}};
+  };
+  const LayoutRoundPrices from_prices = price_layout_rounds(rounds, from, *from.manifest, kLayoutPriceContext, {}, 2);
+  const LayoutRoundPrices to_prices = price_layout_rounds(rounds, to, *to.manifest, kLayoutPriceContext, {}, 2);
+  const double rate = layout_rate(rounds, from_prices, plain(1.0), 2);
+  const double other = layout_rate(rounds, to_prices, plain(1.0), 2);
+  const double move_ms = layout_move_ms(from, to, rig.hw, {}) + kSolveMs;
+  check(other > rate, "sessions weighing: two sessions decode faster in the layout solved for two");
+  if (!(other > rate)) return;
+  const double token_ms = 1.0 / rate - 1.0 / other;
+  const double few = std::ceil(0.3 * move_ms / token_ms), enough = std::ceil(1.1 * move_ms / token_ms);
+
+  UnifiedPlanner planner;
+  planner.start_workload(/*drafts=*/false, 0, {}, /*first_output_weight=*/0.0);
+  PlanRequest load = rig.req;
+  planner.decode_round().stamp(&load);
+  UnifiedPlan entered;
+  const LayoutsTaken start = planner.prepare_load_layouts(load, post_ctx, planner.solve_decode_layout(load, post_ctx),
+                                                          kSolveMs, rounds, &entered);
+  check(start.layouts.size() == 1 && start.rates.empty() && entered.ok && entered.layout_hash == from.layout_hash,
+        "sessions weighing: a load decodes in one session's layout");
+  int requests = 0;
+  bool refused = false;
+  double now = 0.0;
+  bool shown = true;  // the reply's first output, which weighs 10
+  double stretch_ms = 100.0;
+  // `tokens` decoded by plain rounds, `sessions` sessions together for four times as long as the last ones, so that
+  // they are the count measured, then a weighing with none ahead.
+  const auto weigh = [&](int sessions, double tokens) {
+    requests = 0;
+    planner.sessions_decoding(now, sessions);
+    planner.sessions_decoding(now += (stretch_ms *= 4.0), 0);
+    if (tokens > 0.0) planner.round_read(plain(tokens), 0, true);
+    return planner.weigh_decode_layouts({.budget = 0,
+                                         .request =
+                                             [&] {
+                                               ++requests;
+                                               PlanRequest r = rig.req;
+                                               planner.decode_round().stamp(&r);
+                                               if (refused) r.build_manifest = {};  // no solve without one
+                                               return r;
+                                             },
+                                         .rounds = [&] { return rounds; },
+                                         .prices_at = kLayoutPriceContext,
+                                         .cache_layers = {},
+                                         .objective = {.first_output_weight = 10.0},
+                                         .first_output_shown = shown,
+                                         .given = 1});
+  };
+  const auto lost = [&](const DecodeHomeChoice& c, double tokens) {
+    return c.sessions && c.sessions->timing == MoveTiming::stay && !c.moved() &&
+           near(c.sessions->lost_ms, tokens * token_ms, 1e-9);
+  };
+  const DecodeHomeChoice first = weigh(2, few);
+  check(requests == 1 && first.weighing.together == 2 && lost(first, few) && first.sessions->from == 1 &&
+            first.sessions->to == 2 && near(first.sessions->rate, rate) && near(first.sessions->other, other) &&
+            first.sessions->move_ms == move_ms && !first.taken && !first.drafters,
+        "sessions weighing: two together, both layouts solved and rated for two, the loss short of the move");
+  refused = true;
+  const DecodeHomeChoice none = weigh(2, few);
+  check(requests == 1 && none.weighed() && !none.sessions && !none.moved(),
+        "sessions weighing: refused solves weigh nothing");
+  refused = false;
+  check(lost(weigh(2, few), 2.0 * few), "  and leave the loss as it was: the next weighing adds to it");
+  const DecodeHomeChoice lone = weigh(1, few);
+  check(requests == 0 && !lone.sessions && lost(weigh(2, few), few),
+        "sessions weighing: one session, the workload's, forgets the loss");
+  check(planner.workload().sessions == 1 && planner.decode_round().sessions == 1,
+        "sessions weighing: the layouts are one session's until the move");
+
+  shown = false;
+  for (const double more : {enough, 0.0}) {  // asked again, the same: the loss is entered by neither
+    const DecodeHomeChoice waits = weigh(2, more);
+    check(waits.once_shown && !waits.moved() && !waits.taken && waits.sessions &&
+              waits.sessions->timing == MoveTiming::once_shown && planner.workload().sessions == 1 &&
+              near(waits.sessions->lost_ms, (few + enough) * token_ms, 1e-9),
+          "sessions weighing: before the reply's first output the move waits for it, its loss as it was");
+  }
+  shown = true;
+  // Nothing decoded since: what the waiting weighing measured, the loss before it and the sessions counted.
+  const DecodeHomeChoice move = weigh(2, 0.0);
+  check(whole_mix(move.weighing.mix).tokens == enough && move.moved() && move.sessions &&
+            move.sessions->timing == MoveTiming::now && move.sessions->lost_ms == move_ms && move.taken &&
+            move.taken->layouts.size() == 1 && move.taken->layouts[0].round.sessions == 2 && !move.drafters,
+        "sessions weighing: the loss pays, the layouts prepared again for two");
+  Workload two = one;
+  two.sessions = 2;
+  const std::vector<PreparedLayout>& prepared = planner.prepared_layouts();
+  check(planner.workload() == two && planner.decode_round().sessions == 2 && prepared.size() == 1 &&
+            !prepared[0].plan.ok,
+        "  two sessions the workload's and the stamp's, the plan dropped");
+  const LayoutRoundPrices own = price_layout_rounds(rounds, to, *to.manifest, kLayoutPriceContext, {});
+  check(move.install && move.install->ms == own.ms && prepared[0].together.ms == to_prices.ms,
+        "  a session's prices of its rounds to install, two sessions' to weigh by");
+  const DecodeHomeChoice after = weigh(2, 0.0);
+  check(!after.weighed() && !after.sessions && !after.moved() && requests == 0,
+        "sessions weighing: nothing decoded since, nothing weighed");
+  check(weigh(2, few).weighed() && requests == 0, "sessions weighing: the two are the workload's now");
 }
 
 }  // namespace
@@ -1393,12 +1697,15 @@ void test_graph_loss_and_pure_stream_sweep() {
           "pure host_read+streamed sweep beats CPU-poisoned sweep at wide drafted R=8");
   }
 
-  // (b2) Per-segment launch cost under segmented CUDA graphs: scales linearly with extra segments (1 per streamed
-  // visit, 2 per CPU-MLP visit) and charges 0 when every object stays host_read.
+  // (b2) Per-segment launch cost under segmented CUDA graphs: scales linearly with the launches the ring parts the round
+  // into (2 a streamed layer; 1 a layer with its MLP on the CPU and 1 after the last) and charges 0 when every object
+  // stays host_read.
   {
     const HardwareSpeeds fast_dma = machine(26.0, 13.0, 60.0, 400.0, /*bit_exact=*/true);
     DenseChoiceRequest base;
     for (int i = 0; i < 4; ++i) base.objects.push_back(layer_object(i, i));
+    for (DenseOffloadObject& o : base.objects) o.lead_bytes = o.bytes - o.cpu.mlp_bytes;
+    base.objects[0].serial_before_ms = 0.5;  // the embedding
     base.rows = 1;
     base.base_serial_ms = 2.0;
     base.streaming_allowed = true;
@@ -1408,8 +1715,8 @@ void test_graph_loss_and_pure_stream_sweep() {
     const DenseChoice s0 = choose_dense_paths(base, fast_dma);
     base.segment_launch_ms = 0.05;
     const DenseChoice s1 = choose_dense_paths(base, fast_dma);
-    check(count_path(s1, DensePath::streamed) == 4 && near(s1.round_ms - s0.round_ms, 4.0 * 0.05, 1e-9),
-          "segment_launch_ms: 4 streamed visits add 4 * segment_launch_ms");
+    check(count_path(s1, DensePath::streamed) == 4 && near(s1.round_ms - s0.round_ms, 8.0 * 0.05, 1e-9),
+          "segment_launch_ms: 4 streamed layers add 2 * 4 * segment_launch_ms");
 
     DenseChoiceRequest cpu_req = base;
     cpu_req.force_streamed = false;
@@ -1418,8 +1725,8 @@ void test_graph_loss_and_pure_stream_sweep() {
     const DenseChoice c0 = choose_dense_paths(cpu_req, fast_dma);
     cpu_req.segment_launch_ms = 0.05;
     const DenseChoice c1 = choose_dense_paths(cpu_req, fast_dma);
-    check(count_path(c1, DensePath::cpu) == 4 && near(c1.round_ms - c0.round_ms, 8.0 * 0.05, 1e-9),
-          "segment_launch_ms: 4 CPU-MLP visits add 2 * 4 * segment_launch_ms");
+    check(count_path(c1, DensePath::cpu) == 4 && near(c1.round_ms - c0.round_ms, 5.0 * 0.05, 1e-9),
+          "segment_launch_ms: 4 MLPs on the CPU add (4 + 1) * segment_launch_ms");
 
     DenseChoiceRequest hr_req = base;
     hr_req.force_streamed = false;
@@ -1433,7 +1740,8 @@ void test_graph_loss_and_pure_stream_sweep() {
   // (c) End-to-end UnifiedPlanner with segmented CUDA graphs: 30B dense model with 3 overflow layers at R=8 on
   // PCIe 5.0 (52 GB/s H2D vs 34.7 GB/s dense host_read) now selects segmented-graphed streaming (keeping
   // FLYX_ROUND_GRAPHS_OWN and clearing FLYX_ROUND_GRAPHS_BATCH) because per-segment launch overhead replaces the
-  // flat ~850-launch ungraphed penalty; an equal link still keeps all-host_read; force_host_compute honors CPU MLP.
+  // flat ~850-launch ungraphed penalty; a link copies cross at half the rate of the reads in place keeps
+  // all-host_read; force_host_compute honors CPU MLP.
   {
     DenseModel muse = shape30b(uint64_t(255.0 * double(kMiB)));
     muse.mlp_num = 864;
@@ -1463,20 +1771,20 @@ void test_graph_loss_and_pure_stream_sweep() {
     check(c.streamed > 0 && c.cpu == 0 && p.exec_ms < p_hr.exec_ms && round_graph_bits(p) == FLYX_ROUND_GRAPHS_OWN,
           "30B 3-overflow R=8 picks segmented-graphed streaming with FLYX_ROUND_GRAPHS_OWN kept");
 
-    HardwareSpeeds even = rtx;
-    even.pcie_h2d_bytes_per_ms = 34.7e6;
-    DenseRig even_rig(muse, even);
-    even_rig.budgets(uint64_t(13.2 * double(kGiB)), 14 * kGiB, 30 * kGiB);
-    even_rig.req.state.decode_streamed_weights = true;
-    even_rig.req.work.allow_host_compute = true;
-    even_rig.req.work.round_width = 7;
-    even_rig.req.work.speculation = true;
-    even_rig.req.dense_cpu_fits = rig.req.dense_cpu_fits;
-    const UnifiedPlan p_even = even_rig.solve();
-    const Census ce = census(p_even);
-    check(p_even.ok && ce.host_read > 0 && ce.streamed == 0 && ce.cpu == 0 &&
-              round_graph_bits(p_even) == (FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH),
-          "30B 3-overflow R=8 on equal link keeps all-host_read with both OWN and BATCH graph bits");
+    HardwareSpeeds slow = rtx;
+    slow.pcie_h2d_bytes_per_ms = 17.4e6;
+    DenseRig slow_rig(muse, slow);
+    slow_rig.budgets(uint64_t(13.2 * double(kGiB)), 14 * kGiB, 30 * kGiB);
+    slow_rig.req.state.decode_streamed_weights = true;
+    slow_rig.req.work.allow_host_compute = true;
+    slow_rig.req.work.round_width = 7;
+    slow_rig.req.work.speculation = true;
+    slow_rig.req.dense_cpu_fits = rig.req.dense_cpu_fits;
+    const UnifiedPlan p_slow = slow_rig.solve();
+    const Census ce = census(p_slow);
+    check(p_slow.ok && ce.host_read > 0 && ce.streamed == 0 && ce.cpu == 0 &&
+              round_graph_bits(p_slow) == (FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH),
+          "30B 3-overflow R=8 on a slow copy link keeps all-host_read with both OWN and BATCH graph bits");
 
     rig.req.work.force_host_compute = true;
     const UnifiedPlan p_forced = rig.solve();
@@ -1654,7 +1962,7 @@ void test_graph_room_lent() {
 void test_settled_cache_ignores_lent_own_graph_plan() {
   DenseModel dm = shape30b(280 * kMiB);
   dm.embed_bytes = 16 * kMiB;
-  HardwareSpeeds hw = machine(50.0, 20.0, 1.0, 1.0, /*bit_exact=*/false);
+  HardwareSpeeds hw = machine(25.0, 20.0, 1.0, 1.0, /*bit_exact=*/false);
   hw.dense_host_read_bytes_per_ms = 10.0e6;
   DenseRig rig(dm, hw);
   interfaces::BoundModelTree bound{&rig.tree, {}};
@@ -1682,7 +1990,7 @@ void test_settled_cache_ignores_lent_own_graph_plan() {
   UnifiedPlanner planner;
 
   // 1) Tight budget (full_need - 1000 MiB): lending graph_room.own promotes ALL weights to resident with
-  //    disable_own_graphs = true (saving ~19.2 ms over the 6-layer segmented-streamed layout).
+  //    disable_own_graphs = true (faster than streaming 5 layers over this link).
   const uint64_t tight_budget = full_need - 1000 * kMiB;
   rig.budgets(tight_budget, 20 * kGiB, 32 * kGiB);
   const UnifiedPlan plan1 = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/true);
@@ -1804,9 +2112,16 @@ void test_decode_ring_bytes_table() {
   check(carried(streamed) == 100 * kMiB + 7 && carried(cpu) == 50 * kMiB && carried(resident) == 0 &&
             carried(unfit) == 0 && carried(experts) == 0 && carried(unowned) == 0,
         "the ring carries a streamed dense object whole, a CPU-MLP layer's rest, nothing else");
-  check(decode_ring_bytes(m, wp, fits) == 2 * (100 * kMiB + 256), "two slots of the largest, in 256-byte strides");
+  check(decode_ring_bytes(m, wp, fits) == 100 * kMiB + 256 + 50 * kMiB, "of one part: a slot each, 256-byte strides");
+  m.objects[size_t(streamed)].lead_bytes = 30 * kMiB;
+  m.objects[size_t(cpu)].lead_bytes = 45 * kMiB;
+  check(decode_ring_bytes(m, wp, fits) == 45 * kMiB + 70 * kMiB + 256, "cut in two: the largest lead and largest rest");
+  const auto parts = decode_ring_parts(m, wp, fits);
+  check(parts.size() == 2 && parts.at(cpu).bytes[0] == 45 * kMiB && parts.at(cpu).bytes[1] == 5 * kMiB &&
+            parts.at(streamed).total() == 100 * kMiB + 7,
+        "the parts of each object the ring carries");
   wp.keep[size_t(streamed)] = Keep::resident;
-  check(decode_ring_bytes(m, wp, fits) == 2 * 50 * kMiB, "without the streamed layer: two slots of the CPU rest");
+  check(decode_ring_bytes(m, wp, fits) == 50 * kMiB, "without the streamed layer: the CPU layer's rest");
   wp.compute_target[size_t(cpu)] = FLYX_RES_COMPUTE_GPU;
   check(decode_ring_bytes(m, wp, fits) == 0, "nothing streamed, no MLP on the CPU: no ring");
 }
@@ -1815,14 +2130,18 @@ int main() {
   test_prices_follow_formulas();
   test_cpu_price_follows_measured_widths();
   test_ring_round();
+  test_ring_slots();
   test_extreme_ratios_and_crossover();
   test_gate4();
   test_pageable_and_streaming();
   test_cpu_rests_ride_the_ring();
   test_head_resident_beside_cpu_layers();
   test_unread_drafter_weights_give_the_ring_room();
+  test_prepared_layouts_lay_out_cpu_mlps();
+  test_plain_rounds_have_their_layout();
   test_short_prompt_streams_cpu_layers();
   test_short_prompt_arena_in_bound_pool();
+  test_short_prompt_arena_takes_nearest_room();
   test_decode_8g16g();
   test_decode_8g32g();
   test_measured_dense_rate();
@@ -1832,6 +2151,7 @@ int main() {
   test_decode_30b_shape();
   test_head_embed_tight_pinned();
   test_multi_session_keeps_batched_host_read();
+  test_sessions_weighing();
   test_muse_30b_mixed_cpu_streamed_overlap();
   test_graph_loss_and_pure_stream_sweep();
   test_decode_ring_bytes_table();

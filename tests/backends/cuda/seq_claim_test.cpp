@@ -705,7 +705,7 @@ void owner_geometry_case(const flyx_backend_api* api, const flyx::interfaces::Mo
   }
 }
 
-// ---- Snapshots of an OWNER before its own plan (runner.cpp snapshot_*, bind_kv.cpp paged_range_unmapped) ----
+// ---- Snapshots of an OWNER before its own plan (snapshots.cpp snapshot_*, bind_kv.cpp paged_range_unmapped) ----
 
 // Publishes `model`'s decode manifest of live session `session` for `geometry` (fp8 target caches) with every kv_exact
 // object resident (phase 1, a decode plan): the planes the live plan activates, laid out as that geometry's record.
@@ -894,7 +894,7 @@ void owner_snapshot_case(const flyx_backend_api* api, const flyx::interfaces::Mo
 // A short fp8 OWNER's real K/V across a snapshot while the load's long reservation is live (its own plan unpublished, as
 // at Generation::begin): positions [0, 37) of every bound plane, data and fp8 scales, at their homes (a plane without
 // device pages: its object's host copy, committed as a streamed pass's write-back commits it; else its device pages).
-//   - snapshot_save routes each range by object and offset (runner.cpp kv_routed) to that home; saved twice, the same;
+//   - snapshot_save routes each range by object and offset (snapshots.cpp kv_routed) to that home; twice, the same;
 //   - with the homes wiped (host ranges dropped, device pages zeroed) and the sequence reset,
 //     snapshot_load restores every range's bytes to where it lives now, host ranges committed again: positive length,
 //     non-zero bytes, the scales at the scale plane's offset;
@@ -1284,8 +1284,8 @@ void owner_round_guard_case(const flyx_backend_api* api, const flyx::interfaces:
   }
 }
 
-// ---- An OWNER's rewind into its last round after a plan kept its state off the device (runner.cpp rewind, bind_kv.cpp
-// paged_window_host_foldable and paged_fold_host_window) ----
+// ---- An OWNER's rewind into its last round after a plan kept its state off the device (checkpoints.cpp rewind,
+// bind_kv.cpp paged_window_host_foldable and paged_fold_host_window) ----
 
 // Every ShortConv window's round slot `slot`, read where it lives now: its device pages, else its committed host copy (a
 // window with neither: a failed check, zero bytes).  *homes (optional): per window, 'd' (device) or 'h' (host).
@@ -1636,8 +1636,8 @@ void paged_draft_scratch_case(const flyx_backend_api* api, const flyx::interface
   if (!s) return;
   const bool draft_bound =
       std::any_of(s->kv.begin(), s->kv.end(), [](const KvBuf& kb) { return kb.paged_draft_id >= 0; });
-  check(draft_bound && s->paged_strata_nh > 0, at + ": the sequence binds a paged draft its strata attention reads");
-  check(s->paged_strata_buf == nullptr && s->paged_strata_buf_bytes == 0 && !s->sparse_kv_fetcher,
+  check(draft_bound && s->paged_strata.nh > 0, at + ": the sequence binds a paged draft its strata attention reads");
+  check(s->paged_strata_mem.data() == nullptr && s->paged_strata_mem.asked_bytes() == 0 && !s->sparse_kv_fetcher,
         at + ": the live build allocates neither the scratch nor a sparse fetcher before the draft activates");
   check(s->dev_arena_off == s->dev_arena_cap, at + ": the live arena reserves no space for the lazy buffers");
   bool allocated = false;
@@ -1646,7 +1646,7 @@ void paged_draft_scratch_case(const flyx_backend_api* api, const flyx::interface
   } catch (const std::exception& e) {
     check(false, at + ": the draft's scratch: " + e.what());
   }
-  const uint64_t scratch = s->paged_strata_buf_bytes;
+  const uint64_t scratch = s->paged_strata_mem.asked_bytes();
   check(allocated && scratch > 0, at + ": the draft's activation allocates its scratch");
   check(with.size.device >= without.size.device + scratch,
         at + ": LIVE's quote with the draft (" + std::to_string(with.size.device) + " B) holds the " +

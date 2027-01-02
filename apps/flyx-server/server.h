@@ -164,6 +164,46 @@ void stream_events(httplib::Response& res, const std::shared_ptr<Job>& job, std:
       });
 }
 
+// A streamed reply in an API's own events.  Each call says whether the client is still there; what an API has no event
+// for, its writer leaves as it is here.
+class ReplyWriter {
+ public:
+  virtual ~ReplyWriter() = default;
+  virtual bool reasoning(const std::string& /*text*/) { return true; }
+  virtual bool content(const JobEvent& ev) = 0;  // text, and its tokens' ids and logprobs where asked for
+  // A tool call as the model writes it: its name, more of its arguments (JSON text), its end.
+  virtual bool call_start(const std::string& /*name*/) { return true; }
+  virtual bool call_delta(const std::string& /*arguments*/) { return true; }
+  virtual bool call_end() { return true; }
+  virtual bool call(const ToolCall& /*whole*/) { return true; }
+  virtual bool end(const JobEvent& ev) = 0;  // kDone or kError; true: the stream is whole
+};
+
+// Writes a job's events by `out` to its end: stream_events' write, past what an API's stream begins with.
+template <class Next>
+bool write_reply(Next& next, ReplyWriter& out) {
+  bool ok = true, call_open = false;
+  JobEvent ev;
+  while (ok && next(&ev)) {
+    switch (ev.kind) {
+      case JobEvent::kReasoning: ok = out.reasoning(ev.text); break;
+      case JobEvent::kContent: ok = out.content(ev); break;
+      case JobEvent::kToolCallStart:
+        call_open = true;
+        ok = out.call_start(ev.call.name);
+        break;
+      case JobEvent::kToolCallDelta: ok = ev.text.empty() || out.call_delta(ev.text); break;
+      case JobEvent::kToolCall:
+        ok = call_open ? out.call_end() : out.call(ev.call);
+        call_open = false;
+        break;
+      case JobEvent::kDone:
+      case JobEvent::kError: return out.end(ev);
+    }
+  }
+  return false;  // the client went away
+}
+
 void add_openai_chat_routes(httplib::Server& http, Server* s);
 void add_activations_routes(httplib::Server& http, Server* s);
 void add_score_routes(httplib::Server& http, Server* s);

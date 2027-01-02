@@ -138,14 +138,11 @@ bool read_drafter_dir(const std::string& dir, std::vector<std::unique_ptr<os::Ma
         flyx_tensor_view v{};
         if (!fill_safetensors_view(sf, r, safetensors_dtype_of(r.at("dtype").get<std::string>()), shape, &v, &why))
           return *err = it.key() + ": " + why, false;
-        if (!out->index.emplace(it.key(), out->tensors.size()).second)
-          return *err = dir + ": duplicate tensor " + it.key(), false;
-        out->names.push_back(it.key());
-        out->tensors.push_back(v);
+        if (!out->add(it.key(), v)) return *err = dir + ": duplicate tensor " + it.key(), false;
       }
       maps->push_back(std::move(sf.map));
     }
-    for (size_t i = 0; i < out->tensors.size(); ++i) out->tensors[i].name = out->names[i].c_str();
+    out->name_tensors();
   } catch (const std::exception& e) {
     *err = dir + ": " + e.what();
     return false;

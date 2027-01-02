@@ -2,8 +2,8 @@
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/kv_spill_buffers.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
-#include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/cuda_alloc.h"
 
 #include <algorithm>
@@ -12,19 +12,13 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace flyx::cuda::paged {
 
 namespace {
 
 inline size_t align256(size_t n) noexcept { return sparse_align(n); }
-
-void free_raw_device(void*& ptr) noexcept {
-  if (ptr) {
-    (void)cudaFree(ptr);
-    ptr = nullptr;
-  }
-}
 
 void free_pinned_host(void*& host, void*& dev, size_t& bytes) noexcept {
   if (host) {
@@ -127,35 +121,16 @@ uint64_t home_moves_for_test(interfaces::SparseKvTier tier) {
 
 void SparseKvFetcherDeleter::operator()(SparseKvFetcher* p) const noexcept { delete p; }
 
-void SparseKvFetcher::PoolBufDeleter::operator()(PoolVmmBuf* p) const noexcept { delete p; }
-
 SparseKvFetcher::~SparseKvFetcher() { release(); }
 
-void SparseKvFetcher::set_session_ext_bytes(std::atomic<size_t>* counter, size_t& slot, size_t next) noexcept {
-  if (counter) {
-    if (next >= slot) counter->fetch_add(next - slot, std::memory_order_relaxed);
-    else counter->fetch_sub(slot - next, std::memory_order_relaxed);
-  }
-  slot = next;
-}
-
 void SparseKvFetcher::release() noexcept {
-  if (fetcher_vmm_) fetcher_vmm_->release();
-  set_session_ext_bytes(session_ext_bytes_, fetcher_ext_bytes_, 0);
-  free_raw_device(fetcher_raw_);
-  fetcher_bytes_ = 0;
+  fetcher_mem_.release();
   rings_total_bytes_ = 0;
-  rings_.clear();
   miss_map_dev_ = nullptr;
   drain_dev_ = nullptr;
-  if (mat_vmm_) mat_vmm_->release();
-  set_session_ext_bytes(session_ext_bytes_, mat_ext_bytes_, 0);
-  free_raw_device(mat_raw_);
-  mat_buf_ = nullptr;
-  mat_bytes_ = 0;
+  mat_mem_.release();
   free_pinned_host(pinned_host_, pinned_dev_, pinned_bytes_);
-  dev_bytes_ = 0;
-  max_misses_ = 0;
+  gather_ = {};
   bound_layers_.clear();
 }
 
@@ -219,48 +194,15 @@ size_t SparseKvFetcher::estimate_pinned_bytes(int n_global_layers, int nkv_most,
   return estimate_pinned_bytes_row(n_global_layers, nkv_most, row, head_bytes, fp8, max_rows, wide_rows, sel_stride);
 }
 
-void SparseKvFetcher::ensure_gather_pinned(size_t max_misses, size_t head_bytes_most,
-                                           const std::vector<PageDrainBytes>& drains) {
-  const size_t n_layers = drains.size();
-  // The estimate's layout (estimate_pinned_bytes_row): the gather's head, then each layer's drain.
-  const PageGatherLayout head = page_gather_layout_head(max_misses, head_bytes_most);
-  const size_t req_off = head.req;
-  const size_t cnt_off = head.cnt;
-  const size_t bkv_off = head.bounce_kv;
-  const size_t bsc_off = head.bounce_scale;
-  size_t off = head.drains_at;
-
-  std::vector<size_t> dk_offs(n_layers, 0), dv_offs(n_layers, 0), dks_offs(n_layers, 0), dvs_offs(n_layers, 0);
-  for (size_t li = 0; li < n_layers; ++li) {
-    dk_offs[li] = off;
-    off += drains[li].kv;
-    dv_offs[li] = off;
-    off += drains[li].kv;
-    if (drains[li].scale > 0) {
-      dks_offs[li] = off;
-      off += drains[li].scale;
-      dvs_offs[li] = off;
-      off += drains[li].scale;
-    }
-  }
-
-  if (off > pinned_bytes_) {
+void SparseKvFetcher::ensure_gather_pinned(PageGatherBlock block) {
+  if (block.bytes > pinned_bytes_) {
     free_pinned_host(pinned_host_, pinned_dev_, pinned_bytes_);
-    CK(cuda_alloc_pinned(&pinned_host_, off, cudaHostAllocMapped));
-    std::memset(pinned_host_, 0, off);
+    CK(cuda_alloc_pinned(&pinned_host_, block.bytes, cudaHostAllocMapped));
+    std::memset(pinned_host_, 0, block.bytes);
     CK(cudaHostGetDevicePointer(&pinned_dev_, pinned_host_, 0));
-    pinned_bytes_ = off;
+    pinned_bytes_ = block.bytes;
   }
-
-  req_off_ = req_off;
-  cnt_off_ = cnt_off;
-  bkv_off_ = bkv_off;
-  bsc_off_ = bsc_off;
-  max_misses_ = max_misses;
-  drain_k_offs_ = std::move(dk_offs);
-  drain_v_offs_ = std::move(dv_offs);
-  drain_ks_offs_ = std::move(dks_offs);
-  drain_vs_offs_ = std::move(dvs_offs);
+  gather_ = std::move(block);
 }
 
 bool SparseKvFetcher::unbind_layer(flyx_seq* s, int kv_idx) {
@@ -280,275 +222,151 @@ bool SparseKvFetcher::unbind_layer(flyx_seq* s, int kv_idx) {
 
 bool SparseKvFetcher::unbind_all(flyx_seq* s) {
   if (!s || bound_layers_.empty()) return false;
-  for (int kv_idx : bound_layers_) {
-    if (kv_idx < 0 || size_t(kv_idx) >= s->kv.size()) continue;
-    reset_kv_pageable_fields(s->kv[size_t(kv_idx)], s->cap);
-  }
-  bound_layers_.clear();
-  s->page_layers.clear();
-  s->page_ctxs.clear();
-  s->page_drain_host.clear();
-  if (s->page_drain_dev == drain_dev_) s->page_drain_dev = nullptr;
+  for (const int i : std::vector<int>(bound_layers_)) unbind_layer(s, i);
   return true;
+}
+
+namespace {
+
+// The layers whose exact K/V the plan keeps in pageable memory, read through their low-bit copies.
+std::vector<int> pageable_layers(const PagedRuntime& rt, const flyx_seq& s) {
+  std::vector<int> layers;
+  for (size_t i = 0; i < s.kv.size(); ++i) {
+    const KvBuf& kb = s.kv[i];
+    if (kb.paged_k_id < 0 || kb.paged_v_id < 0 || kb.paged_draft_id < 0 || kb.kq == nullptr) continue;
+    if (SparseKvFetcher::classify(rt, kb) == interfaces::SparseKvTier::pageable_staged) layers.push_back(int(i));
+  }
+  return layers;
+}
+
+int head_dim(const flyx_bmodel* m, const flyx_seq& s, int layer) {
+  const int paged = s.kv[size_t(layer)].paged_kv_hd;
+  return paged > 0 ? paged : int(m->states.kv[size_t(layer)].hd);
+}
+
+}  // namespace
+
+bool SparseKvFetcher::bound_to(const ObjectTable& objects, const flyx_seq& s, const std::vector<int>& layers) const {
+  if (layers != bound_layers_ || layers != s.page_layers || s.page_drain_dev != drain_dev_ ||
+      s.page_ctxs.size() != layers.size())
+    return false;
+  return std::all_of(layers.begin(), layers.end(), [&](int i) {
+    const KvBuf& kb = s.kv[size_t(i)];
+    return kb.pageable && kb.page_ctx && kb.k_page == objects.get(kb.paged_k_id).host_ptr() &&
+           kb.v_page == objects.get(kb.paged_v_id).host_ptr();
+  });
+}
+
+std::vector<size_t> SparseKvFetcher::take_device(const flyx_bmodel* m, const flyx_seq& s,
+                                                 const std::vector<int>& layers, bool keep_rings) {
+  std::vector<size_t> ring_at;
+  size_t rings = 0;
+  for (const int i : layers) {
+    const KvBuf& kb = s.kv[size_t(i)];
+    ring_at.push_back(rings);
+    rings += tail_ring_bytes(kDefaultRingSlots, kb.row, kb.nkv, kb.paged_k_scale_off > 0).total();
+  }
+  const size_t drains = align256(layers.size() * sizeof(PageDrainLayer));
+  const size_t total = rings + drains + align256((gather_.max_misses + 1) * sizeof(int32_t));
+  // Addresses for more rounds' rows than asked for: a miss map that grows does not move the rings.
+  fetcher_mem_.count_in(&m->external_pool_bytes);
+  if (total > fetcher_mem_.bytes())
+    fetcher_mem_.hold(pool_of(m), total, std::max(total, rings + (size_t(64) << 20)));
+  uint8_t* const base = fetcher_mem_.bytes_ptr();
+  const size_t clear_from = keep_rings && rings == rings_total_bytes_ ? rings : 0;
+  CK(cudaMemset(base + clear_from, 0, total - clear_from));
+  rings_total_bytes_ = rings;
+  drain_dev_ = reinterpret_cast<PageDrainLayer*>(base + rings);
+  miss_map_dev_ = reinterpret_cast<int32_t*>(base + rings + drains);
+  return ring_at;
+}
+
+void SparseKvFetcher::bind_layer(const flyx_bmodel* m, flyx_seq* s, size_t nth, uint8_t* ring) {
+  const int layer = s->page_layers[nth];
+  KvBuf& kb = s->kv[size_t(layer)];
+  uint8_t* const k_host = m->paged->objects().get(kb.paged_k_id).host_ptr();
+  uint8_t* const v_host = m->paged->objects().get(kb.paged_v_id).host_ptr();
+  if (!k_host || !v_host)
+    throw std::runtime_error("SparseKvFetcher::sync_bindings: missing pageable host backing for K/V layer " +
+                             std::to_string(layer));
+  const bool fp8 = kb.paged_k_scale_off > 0;
+  const TailRingBytes plane = tail_ring_bytes(kDefaultRingSlots, kb.row, kb.nkv, fp8);
+  const auto scales = [fp8](uint8_t* at) { return fp8 ? reinterpret_cast<float*>(at) : nullptr; };
+  kb.pageable = true;
+  kb.device_positions = 0;
+  kb.page_ring_base = 0;
+  kb.page_ring = kDefaultRingSlots;
+  kb.page_safe = kDefaultRingSafe;
+  kb.k = ring;
+  kb.v = ring + plane.kv;
+  kb.ks = scales(ring + 2 * plane.kv);
+  kb.vs = scales(ring + 2 * plane.kv + plane.scale);
+  kb.k_page = k_host;
+  kb.v_page = v_host;
+  kb.ks_page = scales(k_host + kb.paged_k_scale_off);
+  kb.vs_page = scales(v_host + kb.paged_v_scale_off);
+  kb.paged_kv_host_read = false;  // writes go to the tail ring; kv_drain_pageable -> drain_page_host takes them home
+  // Shadow accounting: the home's tail ring as its traits report it against the ring carved for it.
+  reconcile_home_bytes(strata_page_home(kb), HomeAllocated{kUnknownBytes, plane.total()}, m->verbose,
+                       "paged Strata tail ring");
+  bind_page_gather(s, kb, head_dim(m, *s, layer), gather_, nth, pinned_host_, pinned_dev_, miss_map_dev_);
 }
 
 bool SparseKvFetcher::sync_bindings(const flyx_bmodel* m, flyx_seq* s, int want_rows) {
   if (!m || !m->paged || !s) return false;
-  const PagedRuntime& rt = *m->paged;
-  const ObjectTable& tbl = rt.objects();
+  std::vector<int> layers = pageable_layers(*m->paged, *s);
+  if (layers.empty()) return unbind_all(s);
 
-  std::vector<int> want_layers;
-  int nkv_most = 0;
-  size_t head_bytes_most = 0;
-  for (size_t i = 0; i < s->kv.size(); ++i) {
-    const KvBuf& kb = s->kv[i];
-    if (kb.paged_k_id < 0 || kb.paged_v_id < 0 || kb.paged_draft_id < 0 || kb.kq == nullptr) continue;
-    if (classify(rt, kb) != interfaces::SparseKvTier::pageable_staged) continue;
-    want_layers.push_back(int(i));
-    nkv_most = std::max(nkv_most, kb.nkv);
-    const int hd = kb.paged_kv_hd > 0 ? kb.paged_kv_hd : int(m->states.kv[i].hd);
-    head_bytes_most = std::max(head_bytes_most, size_t(kv_storage::row_bytes(1, hd, kb.fmt)));
+  const bool strata_moved = ensure_paged_strata_scratch(m, s, want_rows);  // and sets the sel_stride a gather follows
+  int nkv = 0;
+  size_t head_bytes = 0;
+  for (const int i : layers) {
+    const KvBuf& kb = s->kv[size_t(i)];
+    nkv = std::max(nkv, kb.nkv);
+    head_bytes = std::max(head_bytes, size_t(kv_storage::row_bytes(1, head_dim(m, *s, i), kb.fmt)));
   }
-
-  if (want_layers.empty()) {
-    return unbind_all(s);
-  }
-
-  // Ensure Strata scratch (specifically s->strata.sel_stride) is initialized before sizing PageGatherCtx.
-  bool changed = ensure_paged_strata_scratch(m, s, want_rows);
-
-  // Check if the set of layers and their host backing pointers are unchanged.
-  bool same_binding = (want_layers == bound_layers_) && (s->page_layers == want_layers) &&
-                      (s->page_drain_dev == drain_dev_) && (s->page_ctxs.size() == want_layers.size());
-  if (same_binding) {
-    for (size_t li = 0; li < want_layers.size(); ++li) {
-      const KvBuf& kb = s->kv[size_t(want_layers[li])];
-      const uint8_t* kh = tbl.get(kb.paged_k_id).host_ptr();
-      const uint8_t* vh = tbl.get(kb.paged_v_id).host_ptr();
-      if (!kb.pageable || kb.k_page != kh || kb.v_page != vh || !kb.page_ctx) {
-        same_binding = false;
-        break;
-      }
-    }
-  }
-
   const int rows = std::clamp(std::max({want_rows, m->round_rows, 1}), 1, FLYX_MAX_ROWS);
-  const size_t need_misses = gather_misses(rows, nkv_most, s->strata.sel_stride);
-  if (same_binding && need_misses <= max_misses_) {
-    // Tail rings already hold live decode writes (including any pipelined in-flight rounds on s->st).
-    // Never reload from pageable RAM on steady decode rounds: reload_page_ring(s->position) copies
-    // [pos - 512, pos) and would overwrite ring slot (pos % 512) written by an in-flight round with
-    // stale position (pos - 512). Rollback/rewind/snapshot_load reload the ring explicitly after idle.
-    return changed;
-  }
+  const size_t misses = std::max(gather_misses(rows, nkv, s->strata.sel_stride), gather_.max_misses);
+  // The tail rings of layers bound already hold what decoding wrote, a round in flight's rows among it: they are never
+  // loaded from the host again here, which would put the row of 512 positions ago over a row just written.  A rollback,
+  // a rewind and a snapshot's load do that themselves, with the stream idle.
+  const bool same = bound_to(m->paged->objects(), *s, layers);
+  if (same && misses == gather_.max_misses) return strata_moved;
 
-  // Unbind any previously bound layers that are no longer pageable_staged.
-  for (int old_idx : bound_layers_) {
-    if (std::find(want_layers.begin(), want_layers.end(), old_idx) == want_layers.end()) {
-      reset_kv_pageable_fields(s->kv[size_t(old_idx)], s->cap);
-      changed = true;
-    }
-  }
+  for (const int old : bound_layers_)
+    if (std::find(layers.begin(), layers.end(), old) == layers.end())
+      reset_kv_pageable_fields(s->kv[size_t(old)], s->cap);
+  CK(cudaStreamSynchronize(s->st));  // what is in flight reads the contexts and the table replaced here
 
-  // Wait for any in-flight stream work before replacing page_ctxs / drain table.
-  CK(cudaStreamSynchronize(s->st));
-
-  const size_t n_layers = want_layers.size();
-  const int wide_rows = std::max(m->wide_rows, 1);
-  std::vector<PageDrainBytes> drains(n_layers);
-  for (size_t li = 0; li < n_layers; ++li) {
-    const KvBuf& kb = s->kv[size_t(want_layers[li])];
-    drains[li] = page_drain_bytes(kRing, wide_rows, kb.row, kb.nkv, kb.paged_k_scale_off > 0);
+  PageGatherBlock block(misses, head_bytes);
+  for (const int i : layers) {
+    const KvBuf& kb = s->kv[size_t(i)];
+    block.add(page_drain_bytes(kRing, std::max(m->wide_rows, 1), kb.row, kb.nkv, kb.paged_k_scale_off > 0));
   }
+  ensure_gather_pinned(std::move(block));
+  const std::vector<size_t> ring_at = take_device(m, *s, layers, same);
 
-  session_ext_bytes_ = &m->paged_session_ext_dev_bytes;
-  const size_t target_misses = std::max(need_misses, max_misses_);
-  ensure_gather_pinned(target_misses, head_bytes_most, drains);
-
-  // Pack all bound layers' tail rings at [0, rings_total) and growable gather/drain metadata at [rings_total,
-  // total_dev) inside one DevicePool buffer (reserving generous VA so metadata growth extends in place without
-  // moving or zeroing live tail rings when same_binding == true).
-  const size_t miss_cap = target_misses + 1;
-  const size_t miss_bytes = align256(miss_cap * sizeof(int32_t));
-  const size_t drain_bytes = align256(n_layers * sizeof(PageDrainLayer));
-  size_t rings_bytes = 0;
-  std::vector<TailRingBytes> ring_layouts(n_layers);
-  std::vector<size_t> ring_offs(n_layers, 0);
-  for (size_t li = 0; li < n_layers; ++li) {
-    const KvBuf& kb = s->kv[size_t(want_layers[li])];
-    const bool fp8 = (kb.paged_k_scale_off > 0);
-    ring_layouts[li] = tail_ring_bytes(kDefaultRingSlots, kb.row, kb.nkv, fp8);
-    ring_offs[li] = rings_bytes;
-    rings_bytes += ring_layouts[li].total();
-  }
-  const size_t total_dev = rings_bytes + drain_bytes + miss_bytes;
-  const bool preserve_rings = same_binding && (rings_bytes == rings_total_bytes_);
-  uint8_t* dev_base = nullptr;
-  if (m->paged && vmm_supported()) {
-    if (!fetcher_vmm_) fetcher_vmm_.reset(new PoolVmmBuf());
-    if (total_dev > fetcher_vmm_->mapped_bytes()) {
-      const size_t va_hint = std::max(total_dev, rings_bytes + (size_t(64) << 20));
-      fetcher_vmm_->allocate(&m->paged->device_pool(), total_dev, /*check_wddm_room=*/true, va_hint);
-      set_session_ext_bytes(session_ext_bytes_, fetcher_ext_bytes_, fetcher_vmm_->mapped_bytes());
-    }
-    dev_base = fetcher_vmm_->bytes_ptr();
-    fetcher_bytes_ = fetcher_vmm_->mapped_bytes();
-  } else {
-    if (total_dev > fetcher_bytes_) {
-      void* next_raw = nullptr;
-      CK(cuda_alloc_device(&next_raw, total_dev));
-      if (preserve_rings && fetcher_raw_ && rings_bytes > 0) {
-        CK(cudaMemcpy(next_raw, fetcher_raw_, rings_bytes, cudaMemcpyDeviceToDevice));
-      }
-      free_raw_device(fetcher_raw_);
-      fetcher_raw_ = next_raw;
-      fetcher_bytes_ = total_dev;
-    }
-    dev_base = static_cast<uint8_t*>(fetcher_raw_);
-  }
-  if (preserve_rings) {
-    CK(cudaMemset(dev_base + rings_bytes, 0, drain_bytes + miss_bytes));
-  } else {
-    CK(cudaMemset(dev_base, 0, total_dev));
-  }
-  rings_total_bytes_ = rings_bytes;
-  drain_dev_ = reinterpret_cast<PageDrainLayer*>(dev_base + rings_bytes);
-  miss_map_dev_ = reinterpret_cast<int32_t*>(dev_base + rings_bytes + drain_bytes);
-  rings_.assign(s->kv.size(), TailRing{});
-  for (size_t li = 0; li < n_layers; ++li) {
-    const int idx = want_layers[li];
-    const KvBuf& kb = s->kv[size_t(idx)];
-    const bool fp8 = (kb.paged_k_scale_off > 0);
-    const TailRingBytes& rl = ring_layouts[li];
-    uint8_t* rbase = dev_base + ring_offs[li];
-    TailRing& tr = rings_[size_t(idx)];
-    tr.k = rbase;
-    tr.v = rbase + rl.kv;
-    if (fp8) {
-      tr.ks = reinterpret_cast<float*>(rbase + 2 * rl.kv);
-      tr.vs = reinterpret_cast<float*>(rbase + 2 * rl.kv + rl.scale);
-    } else {
-      tr.ks = tr.vs = nullptr;
-    }
-    tr.bytes = rl.total();
-    tr.row = kb.row;
-    tr.nkv = kb.nkv;
-    tr.ring_slots = kDefaultRingSlots;
-    tr.fp8 = fp8;
-  }
-  dev_bytes_ = fetcher_bytes_ + mat_bytes_;
-
-  auto* hbase = static_cast<uint8_t*>(pinned_host_);
-  auto* dbase = static_cast<uint8_t*>(pinned_dev_);
-  auto* req_h = reinterpret_cast<PageGatherReq*>(hbase + req_off_);
-  auto* req_d = reinterpret_cast<PageGatherReq*>(dbase + req_off_);
-  auto* cnt_h = reinterpret_cast<int32_t*>(hbase + cnt_off_);
-  uint8_t* bkv_h = hbase + bkv_off_;
-  uint8_t* bkv_d = dbase + bkv_off_;
-  auto* bsc_h = reinterpret_cast<float*>(hbase + bsc_off_);
-  auto* bsc_d = reinterpret_cast<float*>(dbase + bsc_off_);
-
-  s->page_layers = want_layers;
+  s->page_layers = layers;
   s->page_ctxs.clear();
-  s->page_drain_host.resize(n_layers);
+  s->page_drain_host.clear();
   s->page_drain_dev = drain_dev_;
-
-  for (size_t li = 0; li < n_layers; ++li) {
-    const int idx = want_layers[li];
-    KvBuf& kb = s->kv[size_t(idx)];
-    const bool fp8 = (kb.paged_k_scale_off > 0);
-    const int hd = kb.paged_kv_hd > 0 ? kb.paged_kv_hd : int(m->states.kv[size_t(idx)].hd);
-    uint8_t* kh = tbl.get(kb.paged_k_id).host_ptr();
-    uint8_t* vh = tbl.get(kb.paged_v_id).host_ptr();
-    if (!kh || !vh) {
-      throw std::runtime_error("SparseKvFetcher::sync_bindings: missing pageable host backing for K/V layer " +
-                               std::to_string(idx));
-    }
-    const TailRing& tr = rings_[size_t(idx)];
-
-    kb.pageable = true;
-    kb.device_positions = 0;
-    kb.page_ring_base = 0;
-    kb.page_ring = tr.ring_slots;
-    kb.page_safe = kDefaultRingSafe;
-    kb.k = tr.k;
-    kb.v = tr.v;
-    kb.ks = tr.ks;
-    kb.vs = tr.vs;
-    kb.k_page = kh;
-    kb.v_page = vh;
-    kb.ks_page = fp8 ? reinterpret_cast<float*>(kh + kb.paged_k_scale_off) : nullptr;
-    kb.vs_page = fp8 ? reinterpret_cast<float*>(vh + kb.paged_v_scale_off) : nullptr;
-    kb.paged_kv_host_read = false;  // writes go to VRAM tail ring; drained via kv_drain_pageable -> drain_page_host
-    // Shadow accounting: the home's tail ring as its traits report it against the ring carved for it.
-    reconcile_home_bytes(strata_page_home(kb), HomeAllocated{kUnknownBytes, tr.bytes}, m->verbose,
-                         "paged Strata tail ring");
-
-    PageGatherCtx ctx{};
-    ctx.k_page = kb.k_page;
-    ctx.v_page = kb.v_page;
-    ctx.ks_page = kb.ks_page;
-    ctx.vs_page = kb.vs_page;
-    ctx.req_host = req_h;
-    ctx.req_dev = req_d;
-    ctx.miss_count_host = cnt_h;
-    ctx.miss_count_dev = miss_map_dev_ + max_misses_;
-    ctx.miss_map = miss_map_dev_;
-    ctx.bounce_kv_host = bkv_h;
-    ctx.bounce_kv_dev = bkv_d;
-    ctx.bounce_scale_host = bsc_h;
-    ctx.bounce_scale_dev = bsc_d;
-    ctx.nkv = kb.nkv;
-    ctx.hd = hd;
-    ctx.fmt = kb.fmt;
-    ctx.max_misses = int(max_misses_);
-    ctx.cap = s->cap;
-    ctx.device_positions = 0;
-    s->page_ctxs.push_back(ctx);
-    kb.page_ctx = &s->page_ctxs.back();
-
-    PageDrainLayer dl{};
-    dl.k = static_cast<const uint8_t*>(kb.k);
-    dl.v = static_cast<const uint8_t*>(kb.v);
-    dl.ks = kb.ks;
-    dl.vs = kb.vs;
-    dl.drain_k = dbase + drain_k_offs_[li];
-    dl.drain_v = dbase + drain_v_offs_[li];
-    dl.drain_k_host = hbase + drain_k_offs_[li];
-    dl.drain_v_host = hbase + drain_v_offs_[li];
-    if (fp8) {
-      dl.drain_ks = reinterpret_cast<float*>(dbase + drain_ks_offs_[li]);
-      dl.drain_vs = reinterpret_cast<float*>(dbase + drain_vs_offs_[li]);
-      dl.drain_ks_host = reinterpret_cast<float*>(hbase + drain_ks_offs_[li]);
-      dl.drain_vs_host = reinterpret_cast<float*>(hbase + drain_vs_offs_[li]);
-    }
-    dl.row_bytes = kb.row;
-    dl.nkv = kb.nkv;
-    dl.device_positions = 0;
-    dl.ring_base = kb.page_ring_base;
-    dl.ring = kb.page_ring;
-    s->page_drain_host[li] = dl;
-  }
-
+  for (size_t i = 0; i < layers.size(); ++i) bind_layer(m, s, i, fetcher_mem_.bytes_ptr() + ring_at[i]);
   (void)m->paged->lanes().h2d(
       [&](cudaStream_t lane) {
-        CK(cudaMemcpyAsync(s->page_drain_dev, s->page_drain_host.data(), n_layers * sizeof(PageDrainLayer),
+        CK(cudaMemcpyAsync(s->page_drain_dev, s->page_drain_host.data(), layers.size() * sizeof(PageDrainLayer),
                            cudaMemcpyHostToDevice, lane));
       },
       s->st);
-  if (!same_binding && s->position > 0) {
-    s->reload_page_ring(s->position);
-  }
+  if (!same && s->position > 0) s->reload_page_ring(s->position);
   CK(cudaStreamSynchronize(s->st));
 
-  bound_layers_ = std::move(want_layers);
-  if (m->verbose) {
+  bound_layers_ = std::move(layers);
+  if (m->verbose)
     std::fprintf(stderr,
                  "flyx-cuda: SparseKvFetcher bound %zu pageable_staged KV layers "
                  "(vram_rings=%.2f MiB, mapped_pinned=%.2f MiB, pos=%d)\n",
-                 bound_layers_.size(), double(dev_bytes_) / double(1 << 20),
+                 bound_layers_.size(), double(device_bytes()) / double(1 << 20),
                  double(pinned_bytes_) / double(1 << 20), s->position);
-  }
   return true;
 }
 
@@ -565,29 +383,15 @@ void SparseKvFetcher::materialize_from_pageable(const flyx_bmodel* m, flyx_seq* 
   // same dims regrows it; a span past the capacity (none in a built session) still gets its own chunk's room.
   const size_t need = std::max(
       materialize_staging_bytes(materialize_chunk_positions(s->cap), row, kb.nkv, fp8).total(), chunk.total());
-  session_ext_bytes_ = &m->paged_session_ext_dev_bytes;
-  if (need > mat_bytes_) {
-    if (mat_buf_) {
-      CK(cudaStreamSynchronize(s->st));  // an earlier layer's copies may still read the old buffer
-    }
-    if (m->paged && vmm_supported()) {
-      if (!mat_vmm_) mat_vmm_.reset(new PoolVmmBuf());
-      mat_vmm_->allocate(&m->paged->device_pool(), need);
-      set_session_ext_bytes(session_ext_bytes_, mat_ext_bytes_, mat_vmm_->mapped_bytes());
-      mat_buf_ = mat_vmm_->data();
-      mat_bytes_ = mat_vmm_->mapped_bytes();
-    } else {
-      free_raw_device(mat_raw_);
-      CK(cuda_alloc_device(&mat_raw_, need));
-      mat_buf_ = mat_raw_;
-      mat_bytes_ = need;
-    }
-    dev_bytes_ = fetcher_bytes_ + mat_bytes_;
+  if (need > mat_mem_.bytes()) {
+    if (!mat_mem_.empty()) CK(cudaStreamSynchronize(s->st));  // an earlier layer's copies may still read it
+    mat_mem_.count_in(&m->external_pool_bytes);
+    mat_mem_.hold(pool_of(m), need);
   }
   const size_t kv_sz = chunk.kv;
   const size_t sc_sz = chunk.scale;
   try {
-    auto* base = static_cast<uint8_t*>(mat_buf_);
+    uint8_t* const base = mat_mem_.bytes_ptr();
     uint8_t* dk = base;
     uint8_t* dv = base + kv_sz;
     float* dks = fp8 ? reinterpret_cast<float*>(base + 2 * kv_sz) : nullptr;

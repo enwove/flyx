@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/stage_lane.h"
 
-#include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/side_stream.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -38,8 +38,7 @@ void StageLane::fork(cudaStream_t pass) {
   walk_ = calendar::Walk();
   events_.clear();
   on_ = true;
-  CK(cudaEventRecord(side_.fork, pass));
-  CK(cudaStreamWaitEvent(side_.st, side_.fork, 0));
+  fork_side(side_, pass);
 }
 
 void StageLane::walk(cudaStream_t pass, const std::vector<Item>& items, bool read_order, const Copy& copy) {

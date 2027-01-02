@@ -2,7 +2,7 @@
 // Caches kept as a ring of slots whose sink and window every checkpoint copies to host memory
 // (backends/cuda/runtime/window_ring.h): their slots at the cache's edges and for the windows options may give, and,
 // on a model of the device's ring (KvRef::slot_of: a sink kept for good, the other positions in turn), what they hold
-// through prefill passes, rounds, checkpoints, restores and rewinds as runtime/runner.cpp drives them, and what a
+// through prefill passes, rounds, checkpoints, restores and rewinds as the runtime drives them, and what a
 // checkpoint's copy holds: the sink's positions and the window before its position, restored into the ring it came
 // from or loaded into one of other slots, and made at the checkpoint or as many rows later as the ring keeps it.  The
 // MTP layer's entries (a position behind the sequence's) as a sliding-window layer's rows.  The pass ring a pass wider
@@ -87,7 +87,7 @@ struct Ring {
 // A layer the ring holds, from the sequence's side.  A sliding-window layer's row at p reads [p - window + 1, p], a
 // pass from p writing p on.  The MTP layer keeps (hidden at j, token j + 1) as entry j: a pass from p writes entries
 // p - 1 on, and its first draft step at p reads its sink and [p - window, p - 1], writing entry p - 1 itself
-// (regions/layers.cpp: mtp_context, mtp_draft_attention through kv_window).  `lag`: 1 for the MTP layer's.
+// (regions/drafters.cpp: mtp_context, mtp_draft_attention through kv_window).  `lag`: 1 for the MTP layer's.
 struct Layer {
   int window = 0, sink = 0, lag = 0;
   // A pass of n rows from p, or a round of n rows from p (its rejected rows and the MTP layer's draft steps inside).

@@ -14,21 +14,23 @@
 #include <utility>
 #include <vector>
 
+#include "tests/backends/cuda/expert_destinations.h"
 #include "tests/common/check.h"
 
 namespace {
 
 using flyx::cuda::check_expert_destination;
 using flyx::cuda::ExpertDestination;
-using flyx::cuda::expert_group_destination;
-using flyx::cuda::ExpertGroupBase;
 using flyx::cuda::ExpertGroupTarget;
 using flyx::cuda::for_each_group_run;
-using flyx::cuda::GroupProjection;
 using flyx::cuda::paged_group_offsets;
 using flyx::cuda::PagedGroupOffsets;
+using flyx::cuda::PagedPlaneOffsets;
 using flyx::cuda::PagedProjectionBytes;
 using flyx::test::check;
+using flyx::test::expert_destinations;
+using flyx::test::ExpertDestinations;
+using flyx::test::ExpertGroupBase;
 
 template <class F>
 bool throws(F&& f) {
@@ -60,13 +62,13 @@ Projection make_projection(size_t E, size_t N, size_t q_row, size_t s_row, bool 
 
 // What copy_group_to_host copies into a group object of `count` experts from `first` (identity order) for one
 // projection: its payload, scales and scales an expert at the projection's offsets.
-void reference_group(const Projection& p, int first, int count, size_t data_off, size_t scales_off, size_t rs_off,
+void reference_group(const Projection& p, int first, int count, const PagedPlaneOffsets& at,
                      bool has_rs, std::vector<uint8_t>& obj) {
   const size_t ds = p.N * p.q_row, ss = p.N * p.s_row;
-  std::memcpy(obj.data() + data_off, p.payload.data() + size_t(first) * ds, size_t(count) * ds);
-  if (ss) std::memcpy(obj.data() + scales_off, p.scales.data() + size_t(first) * ss, size_t(count) * ss);
+  std::memcpy(obj.data() + at.data, p.payload.data() + size_t(first) * ds, size_t(count) * ds);
+  if (ss) std::memcpy(obj.data() + at.scales, p.scales.data() + size_t(first) * ss, size_t(count) * ss);
   if (has_rs && p.rs)
-    std::memcpy(obj.data() + rs_off, p.gains.data() + first, size_t(count) * sizeof(float));
+    std::memcpy(obj.data() + at.rs, p.gains.data() + first, size_t(count) * sizeof(float));
 }
 
 // expert_into's delivery, without the GPU: the layer's rows a chunk of `chunk` rows at a time (the staging slot's
@@ -78,56 +80,44 @@ void deliver(const Projection& p, const ExpertDestination& d, size_t chunk) {
     std::vector<uint8_t> slot_q(p.payload.begin() + r0 * p.q_row, p.payload.begin() + (r0 + nr) * p.q_row);
     std::vector<uint8_t> slot_s(p.scales.begin() + r0 * p.s_row, p.scales.begin() + (r0 + nr) * p.s_row);
     for_each_group_run(d, p.N, r0, nr, [&](const ExpertGroupTarget& g, size_t at, size_t from, size_t n) {
-      std::memcpy(g.base + g.data_off + at * p.q_row, slot_q.data() + from * p.q_row, n * p.q_row);
-      if (p.s_row) std::memcpy(g.base + g.scales_off + at * p.s_row, slot_s.data() + from * p.s_row, n * p.s_row);
+      std::memcpy(g.base + g.at.data + at * p.q_row, slot_q.data() + from * p.q_row, n * p.q_row);
+      if (p.s_row) std::memcpy(g.base + g.at.scales + at * p.s_row, slot_s.data() + from * p.s_row, n * p.s_row);
     });
   }
   if (d.rs)
     for (const ExpertGroupTarget& g : d.groups)
-      std::memcpy(g.base + g.rs_off, p.gains.data() + g.first_expert, size_t(g.count) * sizeof(float));
+      std::memcpy(g.base + g.at.rs, p.gains.data() + g.first_expert, size_t(g.count) * sizeof(float));
 }
 
 void offsets_per_group() {
   // Q4_K-like gate|up (no scale an expert) and NVFP4-like down (a scale an expert); 10 experts in groups of 4.
   const PagedProjectionBytes gu{2 * 12 * 144, 2 * 12 * 16, false}, dn{12 * 128, 12 * 16, true};
-  std::vector<ExpertGroupBase> bases(3);
   std::vector<uint8_t> storage(3);
+  std::vector<ExpertGroupBase> bases(3);
   for (size_t g = 0; g < 3; ++g) bases[g] = {storage.data() + g, g == 1};
-  for (const GroupProjection which : {GroupProjection::gate_up, GroupProjection::down}) {
-    const ExpertDestination d = expert_group_destination(10, 4, bases, gu, nullptr, dn, which);
-    const PagedProjectionBytes& p = which == GroupProjection::gate_up ? gu : dn;
-    check(d.groups.size() == 3 && d.data_stride == p.data && d.scales_stride == p.scales && d.rs == p.rs,
-          "a destination of 10 experts in groups of 4: three groups, the projection's strides");
-    bool same = true;
-    for (size_t g = 0; g < 3; ++g) {
-      const ExpertGroupTarget& t = d.groups[g];
-      const int count = g < 2 ? 4 : 2;
-      const PagedGroupOffsets o = paged_group_offsets(count, gu, nullptr, dn);
-      const bool gu_side = which == GroupProjection::gate_up;
-      same = same && t.first_expert == int(g) * 4 && t.count == count && t.base == bases[g].base &&
-             t.device == bases[g].device && t.data_off == (gu_side ? o.gu_data : o.dn_data) &&
-             t.scales_off == (gu_side ? o.gu_scales : o.dn_scales) && t.rs_off == (gu_side ? o.gu_rs : o.dn_rs);
-    }
-    check(same, "each group's offsets paged_group_offsets' of its own count (the last group short: 2 experts)");
+  const ExpertDestinations d = expert_destinations(10, 4, bases, gu, nullptr, dn);
+  check(!d.separate && d.up.groups.empty() && d.gate_up.groups.size() == 3 && d.down.groups.size() == 3 &&
+            d.gate_up.data_stride == gu.data && d.gate_up.scales_stride == gu.scales && !d.gate_up.rs &&
+            d.down.data_stride == dn.data && d.down.scales_stride == dn.scales && d.down.rs,
+        "10 experts in groups of 4: three groups, each projection's strides");
+  bool same = true;
+  for (size_t g = 0; g < 3; ++g) {
+    const int count = g < 2 ? 4 : 2;
+    const PagedGroupOffsets o = paged_group_offsets(count, gu, nullptr, dn);
+    const auto is = [&](const ExpertGroupTarget& t, const PagedPlaneOffsets& at) {
+      return t.first_expert == int(g) * 4 && t.count == count && t.base == bases[g].base &&
+             t.device == bases[g].device && t.at == at;
+    };
+    same = same && is(d.gate_up.groups[g], o.gu) && is(d.down.groups[g], o.dn);
   }
+  check(same, "each group's offsets paged_group_offsets' of its own count (the last group short: 2 experts)");
   // A separately stored up: gate, up and down each name their own planes of one object.
   const PagedProjectionBytes gate{7 * 136, 7 * 16, true}, up{7 * 136, 7 * 16, true}, down{5 * 136, 5 * 16, true};
-  const std::vector<ExpertGroupBase> one{{storage.data(), false}};
   const PagedGroupOffsets o = paged_group_offsets(3, gate, &up, down);
-  const auto g = expert_group_destination(3, 8, one, gate, &up, down, GroupProjection::gate_up).groups[0];
-  const auto u = expert_group_destination(3, 8, one, gate, &up, down, GroupProjection::up).groups[0];
-  const auto n = expert_group_destination(3, 8, one, gate, &up, down, GroupProjection::down).groups[0];
-  check(g.count == 3 && g.data_off == o.gu_data && g.scales_off == o.gu_scales && g.rs_off == o.gu_rs &&
-            u.data_off == o.up_data && u.scales_off == o.up_scales && u.rs_off == o.up_rs &&
-            n.data_off == o.dn_data && n.scales_off == o.dn_scales && n.rs_off == o.dn_rs,
+  const ExpertDestinations one = expert_destinations(3, 8, bases, gate, &up, down);
+  check(one.separate && one.gate_up.groups[0].count == 3 && one.gate_up.groups[0].at == o.gu &&
+            one.up.groups[0].at == o.up && one.down.groups[0].at == o.dn,
         "a separate layer: gate's, up's and down's planes of one group (one group larger than the layer)");
-  check(throws([&] { expert_group_destination(3, 8, one, gate, nullptr, down, GroupProjection::up); }),
-        "an up destination of a layer without a separately stored up is refused");
-  check(throws([&] { expert_group_destination(10, 4, one, gu, nullptr, dn, GroupProjection::down); }),
-        "fewer bases than groups is refused");
-  check(throws([&] { expert_group_destination(0, 4, one, gu, nullptr, dn, GroupProjection::down); }) &&
-            throws([&] { expert_group_destination(4, 0, one, gu, nullptr, dn, GroupProjection::down); }),
-        "no experts or an empty group is refused");
 }
 
 void runs_tile_chunks() {
@@ -136,7 +126,7 @@ void runs_tile_chunks() {
   d.data_stride = 5;
   for (int g = 0, first = 0; first < 13; ++g) {
     const int count = std::min(g % 3 + 1, 13 - first);  // groups of 1, 2, 3, 1, 2, 3, 1
-    d.groups.push_back({storage.data(), false, first, count, 0, 0, 0});
+    d.groups.push_back({storage.data(), false, first, count, {}});
     first += count;
   }
   const size_t N = 5, rows = 13 * N;
@@ -189,16 +179,15 @@ void groups_match_copy_out() {
       objects[g].assign(o.bytes, 0xA5);
       expected[g].assign(o.bytes, 0xA5);
       const int first = int(g * c.G);
-      reference_group(gu, first, count, o.gu_data, o.gu_scales, o.gu_rs, o.has_rs, expected[g]);
-      if (c.separate) reference_group(up, first, count, o.up_data, o.up_scales, o.up_rs, o.has_rs, expected[g]);
-      reference_group(dn, first, count, o.dn_data, o.dn_scales, o.dn_rs, o.has_rs, expected[g]);
+      reference_group(gu, first, count, o.gu, o.has_rs, expected[g]);
+      if (c.separate) reference_group(up, first, count, o.up, o.has_rs, expected[g]);
+      reference_group(dn, first, count, o.dn, o.has_rs, expected[g]);
       bases.push_back({objects[g].data(), false});
     }
-    deliver(gu, expert_group_destination(int(c.E), int(c.G), bases, gub, upp, dnb, GroupProjection::gate_up),
-            c.chunk);
-    if (c.separate)
-      deliver(up, expert_group_destination(int(c.E), int(c.G), bases, gub, upp, dnb, GroupProjection::up), c.chunk);
-    deliver(dn, expert_group_destination(int(c.E), int(c.G), bases, gub, upp, dnb, GroupProjection::down), c.chunk);
+    const ExpertDestinations d = expert_destinations(int(c.E), int(c.G), bases, gub, upp, dnb);
+    deliver(gu, d.gate_up, c.chunk);
+    if (c.separate) deliver(up, d.up, c.chunk);
+    deliver(dn, d.down, c.chunk);
     check(objects == expected, c.what);
   }
 }
@@ -209,7 +198,7 @@ void refusals() {
   d.data_stride = 100;
   d.scales_stride = 10;
   d.rs = true;
-  d.groups = {{storage.data(), false, 0, 4, 0, 0, 0}, {storage.data(), true, 4, 2, 0, 0, 0}};
+  d.groups = {{storage.data(), false, 0, 4, {}}, {storage.data(), true, 4, 2, {}}};
   check(!throws([&] { check_expert_destination(d, 6, 100, 10, true, "w"); }), "a destination of the layout is taken");
   check(throws([&] { check_expert_destination(d, 6, 96, 10, true, "w"); }) &&
             throws([&] { check_expert_destination(d, 6, 100, 12, true, "w"); }),

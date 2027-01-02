@@ -293,6 +293,11 @@ void cached() {
   m.gather_flips.fetch_add(1);
   plan_counted(&m, &round, first, m.gather_flips.load());
   require(count_of(m, &round) == first && graph_keep(s, false) == first + heads, "cached: every cache counted");
+  // A third eligible layer can split the two counted visits into separate batches.
+  cache.layers[3].tables.head = cache.layers[0].tables.head;
+  require(graph_keep(s, false) == first + heads + cache_room(1) + 2 * m.graph_prices.kernel,
+          "cached: an insertion may need one more settlement for the old visits");
+  cache.layers[3].tables.head = nullptr;
 
   // The size seq_size reports under a decode plan that leaves the second layer's cold experts to other reads (pageable
   // copies, the CPU), its count holding the first layer's cache alone, holds the graphs of a later plan that gives the
@@ -340,9 +345,9 @@ void cached() {
     plan_counted(&m, &round, next, m.gather_flips.load());
     const size_t streamed = graph_keep(s, false);
     const size_t side = kGraphForkBytes + (paged::kExpertCacheSplitForks - 1) * kGraphForkMoreBytes;
-    // Block 2 can start a second segment. Its first fork costs more than another fork in the same segment.
+    // Block 2 can start a second segment. Its first fork costs more and the first segment settles its own moves.
     require(paged::paged_dense_max_extra_segments(&m, &round) == 1 &&
-                streamed == next + heads + side + kGraphBytes + kSegForkSurcharge,
+                streamed == next + heads + side + kGraphBytes + kSegForkSurcharge + 2 * m.graph_prices.kernel,
             "cached: the inline split leaves room for early products after a dense rebind");
     st.dense_objs.back().currently_resident = true;
     m.gather_flips.fetch_add(1);
@@ -630,6 +635,39 @@ void dense_ring_headroom() {
   s.graph_held = full_keep.own;
   require(!make_graph_room(&s, 1),
           "dense_ring_headroom: make_graph_room refuses to spill past parts.own into lent batch memory");
+  // Two recent graphs fill the room. One can give way after two rounds, both after five.
+  s.seq_no = s.read_no = 20;
+  auto& older = s.graph[{&flat_plain, 0}];
+  auto& newer = s.graph[{&flat_wide, 0}];
+  older.bytes = full_keep.own / 2;
+  newer.bytes = full_keep.own - older.bytes;
+  older.used = s.seq_no + 2 - kGraphRecent;
+  newer.used = s.seq_no + 5 - kGraphRecent;
+  older.gather_gen = newer.gather_gen = m.paged ? m.opened_epoch.load() : 0;
+  require(!make_graph_room(&s, older.bytes) && s.graph_retry == 22 && s.graph.size() == 2,
+          "a capture can retry when the first protected graph ages out");
+  require(!make_graph_room(&s, older.bytes + 1) && s.graph_retry == 25 && s.graph.size() == 2,
+          "a capture needing both graphs waits for both");
+  s.seq_no = s.read_no = 22;
+  require(make_graph_room(&s, older.bytes) && s.graph.size() == 1 && s.graph_held == newer.bytes,
+          "only the expired graph gives up its room at retry");
+  m.capturing_graphs = FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH;
+  BatchKey key;
+  key.n = 2;
+  key.seqs[1].seq = uintptr_t(&s);
+  auto& batch = m.batch->graphs[key];
+  batch.gather_gen = newer.gather_gen;
+  batch.ran[1] = s.seq_no + 1 - kGraphRecent;
+  batch.share = full_keep.total() - newer.bytes;
+  s.graph_held += batch.share;
+  require(!make_graph_room(&s, batch.share) && s.graph_retry == 23,
+          "a shared graph ages by this session's launches and frees only its share");
+  require(!make_graph_room(&s, batch.share + 1) && s.graph_retry == 25,
+          "a shared graph's share alone cannot cover a larger capture");
+  m.batch->graphs.clear();
+  s.graph.clear();
+  s.seq_no = s.read_no = s.graph_retry = 0;
+  s.graph_held = full_keep.own;
   m.capturing_graphs = FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH;
   require(make_graph_room(&s, 1),
           "dense_ring_headroom: make_graph_room allows using batch share when BATCH bit is set");
@@ -642,9 +680,9 @@ void dense_ring_headroom() {
   for (flyx_plan* p : {&flat_plain, &flat_wide, &flat_over_max, &adaptive, &sub1, &sub3}) forget_graphs(&m, p);
 
   // 5) Exact node-sequence verification of paged_dense_max_extra_segments() with block_to_dense populated:
-  //    verify L = 1 (L + 1 = 2) and L = 4 (L + 1 = 5), and exhaustively check all 3^4 = 81 {resident, streamed,
-  //    cpu_split} assignments against decode_dense_plan_segments() for soundness and exact tightness.
-  for (int L : {1, 4}) {
+  //    L = 1 and L = 4 layers of one part (L + 1 narrow, L wide) and of two (2 L), and every one of the 3^L {resident,
+  //    streamed, cpu_split} assignments against decode_dense_plan_segments() for soundness and exact tightness.
+  for (const auto& [L, cut] : {std::pair(1, false), {4, false}, {1, true}, {4, true}}) {
     flyx_bmodel dm(options);
     dm.graph_prices = graph_prices(120);
     // Blocks: 0 = Embed, [1 + 2*l] = L_l.Attn, [2 + 2*l] = L_l.Mlp, [1 + 2*L] = Head.
@@ -665,14 +703,16 @@ void dense_ring_headroom() {
       o.kind = kind;
       o.layer_index = layer;
       o.blocks = blks;
-      o.cpu_lo = 0;
+      o.packed_bytes = 8192;
+      if (cut && cpu_hi > 0) o.lead_blocks = 1, o.lead_bytes = 4096;
+      o.cpu_lo = o.lead_bytes;
       o.cpu_hi = cpu_hi;
       dm.paged_weights->dense_objs.push_back(std::move(o));
       for (int bi : blks) dm.paged_weights->block_to_dense[bi] = idx;
     };
     push_dense_obj(paged::ObjectClass::embed_weights, -1, {0}, 0);
     for (int l = 0; l < L; ++l)
-      push_dense_obj(paged::ObjectClass::dense_weights, l, {1 + 2 * l, 2 + 2 * l}, /*cpu_hi=*/4096);
+      push_dense_obj(paged::ObjectClass::dense_weights, l, {1 + 2 * l, 2 + 2 * l}, /*cpu_hi=*/8192);
     push_dense_obj(paged::ObjectClass::head_weights, -1, {1 + 2 * L}, 0);
 
     auto init_dense_plan = [&](flyx_plan& p, int width) {
@@ -696,8 +736,9 @@ void dense_ring_headroom() {
     init_dense_plan(p_wide, FLYX_MAX_ROWS);
     const size_t bound_narrow = paged::paged_dense_max_extra_segments(&dm, &p_narrow);
     const size_t bound_wide = paged::paged_dense_max_extra_segments(&dm, &p_wide);
-    require(bound_narrow == static_cast<size_t>(L + 1) && bound_wide == static_cast<size_t>(L),
-            "dense_ring_headroom: node-walking bound yields L + 1 narrow and L wide");
+    require(bound_narrow == static_cast<size_t>(cut ? 2 * L : L + 1) &&
+                bound_wide == static_cast<size_t>(cut ? 2 * L : L),
+            "dense_ring_headroom: node-walking bound yields 2 L for layers cut in two, else L + 1 narrow and L wide");
 
     int combos = 1;
     for (int l = 0; l < L; ++l) combos *= 3;
@@ -705,7 +746,7 @@ void dense_ring_headroom() {
     for (int mask = 0; mask < combos; ++mask) {
       dm.paged_weights->dense_ring.member.clear();
       bool any_ring = false, any_cpu = false;
-      int tmp = mask;
+      int tmp = mask, last_slot = 1;
       for (int l = 0; l < L; ++l) {
         const int mode = tmp % 3;  // 0 = resident, 1 = streamed, 2 = cpu_split
         tmp /= 3;
@@ -713,6 +754,9 @@ void dense_ring_headroom() {
         mlp.paged_cpu_mlp = (mode == 2);
         if (mode == 1 || mode == 2) {
           dm.paged_weights->dense_ring.member.insert(static_cast<size_t>(1 + l));
+          paged::DenseObject& obj = dm.paged_weights->dense_objs[static_cast<size_t>(1 + l)];
+          obj.cpu_split = cut && mode == 2;
+          last_slot = obj.take_slots(last_slot);
           any_ring = true;
         }
         if (mode == 2) any_cpu = true;

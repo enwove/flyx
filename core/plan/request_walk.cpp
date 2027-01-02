@@ -47,31 +47,38 @@ ManifestRequest decode_request(const PlanRequest& req, int width, int64_t capaci
   return mr;
 }
 
-uint64_t held_granule_of(const RuntimeStateSnapshot& st) {
-  return (st.vmm_cost && st.vmm_cost->granule_bytes > 0) ? st.vmm_cost->granule_bytes : st.held_granule_bytes;
-}
-
-PassWalkContract walk_contract_of(const RuntimeStateSnapshot& st, int phase, uint64_t carried_prefill_bytes) {
-  PassWalkContract c;
-  c.phase = phase;
-  c.active_classes_mask = st.active_classes_mask;
-  c.vmm = st.vmm_cost;
-  c.held_granule_bytes = st.held_granule_bytes;
-  c.include_lent_in_arena = st.include_lent_in_arena;
-  c.carried_prefill_bytes = carried_prefill_bytes;
-  c.stage_ring_floor_bytes = st.stage_ring_floor_bytes;
-  return c;
-}
-
 WalkOptions state_walk_options(const RuntimeStateSnapshot& st, int phase, uint64_t carried_prefill_bytes) {
-  return pass_walk_options(walk_contract_of(st, phase, carried_prefill_bytes));
+  WalkOptions o;
+  o.decode = phase == 1;
+  o.stream_arena_kind_mask = st.active_classes_mask;
+  o.held_granule_bytes = st.held_granule_bytes;
+  if (o.decode) return o;
+  o.carried_prefill_bytes = carried_prefill_bytes;
+  o.stage_ring_floor_bytes = st.stage_ring_floor_bytes;
+  return o;
 }
 
 void stamp_walk_contract(UnifiedPlan* out, const WalkOptions& wopt, uint64_t carried_prefill_bytes) {
   out->walk_arena_mask = wopt.stream_arena_kind_mask;
-  out->walk_include_lent = wopt.include_lent_in_arena;
   out->walk_granule_bytes = wopt.held_granule_bytes;
   out->walk_carried_prefill_bytes = carried_prefill_bytes;
+}
+
+WalkSource bind_source_of(const UnifiedPlan& p, const HandPlanShape& shape, uint32_t active_classes_mask) {
+  WalkSource s;
+  s.phase = p.phase;
+  s.walk_plan = &p.walk_plan;
+  s.manifest = p.manifest.get();
+  s.layout_hash = p.layout_hash;
+  s.shape = shape;
+  s.hashed_classes_mask = active_classes_mask;
+  s.kv_indexed = p.kv_indexed;
+  s.resident_keys = &p.resident_keys;
+  s.host_read_keys = &p.host_read_keys;
+  s.host_compute_keys = &p.host_compute_keys;
+  s.off_gpu_keys = &p.off_gpu_keys;
+  s.hand_plan = p.manual_origin ? &p.hand_plan : nullptr;
+  return s;
 }
 
 HostTierFacts host_tier_facts_of(const RuntimeStateSnapshot& st) {

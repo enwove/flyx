@@ -1,17 +1,15 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The tiny NemoChonk fixtures tests/e2e/make_nemochonk.py makes, as the model-layer tests open them: each flavour's
-// per-block arrays and shapes, the file sets a flavour's golden file lists, and a model opened from its files.
+// per-block arrays and shapes, and the file sets a flavour's golden file lists.
 #pragma once
 
 #include <fstream>
-#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "core/interfaces/model.h"
-#include "core/modelfile/modelfile.h"
 #include "nlohmann/json.hpp"
+#include "tests/models/open_files.h"
 
 namespace flyx::test::nemochonk {
 
@@ -28,26 +26,6 @@ inline const Flavour kFlavours[] = {
     {"nano", {"M-", "M", "*E", "ME", "M", "*E", "ME", "M-"}, 2, 16, 4, 16, 4, 64, 128, 192, false, true, 0.0},
     {"flash", {"M-", "M", "*E", "ME", "ME", "M", "*E", "ME", "M-"}, 4, 32, 8, 24, 6, 96, 160, 224, true, false, -20.0},
 };
-
-// A model and the file it maps (declared first: it outlives the model).
-struct Opened {
-  std::unique_ptr<ModelFile> file = std::make_unique<ModelFile>();
-  std::unique_ptr<interfaces::Model> model;
-  std::string error;
-};
-
-// path's model with its drafter sidecars and its vision projectors beside it.
-inline Opened open_files(const std::string& path, const std::vector<std::string>& sidecars = {},
-                         const interfaces::ModelOptions& o = {}, const std::vector<std::string>& projectors = {}) {
-  Opened r;
-  if (!r.file->open(path, &r.error)) return r;
-  for (const std::string& s : sidecars)
-    if (!r.file->add(s, &r.error, {}, ModelFile::CompanionRole::Drafter)) return r;
-  for (const std::string& s : projectors)
-    if (!r.file->add(s, &r.error, {}, ModelFile::CompanionRole::Projector)) return r;
-  r.model = interfaces::open_model(*r.file, o, &r.error);
-  return r;
-}
 
 // The files of every set of a flavour's golden file (dir/golden_nemochonk_<flavour>.json): the model's, then its
 // sidecars'.

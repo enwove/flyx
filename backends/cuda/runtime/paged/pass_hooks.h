@@ -60,12 +60,12 @@ class PagedPassScope {
   // preload, the first pulls, a K/V pointer or mapping): whether a published plan matches the pass (its rows, sub-rows,
   // order and phase, aligned slices, no pass in flight) and, when one does, `needs` -- every step the traversal will
   // open, in order, with its ops' workspace (step_preflight.h) -- against the plan's steps.  Refuses a step whose
-  // workspace does not fit the plan's arena bytes, its declaration or the workspace's reserved VA (std::out_of_range),
-  // or, where begin_step binds by the plan's step (paged weights, or row results the row scope binds), a step the plan
-  // lists elsewhere or a plan step the traversal never opens (std::logic_error).  A refusal changes nothing.  Without
-  // a matching plan, an active pass reads its weights where the last publish bound them (no step rebinds them): it is
-  // refused (std::logic_error) where a step it opens reads a weight the live plan streams whose fixed VA has no device
-  // pages -- the plan's own steps alone map that weight -- and admitted otherwise; inactive: admitted, nothing checked.
+  // workspace does not fit the bytes the plan packed for it (std::out_of_range), or, where begin_step binds by the
+  // plan's step (paged weights, or row results the row scope binds), a step the plan lists elsewhere or a plan step the
+  // traversal never opens (std::logic_error).  A refusal changes nothing.  Without a matching plan, an active pass
+  // reads its weights where the last publish bound them (no step rebinds them): it is refused (std::logic_error) where a
+  // step it opens reads a weight the live plan streams whose fixed VA has no device pages -- the plan's own steps alone
+  // map that weight -- and admitted otherwise; inactive: admitted, nothing checked.
   // `opens[i]`: whether the traversal opens needs[i] (a span it skips whole reads nothing); empty: every need.
   static PassAdmission admit(flyx_bmodel* m, int pass_rows, int sub_rows, bool layer_major, bool active,
                              flyx_seq* seq, bool aligned_slices, const std::vector<StepNeed>& needs,
@@ -91,7 +91,7 @@ class PagedPassScope {
   ~PagedPassScope();
 
   // Begin one manifest step matching (kind, visit, slice). Drives StepExecutor::begin_step when a matching plan is
-  // active, and returns the step's workspace base (arena address when packed in the transient arena, or fixed VA).
+  // active, and returns the step's workspace base: its place in the arena, or without a plan the fixed VA's.
   uint8_t* begin_step(int kind, int visit, int slice, size_t min_ws_bytes);
 
   // Issue the deferred pull_for_next for the active step after its compute kernels have been enqueued.
@@ -100,7 +100,7 @@ class PagedPassScope {
   // End the current manifest step. Drives StepExecutor::end_step when a matching plan is active.
   void end_step();
 
-  // Ensure workspace covers `bytes` for a standalone non-step node or intra-step op (e.g. head after res_mix).
+  // A workspace of `bytes` at least for a node outside every step.
   uint8_t* map_workspace_only(size_t bytes);
 
   // Carve op-specific views into the active workspace and zero GEMM tile counters when workspace grew or moved.
@@ -131,7 +131,9 @@ class PagedPassScope {
                               flyx_seq* seq, bool aligned_slices);
   // The published plan's steps as `seq`'s pass sees them: the active classes' pieces, the owner's alone.
   static StepLists active_lists(flyx_bmodel* m, flyx_seq* seq);
-  void refresh_ws_base(size_t prev_mapped);
+  // The workspace of what no plan's step packed in the arena: the sequence's own, else mapped at its fixed VA.
+  uint8_t* workspace_at_own_address(size_t bytes);
+  size_t mapped_workspace_bytes() const;
   // own_ws_'s workspace for `bytes`: the sequence's own.bound_ws (std::out_of_range past it).
   uint8_t* own_workspace(size_t bytes);
 
@@ -159,7 +161,6 @@ class PagedPassScope {
   VmmStats direct_vmm_{};
   size_t pass_peak_ws_bytes_ = 0;
   size_t pass_peak_lent_bytes_ = 0;
-  uint64_t direct_grows_ = 0;
 };
 
 }  // namespace flyx::cuda::paged

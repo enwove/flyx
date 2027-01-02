@@ -35,30 +35,37 @@ FLYX_HYBRID_HD inline uint32_t hybrid_next_gen(uint32_t gen) {
   return next ? next : 1;
 }
 
+// One matrix of an expert where the CPU reads it: its first row and their scales (host pages), and its gain
+// (ExpertMat::rs).
+struct HybridPlanes {
+  uint64_t payload = 0, scales = 0;
+  float gain = 1.f;
+};
 struct HybridJob {
-  uint64_t payload = 0, scales = 0;            // gate|up (or gate) first row and scales (host pages)
-  uint64_t up_payload = 0, up_scales = 0;      // separately stored up first row and scales (up_dtype != 0)
-  uint64_t down_payload = 0, down_scales = 0;  // down first row and scales (whole-expert mode; 0: gate|up only)
-  float gain = 1.f;                            // gate|up (or gate) gain (ExpertMat::rs), 1 without one
-  float up_gain = 1.f;                         // separately stored up gain (ExpertMat::rs), 1 without one
-  float down_gain = 1.f;                       // down gain (ExpertMat::rs), 1 without one
+  HybridPlanes gate_up, up, down;  // gate|up, or the gate and its up; down where the CPU computes it (HybridWork)
   int32_t rows = 0;
   int32_t x_rows[kHybridMaxRows]{};    // the round rows whose inputs it takes
   int32_t out_rows[kHybridMaxRows]{};  // its rows' places in `out`: the visit's CPU pairs (HybridVisit)
 };
 
-struct HybridMailbox {
+// What a visit asks for of each of its experts.
+struct HybridWork {
+  int32_t dtype = 0, K = 0, N = 0;  // gate|up's block type, inputs and columns
+  int32_t up_dtype = 0;  // 0: one gate|up matrix; else the block type of an up stored apart (N / 2 rows each)
+  int32_t down_dtype = 0, down_N = 0, I = 0;  // down_dtype 0: gate|up only; else the whole expert, its down in `out`
+  float situ_beta = 0.f, situ_linear_beta = 0.f;
+  // Whole experts without a gate (1): N == I up columns, relu2 of act_limit (0: the plain square) in place of SiTU.
+  int32_t gateless = 0;
+  float act_limit = 0.f;
+  int half() const { return up_dtype ? N / 2 : N; }  // the columns of gate|up's one matrix, or of each of its two
+};
+
+struct HybridMailbox : HybridWork {
   alignas(64) volatile uint32_t doorbell;  // the GPU's: the generation it asks for
   volatile uint32_t* cache_busy;  // the layer's mapped flag, or null for experts outside the cache
   alignas(64) volatile uint32_t ticket;    // the CPU's: the generation it answered
-  alignas(64) int32_t dtype, K, N, jobs, active_rows;  // the visit's block type, inputs, gate|up columns, jobs and active rows
-  int32_t up_dtype;                        // 0: stacked gate|up; else separately stored up block type (N/2 rows each)
+  alignas(64) int32_t jobs, active_rows;   // the visit's
   int32_t work_kind;                       // 0: cold experts; anything else is refused
-  int32_t down_dtype, down_N, I;           // down_dtype == 0: gate|up only; else whole-expert -> down in `out`
-  float situ_beta, situ_linear_beta;
-  // Whole experts without a gate (1): N == I up columns, relu2 of act_limit (0: the plain square) in place of SiTU.
-  int32_t gateless;
-  float act_limit;
   // Where the inputs and outputs start (bytes from the mailbox) and the outputs' row length in floats, fixed when the
   // mailbox is made for the widest layer it serves.
   uint32_t x_at, dx_at, ds_at, out_at, ld_out, rows, K_max, N_max;
@@ -82,8 +89,8 @@ inline void hybrid_answer(HybridMailbox* box, uint32_t ticket) {
   box->ticket = ticket;
 }
 
-// Rows held as bfloat16 in the block-type fields here (HybridMailbox::dtype, up_dtype, down_dtype, HybridPublish's):
-// a number of its own, for 0 is none there and FLYX_DT_BF16 is 0.  No flyx_dtype has it.
+// Rows held as bfloat16 in the block-type fields here (HybridWork::dtype, up_dtype, down_dtype): a number of its own,
+// for 0 is none there and FLYX_DT_BF16 is 0.  No flyx_dtype has it.
 constexpr int kColdBf16Rows = 64;
 
 // The hybrid workers' fast whole-expert CPU dots (cold_q8.cpp / cold_dot.cpp, Gate 4): block types read from the
@@ -169,6 +176,23 @@ FLYX_HYBRID_HD inline size_t cold_row_scale_bytes(int dtype, int K) {
     case FLYX_DT_GGML_NVFP4: return size_t(K) / 16;
     default: return 0;
   }
+}
+
+// Whether the CPU computes such experts, in a mailbox for rows of up to K_max inputs and N_max outputs.
+inline bool hybrid_work_fits(const HybridWork& w, uint32_t K_max, uint32_t N_max) {
+  const auto whole_blocks = [](int dtype, int cols) {
+    const int align = cold_split_block_align(dtype);
+    return align > 0 && cols > 0 && cols <= kColdSplitMaxK && cols % align == 0;
+  };
+  const int out = w.down_dtype ? w.down_N : w.N;
+  if (!whole_blocks(w.dtype, w.K) || uint32_t(w.K) > K_max || w.N <= 0 || out <= 0 || uint32_t(out) > N_max)
+    return false;
+  if (w.up_dtype &&
+      (!whole_blocks(w.up_dtype, w.K) || !cold_hybrid_same_inputs(w.dtype, w.up_dtype) || w.N % 2 != 0))
+    return false;
+  if (w.gateless && !cold_hybrid_gateless(w.dtype, w.up_dtype, w.down_dtype, w.act_limit)) return false;
+  return !w.down_dtype || (cold_hybrid_whole_pair(w.dtype, w.down_dtype) && whole_blocks(w.down_dtype, w.I) &&
+                           (w.gateless ? w.I : 2 * w.I) == w.N);
 }
 
 // The bytes of a mailbox for layers of up to K inputs and N gate|up columns, and its layout: room for float32 inputs.

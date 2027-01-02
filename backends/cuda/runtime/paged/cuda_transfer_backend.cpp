@@ -141,6 +141,8 @@ void CudaTransferBackend::bg_wait(const std::vector<void*>& events) {
     if (ev) CK(cudaStreamWaitEvent(tail_, static_cast<cudaEvent_t>(ev), 0));
 }
 
+void CudaTransferBackend::bg_mark(void* event) { CK(cudaEventRecord(static_cast<cudaEvent_t>(event), tail_)); }
+
 void CudaTransferBackend::bg_chunk_start(int slot) {
   if (!bg_start_[slot]) bg_start_[slot].create(cudaEventDefault);
   CK(cudaEventRecord(bg_start_[slot], tail_));

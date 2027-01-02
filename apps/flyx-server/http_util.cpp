@@ -144,6 +144,27 @@ bool read_ignore_eos(const ojson& body, Request* in, std::string* err) {
   return read_optional_bool(body, "ignore_eos", &in->gen.ignore_eos, err);
 }
 
+bool read_workload(const ojson& body, plan::WorkloadChoice* out, std::string* err,
+                   const plan::WorkloadChoice* load_defaults) {
+  plan::WorkloadChoice read = load_defaults ? *load_defaults : plan::WorkloadChoice{};
+  if (const auto kind = body.find("workload"); kind != body.end() && !kind->is_null()) {
+    plan::WorkloadKind parsed;
+    if (!kind->is_string() || !plan::parse_workload_kind(kind->get<std::string>(), &parsed))
+      return *err = plan::kWorkloadKindRefusal, false;
+    read.kind = parsed;
+  }
+  if (const auto weight = body.find("first_output_weight"); weight != body.end() && !weight->is_null()) {
+    if (load_defaults && *weight == "auto")
+      read.first_output_weight.reset();
+    else if (weight->is_number() && plan::valid_first_output_weight(weight->get<double>()))
+      read.first_output_weight = weight->get<double>();
+    else
+      return *err = plan::kFirstOutputWeightRefusal, false;
+  }
+  *out = read;
+  return true;
+}
+
 bool read_optional_string(const ojson& body, const char* key, std::string* value, std::string* err) {
   const auto field = body.find(key);
   if (field == body.end() || field->is_null()) return true;
@@ -649,81 +670,55 @@ bool is_allowed_lan_host(const Server& s, const httplib::Request& req, std::stri
 
 bool is_sep(char c) { return c == '\\' || c == '/'; }
 
-// Lexically normalize a Windows UNC path (\\server\share\...) into lowercased components without touching the
-// filesystem or network. Returns false for Win32 device namespaces (\\?\, \\.\) or traversal escaping the share.
-bool normalize_unc_components(std::string_view raw, std::vector<std::string>* out) {
-  out->clear();
-  if (!is_unc_or_device_path(raw, /*windows_paths=*/true)) return false;
-  size_t i = 0;
-  while (i < raw.size() && is_sep(raw[i])) ++i;
-  while (i < raw.size()) {
-    size_t j = i;
-    while (j < raw.size() && !is_sep(raw[j])) ++j;
-    const std::string seg = ascii_lower(raw.substr(i, j - i));
-    if (out->empty() && (seg == "?" || seg == ".")) return false;  // \\?\ or \\.\ device namespace
-    if (seg == ".") {
-      if (out->size() < 2) return false;
-    } else if (seg == "..") {
-      if (out->size() <= 2) return false;  // cannot climb above \\server\share
-      out->pop_back();
-    } else if (!seg.empty()) {
-      out->push_back(seg);
-    }
-    i = j;
-    while (i < raw.size() && is_sep(raw[i])) ++i;
-  }
-  return out->size() >= 2;
-}
-
 bool has_drive_letter(std::string_view raw) {
   return raw.size() >= 2 && std::isalpha(static_cast<unsigned char>(raw[0])) && raw[1] == ':';
 }
 
-// Lexically normalize an absolute Windows drive path (X:\a\b) into lowercased drive letter + path components.
-// Rejects drive-relative paths (X:foo) and traversal climbing past the drive root.
-bool normalize_drive_components(std::string_view raw, char* drive_out, std::vector<std::string>* out) {
-  out->clear();
-  if (!has_drive_letter(raw)) return false;
-  if (raw.size() >= 3 && !is_sep(raw[2])) return false;  // drive-relative X:foo
-  *drive_out = static_cast<char>(ascii_lower_byte(static_cast<unsigned char>(raw[0])));
-  size_t i = 2;
-  while (i < raw.size() && is_sep(raw[i])) ++i;
-  while (i < raw.size()) {
-    size_t j = i;
-    while (j < raw.size() && !is_sep(raw[j])) ++j;
-    const std::string seg = ascii_lower(raw.substr(i, j - i));
-    if (seg == "..") {
-      if (out->empty()) return false;
+// Appends the components of `path` to `out`, "." and ".." resolved: false where one of the first `root`, which name a
+// share or a drive, is no name, or a ".." climbs above them.
+bool push_components(std::string_view path, size_t root, std::vector<std::string>* out) {
+  for (size_t i = 0;;) {
+    while (i < path.size() && is_sep(path[i])) ++i;
+    if (i == path.size()) return true;
+    size_t end = i;
+    while (end < path.size() && !is_sep(path[end])) ++end;
+    const std::string_view name = path.substr(i, end - i);
+    i = end;
+    if (name == ".") {
+      if (out->size() < root) return false;
+    } else if (name == "..") {
+      if (out->size() <= root) return false;
       out->pop_back();
-    } else if (!seg.empty() && seg != ".") {
-      out->push_back(seg);
+    } else {
+      out->emplace_back(name);
     }
-    i = j;
-    while (i < raw.size() && is_sep(raw[i])) ++i;
   }
-  return true;
+}
+
+// Lexically normalize an absolute Windows path into its lowercased components, without touching the filesystem or
+// network: a UNC path's server (after "\\", which no drive has) and share first, or its drive ("c:").  Returns false
+// for Win32 device namespaces (\\?\, \\.\), drive-relative paths (X:foo) and traversal climbing past the share or the
+// drive's root.
+bool normalize_windows_path(std::string_view raw, std::vector<std::string>* out) {
+  out->clear();
+  const std::string path = ascii_lower(raw);
+  if (is_unc_or_device_path(path, /*windows_paths=*/true)) {
+    if (!push_components(path, /*root=*/2, out) || out->size() < 2 || out->front() == "?") return false;
+    out->front().insert(0, "\\\\");
+    return true;
+  }
+  if (!has_drive_letter(path) || (path.size() >= 3 && !is_sep(path[2]))) return false;
+  out->push_back(path.substr(0, 2));
+  return push_components(std::string_view(path).substr(2), /*root=*/1, out);
 }
 
 bool under_configured_models_dir(const std::vector<std::string>& models_dirs, std::string_view raw) {
-  if (is_unc_or_device_path(raw, /*windows_paths=*/true)) {
-    std::vector<std::string> target;
-    if (!normalize_unc_components(raw, &target)) return false;
-    for (const std::string& root : models_dirs) {
-      std::vector<std::string> base;
-      if (!normalize_unc_components(root, &base)) continue;
-      if (target.size() >= base.size() && std::equal(base.begin(), base.end(), target.begin())) return true;
-    }
-    return false;
-  }
-  char drive = 0;
-  std::vector<std::string> target;
-  if (!normalize_drive_components(raw, &drive, &target)) return false;
-  for (const std::string& root : models_dirs) {
-    char base_drive = 0;
-    std::vector<std::string> base;
-    if (!normalize_drive_components(root, &base_drive, &base) || base_drive != drive) continue;
-    if (target.size() >= base.size() && std::equal(base.begin(), base.end(), target.begin())) return true;
-  }
+  std::vector<std::string> target, base;
+  if (!normalize_windows_path(raw, &target)) return false;
+  for (const std::string& root : models_dirs)
+    if (normalize_windows_path(root, &base) && target.size() >= base.size() &&
+        std::equal(base.begin(), base.end(), target.begin()))
+      return true;
   return false;
 }
 
@@ -842,29 +837,11 @@ bool resolve_windows_reparse_target(std::string_view link_prefix, std::string_vi
   if (!has_drive_letter(link_prefix)) return false;
   const std::string drive(link_prefix.substr(0, 2));
   std::vector<std::string> comps;
-  auto push_components = [&](std::string_view part) -> bool {
-    size_t i = 0;
-    while (i < part.size() && is_sep(part[i])) ++i;
-    while (i < part.size()) {
-      size_t j = i;
-      while (j < part.size() && !is_sep(part[j])) ++j;
-      const std::string_view seg = part.substr(i, j - i);
-      if (seg == "..") {
-        if (comps.empty()) return false;
-        comps.pop_back();
-      } else if (!seg.empty() && seg != ".") {
-        comps.emplace_back(seg);
-      }
-      i = j;
-      while (i < part.size() && is_sep(part[i])) ++i;
-    }
-    return true;
-  };
   if (!is_sep(norm[0])) {
-    if (!push_components(link_prefix.substr(2))) return false;
+    if (!push_components(link_prefix.substr(2), /*root=*/0, &comps)) return false;
     if (!comps.empty()) comps.pop_back();  // parent directory of the link itself
   }
-  if (!push_components(norm)) return false;
+  if (!push_components(norm, /*root=*/0, &comps)) return false;
   *resolved = drive + "\\";
   for (size_t k = 0; k < comps.size(); ++k) {
     if (k > 0) resolved->push_back('\\');
@@ -1063,6 +1040,10 @@ bool parse_json_object(const httplib::Request& req, httplib::Response& res, ojso
   return false;
 }
 
+bool read_body(const Server& s, const httplib::Request& req, httplib::Response& res, ojson* body, bool anthropic) {
+  return require_auth(s, req, res, anthropic) && parse_json_object(req, res, body, anthropic);
+}
+
 int query_int(const httplib::Request& req, const char* name, int dflt, int lo, int hi) {
   if (!req.has_param(name)) return dflt;
   long long v = 0;
@@ -1119,6 +1100,12 @@ bool admit_job(Server* s, httplib::Response& res, Request in, const char* api, c
     else send_openai_error(res, 400, err);
     return false;
   }
+  if (!read_workload(body, &in.gen.workload, &err)) {
+    if (anthropic) send_anthropic_error(res, 400, err);
+    else send_openai_error(res, 400, err);
+    return false;
+  }
+  in.gen.streams = stream;
   if (!serving(s, res, &out->served, anthropic)) return false;
   const bool images = std::any_of(in.messages.begin(), in.messages.end(), [](const ChatMessage& message) {
     return std::any_of(message.parts.begin(), message.parts.end(), [](const auto& part) {

@@ -9,7 +9,7 @@
 //   run_paged_gather      the gathered round, bit for bit the direct one.
 // Bits: every pair is one dp4a sum of the same kernel configuration (moe_dp4a_cfg by the round's rows) over the same
 // staged inputs, whether its expert is read through the group table (bank {0, E}) or from its copy (bank {E, M}); the
-// down pairs are reduced once in moe_sum_slots, k_moe_weighted_sum's order, as the direct round's launch_weighted_sum.
+// down pairs are reduced once in moe_sum_slots, k_moe_weighted_sum's order, as the direct round's.
 // Only existing kernels run; nothing here launches a kernel of its own.
 #pragma once
 
@@ -28,8 +28,8 @@
 namespace flyx::cuda {
 
 // A MoE layer as its paged groups hold it (paged::paged_gather_layer).  gate, up, down: the whole-layer matrices (every
-// expert, bind_paged_layer_mats: shape, dtype and which planes exist; the GEMMs read the groups through the tables);
-// where gate and up are one matrix (a gateless layer's: its up), gate is it and up is empty.
+// expert: shape, dtype and which planes exist; the GEMMs read the groups through the tables); where gate and up are one
+// matrix (a gateless layer's: its up), gate is it and up is empty.
 struct PagedGatherLayer {
   ExpertMat gate, up, down;
   PagedProjectionPlanes gate_planes, up_planes, down_planes;
@@ -78,13 +78,12 @@ inline void check(cudaError_t e, const char* what) {
   if (e != cudaSuccess) throw std::runtime_error(std::string("paged gather: ") + what + ": " +
                                                  cudaGetErrorString(e));
 }
-inline ExpertGroupTable table(const PagedGatherLayer& l, const ExpertMat& w, const PagedProjectionPlanes& p) {
-  return expert_group_table(l.group_bases, l.group_experts, l.has_rs, w, p);
+inline ExpertMat in_groups(const PagedGatherLayer& l, const ExpertMat& w, const PagedProjectionPlanes& p) {
+  return with_table(w, expert_group_table(l.group_bases, l.group_experts, l.has_rs, w, p));
 }
-// moe_layer's sep_table: a separately stored projection whose rounds read their groups through the table on the
-// packed 8-bit block kernels (and NVFP4 planes under moe_nvfp4_rounds=q8; bind_weights keeps such a layer's captured
-// rounds across base swaps).
-inline bool table_type(const ExpertMat& w, bool nvfp4_q8 = false) {
+// A separately stored projection whose rounds run on the 8-bit block kernels (moe_separate_pairs), NVFP4 planes under
+// moe_nvfp4_rounds=q8 among them.
+inline bool blocks_type(const ExpertMat& w, bool nvfp4_q8 = false) {
   if (nvfp4_q8 && !w.packed() && w.q && w.s) return true;
   return w.packed() && w.blk.q8 && !w.blk.mxfp8 && !w.blk.mxfp8_q8 && !w.blk.bf16 &&
          w.blk.dtype != FLYX_DT_GGML_MXFP4;
@@ -108,29 +107,39 @@ inline bool paged_separate_can_fuse_gu(const PagedGatherLayer& l, int rows) {
   return same_q8_fmt && l.gate.N == l.inter && l.up.N == l.inter && rows <= FLYX_MAX_ROWS && moe_act_base(l.act);
 }
 
-// How a round of l runs gate|up: `up` the up of a gate and up run in one launch (null: one matrix, or two launches);
-// its output the activations in 8 bits (q8_out: moe_q8_out_in of r.act), else rows of `ld` at `out`, activated
-// (fuse_act) or for moe_act_rows.
-struct GateUp {
-  const ExpertMat* up = nullptr;
-  bool q8_out = false, fuse_act = false;
-  float* out = nullptr;
-  int ld = 0;
-};
-inline GateUp gate_up_of(const PagedGatherLayer& l, const PagedGatherRound& r, bool fuse) {
+// A round's gate|up over l's experts where they lie: gate and up in one launch where `fuse` and they can (W_up; else W
+// is the gate alone), the activations in 8 bits in r.act where the kernel writes them so (out_q8), else activated in
+// r.act (fuse_act) or raw in r.gu, for moe_act_rows.
+inline MoeGateUp gate_up_of(const PagedGatherLayer& l, const PagedGatherRound& r, bool fuse) {
+  using namespace paged_gather_detail;
   const int I = l.inter;
   const bool gateless = l.act.kind == FLYX_MOE_RELU2;
-  GateUp gu;
+  MoeGateUp p;
+  p.x = r.x, p.ldx = l.hidden;
+  p.W = in_groups(l, l.gate, l.gate_planes);
+  p.eidx = r.ids, p.rows = r.rows, p.top_k = l.top_k, p.I = I, p.K = l.hidden;
+  p.act = l.act;
   if (l.separate()) {
     fuse = fuse && paged_separate_can_fuse_gu(l, r.rows);
-    if (fuse) gu.up = &l.up;
+    if (fuse) p.W_up = in_groups(l, l.up, l.up_planes);
   }
-  gu.q8_out = fuse && r.act && (moe_act_base(l.act) || gateless) &&
-              moe_dp4a_q8out_takes(l.gate, r.rows, l.top_k, I, l.hidden, r.sc, r.L, gu.up, l.act.kind);
-  gu.fuse_act = gu.q8_out || (fuse && !gateless);
-  gu.out = gu.fuse_act ? r.act : r.gu;
-  gu.ld = gu.fuse_act || gateless ? I : 2 * I;
-  return gu;
+  if (fuse && r.act && (moe_act_base(l.act) || gateless) &&
+      moe_dp4a_q8out_takes(p.W, r.rows, l.top_k, I, l.hidden, r.sc, r.L, p.up(), l.act.kind))
+    p.out_q8 = moe_q8_out_in(r.act, r.rows * l.top_k, I, moe_q8_mins(l.down));
+  p.fuse_act = p.out_q8 || (fuse && !gateless);
+  p.out = p.fuse_act ? r.act : r.gu;
+  p.ld_out = p.fuse_act || gateless ? I : 2 * I;
+  return p;
+}
+// Its down over the activations gate|up left.
+inline MoeDown down_of(const PagedGatherLayer& l, const PagedGatherRound& r, const MoeGateUp& gate_up) {
+  MoeDown p;
+  p.act = r.act, p.ld_act = l.inter;
+  p.W = paged_gather_detail::in_groups(l, l.down, l.down_planes);
+  p.eidx = gate_up.eidx, p.ew = r.weights, p.rows = r.rows, p.top_k = l.top_k, p.H = l.hidden, p.K = l.inter;
+  p.out = r.out, p.ld_out = l.hidden, p.accumulate = r.accumulate;
+  p.act_q8 = gate_up.out_q8;
+  return p;
 }
 
 // The bytes a round of `pairs` routed pairs gathers into the scratch: when fuse=true, gate and up copies coexist in
@@ -155,9 +164,9 @@ inline const char* paged_gather_shape_refusal(const PagedGatherLayer& l, const K
   if (l.lora) return "expert adapters";
   if (!l.separate()) return nullptr;
   const bool nvfp4_q8 = opt && opt->moe_nvfp4_rounds == kNvfp4RoundsQ8;
-  if (!table_type(l.gate, nvfp4_q8) || !table_type(l.up, nvfp4_q8))
-    return "a gate or up type whose rounds read no group table (NVFP4 without q8 rounds, MXFP4, MXFP8 or bf16)";
-  if (!table_type(l.down, nvfp4_q8))
+  if (!blocks_type(l.gate, nvfp4_q8) || !blocks_type(l.up, nvfp4_q8))
+    return "a gate or up type off the 8-bit block kernels (NVFP4 without q8 rounds, MXFP4, MXFP8 or bf16)";
+  if (!blocks_type(l.down, nvfp4_q8))
     return "a down type without the grouped dp4a kernels";
   if (l.gate.N != l.inter || l.up.N != l.inter || l.down.N != l.hidden) return "projection widths";
   if (l.gate.n_experts != l.n_experts || l.up.n_experts != l.n_experts || l.down.n_experts != l.n_experts)
@@ -172,7 +181,7 @@ inline const char* paged_gather_shape_refusal(const PagedGatherLayer& l, const K
 }
 
 // Whether a round of `rows` rows gathers (null) or why not.  The same conditions as the direct round's kernels
-// (moe_layer: GroupedMoe::dp4a for gate|up and down, sep_table for a gate and up stored apart), and the banks'
+// (moe_layer: GroupedMoe::dp4a for gate|up and down, moe_separate_pairs for a gate and up stored apart), and the banks'
 // (check_bank): a shape this refuses keeps the direct round, and is neither probed nor priced.
 inline const char* paged_gather_refusal(const PagedGatherLayer& l, int rows, const MoeScratch* sc, const Launch& L) {
   if (const char* why = paged_gather_shape_refusal(l, L.opt)) return why;
@@ -192,15 +201,15 @@ inline const char* paged_gather_refusal(const PagedGatherLayer& l, int rows, con
   if (H <= 0 || I <= 0) return "projection widths";
   // The staged inputs a gathered round writes whole, before any launch: gate and up the round's rows of H (their
   // q8_ready copied banks require moe_round_q8's whole rows), and the grouped down every pair's activations, M rows
-  // of I, staged by moe_bank_down_grouped with no capacity check of its own - the q8_ready check in the copied down
-  // bank that follows it comes too late. moe_grouped_dp4a_takes checks only rows by each projection's own width, so a
-  // scratch holding one projection's rows still refuses here. Division, not multiplication: rows*K*I of int dimensions
-  // need not fit, and a refusal must not overflow to learn that.
+  // of I, staged by moe_down with no capacity check of its own - the q8_ready check in the copied down bank that
+  // follows it comes too late. moe_grouped_dp4a_takes checks only rows by each projection's own width, so a scratch
+  // holding one projection's rows still refuses here. Division, not multiplication: rows*K*I of int dimensions need
+  // not fit, and a refusal must not overflow to learn that.
   const size_t capacity = sc->q8_capacity();
   if (size_t(rows) > capacity / size_t(H)) return "8-bit staging capacity";
   if (size_t(rows) > capacity / size_t(I) / size_t(K)) return "8-bit staging capacity for the down activations";
-  if (!moe_separate_table_takes(l.gate, rows, K, H, sc, L) || !moe_separate_table_takes(l.up, rows, K, H, sc, L))
-    return "gate or up without the table-read block kernels";
+  if (!moe_separate_pairs(l.gate, rows, K, H, sc, L) || !moe_separate_pairs(l.up, rows, K, H, sc, L))
+    return "gate or up without the 8-bit block kernels";
   if (!moe_grouped_dp4a_takes(l.gate, rows, K, H, sc, L) || !moe_grouped_dp4a_takes(l.up, rows, K, H, sc, L))
     return "gate or up without a staged 8-bit round";
   if (!moe_grouped_dp4a_takes(l.down, rows, K, I, sc, L)) return "down without a staged 8-bit round";
@@ -211,45 +220,26 @@ inline const char* paged_gather_refusal(const PagedGatherLayer& l, int rows, con
 // fuse: with the layer's kernel fusion (gate and up stored apart then run in one launch where
 // paged_separate_can_fuse_gu, else each writes its half of r.gu).
 inline void run_paged_direct(const PagedGatherLayer& l, const PagedGatherRound& r, bool fuse = false) {
-  using namespace paged_gather_detail;
-  const int H = l.hidden, I = l.inter, K = l.top_k, R = r.rows;
-  const GateUp gu = gate_up_of(l, r, fuse);
-  const ExpertGroupTable gt_gate = table(l, l.gate, l.gate_planes), gt_up = table(l, l.up, l.up_planes),
-                         gt_dn = table(l, l.down, l.down_planes);
-  int grouped = 0;
-  MoeScratch down_q8;
-  const MoeScratch* down_sc = r.sc;
-  if (gu.q8_out) {
-    const MoeQ8Out act = moe_q8_out_in(r.act, R * K, I, moe_q8_mins(l.down));
-    grouped = moe_bank_gate_up_q8out(r.x, H, l.gate, r.ids, R, K, I, H, l.act, act, r.sc, r.L, /*q8_ready=*/false,
-                                     BankRange{}, gu.up, &gt_gate, gu.up ? &gt_up : nullptr);
-    down_q8 = moe_down_scratch(*r.sc, act, R * K, I);
-    down_sc = &down_q8;
-  } else if (!l.separate()) {
-    grouped = moe_bank_gate_up_grouped(r.x, H, l.gate, gt_gate, r.ids, R, K, I, H, l.act, gu.fuse_act, gu.out, gu.ld,
-                                       r.sc, r.L);
-  } else if (gu.up) {
-    grouped = moe_bank_gate_up(r.x, H, l.gate, r.ids, R, K, I, H, l.act, true, r.act, I, r.sc, r.L,
-                               /*q8_ready=*/false, nullptr, BankRange{}, nullptr, &l.up, &gt_gate, &gt_up);
-  } else {
-    MoeStaged x_staged = MoeStaged::none;
-    grouped = moe_bank_gate_up(r.x, H, l.gate, r.ids, R, K, I, H, l.act, false, r.gu, 2 * I, r.sc, r.L,
-                               /*q8_ready=*/false, nullptr, BankRange{-1, 0, &x_staged}, nullptr, nullptr, &gt_gate);
-    grouped = moe_bank_gate_up(r.x, H, l.up, r.ids, R, K, I, H, l.act, false, r.gu + I, 2 * I, r.sc, r.L,
-                               /*q8_ready=*/false, nullptr, BankRange{-1, 0, &x_staged}, nullptr, nullptr, &gt_up,
-                               nullptr, grouped);
+  MoeGateUp gu = gate_up_of(l, r, fuse);
+  MoeDown down = down_of(l, r, gu);
+  MoeStaged x_staged = MoeStaged::none;
+  if (l.separate() && !gu.up()) {
+    gu.staged = &x_staged;
+    gu.grouped = moe_gate_up(gu, r.sc, r.L);
+    gu.W = paged_gather_detail::in_groups(l, l.up, l.up_planes), gu.out += l.inter;
   }
-  if (!gu.fuse_act) moe_act_rows(r.gu, gu.ld, I, l.act, r.ids, r.act, I, R * K, r.L.st, r.exact_situ);
-  moe_bank_down_grouped(r.act, I, l.down, gt_dn, r.ids, r.weights, R, K, H, I, r.out, H, r.accumulate, down_sc, r.L,
-                        nullptr, grouped, {BankRange{}, false}, /*q8_ready=*/gu.q8_out);
+  down.grouped = moe_gate_up(gu, r.sc, r.L);
+  if (!gu.fuse_act)
+    moe_act_rows(r.gu, gu.ld_out, l.inter, l.act, r.ids, r.act, l.inter, r.rows * l.top_k, r.L.st, r.exact_situ);
+  moe_down(down, r.sc, r.L);
 }
 
 // The gathered round.  The caller has checked paged_gather_refusal (null) and that the scratch holds
 // paged_layer_gather_bytes of the round's copy slots; both are checked again here, as refusals, not as a silent
 // fallback.  With fuse=true, and for gate and up stored apart a scratch holding both their copies, gate|up runs fused:
-// its activations straight in 8 bits where the kernel writes them so (GateUp::q8_out), the resident experts' down GEMM
-// then beside the copies too, on the tasks the gate|up GEMM grouped.  on_down_wait runs on r.L.st while the cold down
-// copies transfer (the shared expert).
+// its activations straight in 8 bits where the kernel writes them so (MoeGateUp::out_q8), the resident experts' down
+// GEMM then beside the copies too, on the tasks the gate|up GEMM grouped.  on_down_wait runs on r.L.st while the cold
+// down copies transfer (the shared expert).
 template <class OnDownWait = paged_gather_detail::NoopDownWait>
 inline void run_paged_gather(const PagedGatherLayer& l, const PagedGatherRound& r, OnDownWait on_down_wait = {},
                              bool fuse = false) {
@@ -296,82 +286,70 @@ inline void run_paged_gather(const PagedGatherLayer& l, const PagedGatherRound& 
     gather_copy_grouped(planes, r.ids, r.gather_slot, M, r.side.st);
     check(cudaEventRecord(done, r.side.st), "copied");
   };
-  const ExpertGroupTable gt_gate = table(l, l.gate, l.gate_planes), gt_up = table(l, l.up, l.up_planes),
-                         gt_dn = table(l, l.down, l.down_planes);
   // Gate and up read the same normed rows: one record of what the stage buffer holds of them, restaged where up's form
   // (minima or not) differs from gate's.  Down its own (the activations).
   MoeStaged x_staged = r.q8_ready ? ((moe_q8_mins(l.gate) || moe_q8_mins(l.up)) ? MoeStaged::q8_mins : MoeStaged::q8)
                                   : MoeStaged::none;
   MoeStaged act_staged = MoeStaged::none;
-  const BankRange in_place{0, E, &x_staged}, copied{E, copy_slots, &x_staged};
-  // Down over the activations, the resident experts beside the cold ones' copies (`resident` once they are under way),
-  // then the pairs' sum.
-  auto down = [&](const MoeScratch* sc, int grouped_cold, MoeStaged* staged, auto&& resident) {
-    GroupedGatherPlanes down_planes{};
-    const ExpertMat down_copies = append_copies(l.down, l.down_planes, 0, &down_planes);
-    copy_beside(down_planes, r.side.join);
-    resident();
+  // Each GEMM twice: over the experts where they lie, and over the cold ones' copies, which the first left staged.
+  const BankRange in_place{0, E}, copied{E, copy_slots};
+  MoeGateUp gu =
+      gate_up_of(l, r, fuse && (!l.separate() || r.gathered_bytes >= paged_layer_gather_bytes(l, copy_slots, true)));
+  gu.eidx = r.gather_ids;
+  gu.bank = in_place, gu.staged = &x_staged, gu.q8_ready = r.q8_ready;
+  MoeDown dn = down_of(l, r, gu);
+  dn.bank = in_place, dn.staged = &act_staged;
+  dn.defer_reduce = true;
+  const auto gate_up_copies = [&](ExpertMat copies, ExpertMat up_copies) {
+    MoeGateUp p = gu;
+    p.W = copies, p.W_up = up_copies;
+    p.bank = copied, p.q8_ready = true;
+    check(cudaStreamWaitEvent(st, r.copied, 0), "copied wait");
+    return moe_gate_up(p, r.sc, r.L);
+  };
+  // Down's over the cold ones' copies, `beside` once they are under way, then the pairs' sum.
+  const auto down_copies = [&](int grouped, auto&& beside) {
+    GroupedGatherPlanes planes{};
+    MoeDown p = dn;
+    p.W = append_copies(l.down, l.down_planes, 0, &planes);
+    p.bank = copied, p.q8_ready = true, p.grouped = grouped;
+    copy_beside(planes, r.side.join);
+    beside();
     on_down_wait();
     check(cudaStreamWaitEvent(st, r.side.join, 0), "join wait");
-    moe_bank_down(r.act, I, down_copies, r.gather_ids, r.weights, R, K, H, I, r.out, H, false, sc, r.L, nullptr,
-                  grouped_cold, {BankRange{E, copy_slots, staged}, true}, nullptr, /*q8_ready=*/true);
+    moe_down(p, r.sc, r.L);
     if (!r.defer_reduce) moe_sum_slots(r.sc->down_buf, r.weights, R, K, H, r.out, r.accumulate, st);
   };
-  auto resident_down = [&](const MoeScratch* sc, int grouped, MoeStaged* staged, bool q8_ready) {
-    moe_bank_down_grouped(r.act, I, l.down, gt_dn, r.gather_ids, r.weights, R, K, H, I, r.out, H, false, sc, r.L,
-                          nullptr, grouped, {BankRange{0, E, staged}, true}, q8_ready);
-  };
-  const GateUp gu =
-      gate_up_of(l, r, fuse && (!l.separate() || r.gathered_bytes >= paged_layer_gather_bytes(l, copy_slots, true)));
-  if (l.separate() && !gu.up) {
-    auto half = [&](const ExpertMat& w, const PagedProjectionPlanes& p, const ExpertGroupTable& gt, int column) {
-      GroupedGatherPlanes planes{};
-      const ExpertMat w_copies = append_copies(w, p, 0, &planes);
-      copy_beside(planes, r.copied);
-      moe_bank_gate_up(r.x, H, w, r.gather_ids, R, K, I, H, l.act, false, r.gu + column, 2 * I, r.sc, r.L, r.q8_ready,
-                       nullptr, in_place, nullptr, nullptr, &gt);
-      check(cudaStreamWaitEvent(st, r.copied, 0), "copied wait");
-      moe_bank_gate_up(r.x, H, w_copies, r.gather_ids, R, K, I, H, l.act, false, r.gu + column, 2 * I, r.sc, r.L,
-                       /*q8_ready=*/true, nullptr, copied);
-    };
-    half(l.gate, l.gate_planes, gt_gate, 0);
-    half(l.up, l.up_planes, gt_up, I);
+  GroupedGatherPlanes planes{};
+  const ExpertMat gate_copies = append_copies(l.gate, l.gate_planes, 0, &planes);
+  if (l.separate() && !gu.up()) {
+    copy_beside(planes, r.copied);
+    moe_gate_up(gu, r.sc, r.L);
+    gate_up_copies(gate_copies, {});
+    planes = {};
+    const ExpertMat up_copies = append_copies(l.up, l.up_planes, 0, &planes);
+    copy_beside(planes, r.copied);
+    gu.W = in_groups(l, l.up, l.up_planes), gu.out += I;
+    moe_gate_up(gu, r.sc, r.L);
+    gate_up_copies(up_copies, {});
   } else {
-    GroupedGatherPlanes gu_planes{};
-    const ExpertMat gate_copies = append_copies(l.gate, l.gate_planes, 0, &gu_planes);
     ExpertMat up_copies;
-    if (gu.up)
+    if (gu.up())
       up_copies = append_copies(l.up, l.up_planes,
-                                checkpoint_align(paged_projection_bytes(l.gate_planes, l.has_rs, copy_slots)),
-                                &gu_planes);
-    const ExpertGroupTable* up_table = gu.up ? &gt_up : nullptr;
-    const ExpertMat* up_copy = gu.up ? &up_copies : nullptr;
-    copy_beside(gu_planes, r.copied);
-    if (gu.q8_out) {
-      const MoeQ8Out act = moe_q8_out_in(r.act, M, I, moe_q8_mins(l.down));
-      const MoeScratch down_q8 = moe_down_scratch(*r.sc, act, M, I);
-      const int grouped = moe_bank_gate_up_q8out(r.x, H, l.gate, r.gather_ids, R, K, I, H, l.act, act, r.sc, r.L,
-                                                 r.q8_ready, in_place, gu.up, &gt_gate, up_table);
-      resident_down(&down_q8, grouped, nullptr, /*q8_ready=*/true);
-      check(cudaStreamWaitEvent(st, r.copied, 0), "copied wait");
-      const int grouped_cold = moe_bank_gate_up_q8out(r.x, H, gate_copies, r.gather_ids, R, K, I, H, l.act, act, r.sc,
-                                                      r.L, /*q8_ready=*/true, copied, up_copy);
-      down(&down_q8, grouped_cold, nullptr, [] {});
+                                checkpoint_align(paged_projection_bytes(l.gate_planes, l.has_rs, copy_slots)), &planes);
+    copy_beside(planes, r.copied);
+    dn.grouped = moe_gate_up(gu, r.sc, r.L);
+    if (gu.out_q8) {
+      moe_down(dn, r.sc, r.L);
+      down_copies(gate_up_copies(gate_copies, up_copies), [] {});
       return;
     }
-    if (l.separate())
-      moe_bank_gate_up(r.x, H, l.gate, r.gather_ids, R, K, I, H, l.act, gu.fuse_act, gu.out, gu.ld, r.sc, r.L,
-                       r.q8_ready, nullptr, in_place, nullptr, gu.up, &gt_gate, up_table);
-    else
-      moe_bank_gate_up_grouped(r.x, H, l.gate, gt_gate, r.gather_ids, R, K, I, H, l.act, gu.fuse_act, gu.out, gu.ld,
-                               r.sc, r.L, r.q8_ready, nullptr, in_place);
-    check(cudaStreamWaitEvent(st, r.copied, 0), "copied wait");
-    moe_bank_gate_up(r.x, H, gate_copies, r.gather_ids, R, K, I, H, l.act, gu.fuse_act, gu.out, gu.ld, r.sc, r.L,
-                     /*q8_ready=*/true, nullptr, copied, nullptr, up_copy);
+    gate_up_copies(gate_copies, up_copies);
+    dn.grouped = 0;
   }
-  down(r.sc, 0, &act_staged, [&] {
-    if (!gu.fuse_act) moe_act_rows(r.gu, gu.ld, I, l.act, r.gather_ids, r.act, I, M, st, r.exact_situ);
-    resident_down(r.sc, 0, &act_staged, false);
+  down_copies(0, [&] {
+    if (!gu.fuse_act) moe_act_rows(r.gu, gu.ld_out, I, l.act, r.gather_ids, r.act, I, M, st, r.exact_situ);
+    moe_down(dn, r.sc, r.L);
   });
 }
 

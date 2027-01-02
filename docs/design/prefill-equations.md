@@ -16,7 +16,7 @@
 | Resident objects, ownership, host tiers and three budgets | Current layout, decode layout and runtime snapshot |
 
 Context length is known at each pass. Put it directly into the attention work and KV byte counts.
-[Online measurements](../../core/plan/hardware_speeds.cpp) update the effective rates from completed work.
+[Online measurements](../../core/plan/speed_learning.cpp) update the effective rates from completed work.
 Isolated copies update link and staging bandwidth. Decode samples update HBM bandwidth.
 Eligible prefill samples update the GEMM curve after subtracting modeled attention, held HBM time and the time of what
 their kernels read in place from host memory, where those reads have the link to themselves (no copy or staging in the
@@ -157,27 +157,6 @@ a fresh solve. Within a solve, the price of a shape uses one budget reading.
 Each published pass still checks live limits. Pricing and execution run the same
 lifetime packer. Only execution needs copy commands and write-back overlap tuning.
 
-## Uniform decode experts
-
-For group g, let G[g,m] be the reduction in cold-access time in milliseconds
-after keeping its first m experts. The existing per-layer cost model includes
-the routed rows, bandwidth, host compute and gather overhead. Let V be available
-device bytes after fixed charges, b the aligned bytes of one expert, and E the
-number of eligible experts.
-
-    delta[g,m] = G[g,m] - G[g,m-1]
-    N          = min(E, floor(V / b))
-    saved(V)   = sum of the N largest positive deltas
-    KV cost(d) = saved(V) - saved(V - d)        for 0 <= d <= V
-
-The [allocator](../../core/plan/steady_knapsack_dp.cpp) uses this rule only for
-a full prefix curve with equal aligned sizes and decreasing or equal positive
-marginal gains. Each prefix and the final capacity must round consistently on
-the KV pricing grid. Stable order gives an exact tie to the earlier layer.
-The curve is accumulated in layer order to preserve floating-point results.
-A discontinuous gain, an ambiguous near tie, a sampled curve or a mixed cost
-retains the grouped dynamic program and residual placement.
-
 ## Gated delta product rows
 
 A gated delta product takes u = 3 delta steps a token. Its prefill pass
@@ -195,11 +174,10 @@ chunk starts at multiples of 32. 3p is one exactly when p is, since 3 and 32 are
 coprime. A snapshot at token s is the one at row 3s under the same condition. So
 the prefill alignment and the checkpoints stay at 32 tokens.
 
-For Rg = max(R, 64), `op_sizing::gdn_prefill_floats` reserves scratch for 3 Rg
-update rows plus 3 Rg nv dv output floats. The fused `gdp_conv_prep` writes one
+For Rg = max(R, 64), the scan holds 3 Rg key and value rows and Rg query rows
+(`gdp_packed_rows`). The fused `gdp_conv_prep` writes one
 q and g row per token and `gdp_chunk` produces one output per token.
 
 With `fusion=0`, `gdp_spread` expands the rows from `gdn_conv` and `gdn_prep`
-for `gdn_chunk`, with identical results. CUDA's `prefill_workspace_minimum`
-includes the extra token buffers. Unsupported devices or shapes run the three
+for `gdn_chunk`, with identical results, in scratch of its own. Unsupported devices or shapes run the three
 updates one token at a time.

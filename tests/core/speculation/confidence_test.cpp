@@ -1,12 +1,21 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // ConfidenceStopper (core/speculation/confidence.h): the costs a stopper prices its checkpoints by follow the engine's
 // learned round costs (update_costs) without losing what it learned (acceptance by position, the head's calibration,
-// the throughput lambda); costs are sanitized as configure() sanitizes them; a round's real time is what moves lambda.
+// the throughput lambda); costs are sanitized as configure() sanitizes them; a round's real time is what moves lambda,
+// which starts at the most expected tokens a millisecond of plain decoding and the checkpoints.
+// What no round tries is not kept as first guessed: an unread checkpoint's price follows the clock's readings of the
+// others, an untested position's acceptance fades toward the reply's.
 // A block drafter's checkpoint 0 (FLYX_STOP_BLOCK: a stop that verifies none of the block it drafted) is priced with
 // that block, its rounds move lambda alone, and the device's decision (ops::stop_decide_block_ref) verifies none where
 // the drafts' confidence is low.  No model.
+#include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <iterator>
+#include <limits>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -279,6 +288,50 @@ void adaptive_bucket_ewma_eliminates_cost_cliff() {
             std::to_string(c3_after_spike) + " -> " + std::to_string(sp.bucket_cost(3)) + ")");
 }
 
+void unread_checkpoint_follows_the_clock() {
+  // A load that priced every round half as dear again as it is (experts expected in host memory that the GPU holds):
+  // Inkling-2 Mini NVFP4 + DSpark, 5 drafts priced 26.6 ms and taking 17, 7 priced 32.3 and never read.
+  ConfidenceStopper s;
+  s.configure({1, 3, 5, 7}, {13.4, 20.4, 26.6, 32.3}, 8.8);
+  for (int i = 0; i < 60; ++i) s.observe(5, 5, nullptr, 17.0, true);
+  const double want = 32.3 * 17.0 / 26.6;
+  check(std::fabs(s.bucket_cost(5) - 17.0) < 0.1 && std::fabs(s.bucket_cost(7) - want) < 0.3,
+        "a checkpoint no round stopped at: its price times what the others' rounds took over theirs (" +
+            std::to_string(s.bucket_cost(7)) + ", want " + std::to_string(want) + ")");
+  flyx_stop_policy p = s.policy();
+  double prob[FLYX_MAX_ROWS], margin[FLYX_MAX_ROWS] = {};
+  std::fill(prob, prob + FLYX_MAX_ROWS, 0.999);
+  check(p.widths[ops::stop_decide_block_ref(prob, margin, p)] == 7, "drafts the head is sure of run to the last one");
+}
+
+void untested_positions_are_tried_again() {
+  // Drafts 6 and 7 refused while the text was hard, then rounds of 5 that accept them all: what the hard text showed of
+  // the sixth fades, and it is drafted again.  Rounds that refuse a draft before it say nothing of it.
+  const auto hard = [] {
+    ConfidenceStopper s;
+    s.configure({1, 3, 5, 7}, {10.0, 13.5, 17.0, 20.5}, 8.8);
+    for (int i = 0; i < 20; ++i) s.observe(7, 5, nullptr, 20.5, true);
+    return s;
+  };
+  const auto sure_to = [](const ConfidenceStopper& s) {
+    double prob[FLYX_MAX_ROWS], margin[FLYX_MAX_ROWS] = {}, survival = 0;
+    std::fill(prob, prob + FLYX_MAX_ROWS, 0.999);
+    return ops::stop_decide_step_ref(prob, margin, s.policy(), 2, 5, true, &survival) != 0;
+  };
+  ConfidenceStopper easy = hard(), refused = hard();
+  const float before = easy.policy().p_pos[5];
+  check(before < 0.3f && !sure_to(easy),
+        "the sixth draft refused 20 times: rounds stop at 5 (" + std::to_string(before) + ")");
+  int rounds = 0;
+  for (; rounds < 400 && !sure_to(easy); ++rounds) easy.observe(5, 5, nullptr, 17.0, true);
+  check(rounds > 10 && rounds < 200,
+        "5 of 5 accepted: the sixth is tried again after " + std::to_string(rounds) + " rounds");
+  // The pooled rate falls with the refusals, and the sixth's prior with it: no more than that moves it.
+  for (int i = 0; i < 200; ++i) refused.observe(5, 2, nullptr, 17.0, true);
+  check(refused.policy().p_pos[5] <= before, "a draft before it refused: the sixth stays as it was (" +
+                                                 std::to_string(refused.policy().p_pos[5]) + ")");
+}
+
 void platt_calibrator_converges_and_falls_back() {
   // Overconfident head (raw 0.90 accepted 50% of the time): Platt scaling shifts bias down and slope < 1.
   ConfidenceStopper over;
@@ -307,6 +360,60 @@ void platt_calibrator_converges_and_falls_back() {
         "projected Newton clamps inverted head slope to 0 and tracks 0.75 base rate (" + std::to_string(inv_hi) + ")");
 }
 
+// lambda starts at the most expected tokens a millisecond of plain decoding and of each checkpoint that has a price, to
+// the bit, over random checkpoints and prices (none, negative, infinite and NaN among them), when configured and at a
+// reply's start with prices learned since.
+void initial_lambda_is_the_fastest() {
+  constexpr int kCases = 20000;
+  std::mt19937_64 rng(20261228);
+  const auto ms = [&rng] {
+    static const double kSpecial[] = {0.0, -1.0, 2e-6, 5e-4, 1e-3, 0.5, 1.0, 7.24, 1e30,
+                                      std::numeric_limits<double>::infinity(),
+                                      std::numeric_limits<double>::quiet_NaN()};
+    return rng() % 2 ? kSpecial[rng() % std::size(kSpecial)] : 1e-3 + std::ldexp(double(rng() >> 11), -46);
+  };
+  const auto as_written = [](const flyx_stop_policy& p, double plain_ms) {
+    double best = 1.0 / plain_ms;
+    for (int b = 0; b < p.n_buckets; ++b) {
+      const int wb = std::min(p.widths[b], FLYX_MAX_ROWS - 1);
+      double etok = 1.0, prod = 1.0;
+      for (int k = 0; k < wb; ++k) {
+        prod *= double(p.p_pos[k]);
+        etok += prod;
+      }
+      const double c = double(p.costs[b]);
+      if (c > 1e-6) best = std::max(best, etok / c);
+    }
+    return std::bit_cast<uint32_t>(p.lambda) == std::bit_cast<uint32_t>(static_cast<float>(best));
+  };
+  int configured_wrong = 0, configured_first = -1, begun_wrong = 0, begun_first = -1;
+  for (int at = 0; at < kCases; ++at) {
+    const size_t n = 2 + rng() % 7;
+    std::vector<int> widths;
+    if (rng() % 4 == 0) widths.push_back(0);
+    while (widths.size() < n) {  // strictly ascending, within 0..20
+      const int least = widths.empty() ? 0 : widths.back() + 1, most = 20 - int(n - widths.size() - 1);
+      widths.push_back(least + int(rng() % uint64_t(most - least + 1)));
+    }
+    std::vector<double> costs, learned;
+    for (size_t b = 0; b < n; ++b) costs.push_back(ms()), learned.push_back(ms());
+    const double plain = ms(), learned_plain = ms();
+    ConfidenceStopper s;
+    s.configure(widths, costs, plain);
+    double plain_ms = plain > 1e-6 ? plain : 1.0;
+    if (!as_written(s.policy(), plain_ms) && ++configured_wrong == 1) configured_first = at;
+    s.update_costs(learned, learned_plain);
+    if (learned_plain > 1e-6 && std::isfinite(learned_plain)) plain_ms = learned_plain;
+    s.begin();
+    if (!as_written(s.policy(), plain_ms) && ++begun_wrong == 1) begun_first = at;
+  }
+  check(configured_wrong == 0, "the first lambda, by the rule written out: " + std::to_string(configured_wrong) +
+                                   " of " + std::to_string(kCases) + " stoppers unlike it (the first " +
+                                   std::to_string(configured_first) + ")");
+  check(begun_wrong == 0, "a reply's first lambda at the prices learned: " + std::to_string(begun_wrong) + " of " +
+                              std::to_string(kCases) + " unlike it (the first " + std::to_string(begun_first) + ")");
+}
+
 }  // namespace
 
 int main() {
@@ -315,11 +422,14 @@ int main() {
   update_sanitizes();
   update_refuses_other_lengths();
   observe_takes_the_real_time();
+  initial_lambda_is_the_fastest();
   block_none_priced_with_its_block();
   none_verified_moves_lambda_only();
   step_retry_prices_only_one_launch();
   block_stops_at_none_when_unsure();
   adaptive_bucket_ewma_eliminates_cost_cliff();
+  unread_checkpoint_follows_the_clock();
+  untested_positions_are_tried_again();
   platt_calibrator_converges_and_falls_back();
   return flyx::test::finish("confidence_test");
 }

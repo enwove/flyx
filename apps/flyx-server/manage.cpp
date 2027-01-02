@@ -4,7 +4,8 @@
 //   GET /v1/load          the load's state (ModelHost::status; also telemetry's "load")
 //   POST /v1/load         {"model": PATH or HUB NAME, "drafters": [...], "lora": DIR or HUB NAME, "ctx": N,
 //                         "drafter": "mtp|dflash2|dflash|dspark|dspine|eagle4|all|none", "speculative": BOOL,
-//                         "prefer": "context|quality", "kv": "fp8|16", "name": ID}
+//                         "prefer": "context|quality", "workload": "auto|chat|agent|batch",
+//                         "first_output_weight": X|"auto", "kv": "fp8|16", "name": ID}
 //                         -> 202 and the state; 409 while one loads
 //   DELETE /v1/load       stops a fetch under way (what came stays for the next try)
 //   GET /v1/settings/startup   {"load_last": BOOL}: whether a start with no model named loads the last one served
@@ -33,11 +34,11 @@ void load_status(Server& s, const httplib::Request& q, httplib::Response& r) {
 }
 
 void load_model(Server& s, const httplib::Request& q, httplib::Response& r) {
-  const ojson body = interfaces::parse_json(q.body);
+  ojson body;
+  if (!parse_json_object(q, r, &body)) return;
   ModelHost::Want w;
   std::string err;
-  if (body.is_discarded() || !want_from_json(body, s.base, &w, &err))
-    return send_error(r, 400, err.empty() ? "request body is not a JSON object" : err, "invalid_request_error");
+  if (!want_from_json(body, s.base, &w, &err)) return send_error(r, 400, err, "invalid_request_error");
   if (!require_local_path(s, q, r, w.model) || !require_local_path(s, q, r, w.eo.mmproj_file) ||
       !require_local_path(s, q, r, w.eo.lora_file))
     return;

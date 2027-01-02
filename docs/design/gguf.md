@@ -6,7 +6,8 @@
 
 | Component | Owns | Does Not Own |
 |---|---|---|
-| `core/modelfile/gguf_format.cpp` | GGUF container: header, metadata, tokenizer tables, tensor offsets and validation | Model architecture semantics; tensor rewriting |
+| `core/modelfile/gguf_format.cpp` | GGUF container: header, metadata, tensor offsets and validation | Model architecture semantics; tensor rewriting |
+| `core/modelfile/gguf_tokenizer.cpp` | The tokenizer keys made the tables, stop tokens and chat template a `.flyx` file has | Encoding text (`core/tokenizer/`) |
 | `models/gguf.h`, `models/<arch>/` | `llama.cpp` metadata keys, tensor names, and architecture layout flags; an architecture's own drafter GGUF (Gemma 4's assistant, `general.architecture=gemma4-assistant`: `models/gemma4/assistant.cpp`) | Data movement or dequantization |
 | `models/drafters/` | A drafter GGUF's keys and tensor names (`general.architecture=dflash`), mapped from the names the engine gives the same drafter as published (`directory.h`) | A target architecture's keys or layout |
 | `ops/dtype/ggml.h` | Exact float64 definition of element `i` in every supported GGML block type | GPU kernel layout |
@@ -15,7 +16,7 @@
 
 ---
 
-## Container Reader (`core/modelfile/gguf_format.cpp`)
+## Container Reader (`core/modelfile/gguf_format.cpp`, `gguf_tokenizer.cpp`)
 
 Produces the same internal representation exposed for `.flyx` files:
 - `header["arch"]`: `general.architecture`.
@@ -101,7 +102,7 @@ Refused, with the key or tensor named: a per-block array of another length, a bl
 ## Packed Device Execution (`backends/cuda/`)
 
 - **GGML block weights:** Kept packed on GPU as split payload + scale planes in kernel read order (`kernels/gemm_blocks*.cu`); `Q4_K` and `Q5_K` blocks as the file has them, their two scales read from the block's head. Kernels decode weights in registers (`d * s * q + min`) and multiply by **8-bit quantized activations** (scale per 32, matching `llama.cpp` precision): `dp4a` or integer tensor cores in 1..16-row rounds, and integer tensor cores with shape-fixed K runs in prefill. `--activations exact` switches to binary16 activations (`linear_a16h`); `--backend-opt blocks=bf16` dequantizes blocks to bf16 at load (comparison/debug only).
-- **GGML NVFP4 (type 40):** Repacked at load (`ggml_nvfp4_planes`) into standard NVFP4 planes with its `NAME.scale` (1 without one) as every row's scale and executed via the NVFP4 path (bf16 activations in rounds; in prefill NVFP4 activations on `sm_120a` for each matrix whose `K % 128 == 0`, whatever `general.tensor_extra.prec_a4` says, bf16 ones at another `K`, on other GPUs, and with any `--activations` word but `nvfp4`).
+- **GGML NVFP4 (type 40):** Repacked at load (`nvfp4_rows`) into standard NVFP4 planes with its `NAME.scale` (1 without one) as every row's scale and executed via the NVFP4 path (bf16 activations in rounds; in prefill NVFP4 activations on `sm_120a` for each matrix whose `K % 128 == 0`, whatever `general.tensor_extra.prec_a4` says, bf16 ones at another `K`, on other GPUs, and with any `--activations` word but `nvfp4`).
 - **F8_E4M3 (type 43):** Held as bf16, each value times its `NAME.scale` rounded once, and executed as bf16 weights; where a matrix is read as float32 (the vision stem, a vision linear quantized at load) its values times the scale are not rounded to bf16 first, and an expert stack keeps its codes exact in bf16 with its `[1]` or `[E]` scale applied after each product. Code 0x7F/0xFF is NaN (OCP E4M3FN), unlike GGML NVFP4's scale byte.
 - **A stack of several formats:** Linears that share an input run as one GEMM of their stacked rows (a gated delta net's qkv, z, b and a). Where quantizers keep the two small gate projections (`ssm_beta`, `ssm_alpha`: one row a value head) in another format than the rest (ISTA-DASLab's GSQ-RCO files: BF16 beside IQ3 blocks; cdiamond's NVFP4 file: NVFP4 beside Q5_K; waseigo's and prithivMLmods': BF16 beside NVFP4), the stack takes the format of most of its weights and the others are quantized into it at load: `Q8_0` blocks beside GGML blocks, NVFP4 planes with their own row scales beside NVFP4 (`WeightLoader::lin_stack`). What that rounding costs: [numerics](numerics.md#against-llamacpp).
 - **Host-resident embeddings:** When untied from the head, `embed_blocks` reads packed embedding rows directly from host memory over PCIe (`--backend-opt embed=gpu` uploads to VRAM).

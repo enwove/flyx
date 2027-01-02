@@ -289,6 +289,26 @@ void* flyx_seq::pageable_alloc_raw(size_t bytes) {
   return p;
 }
 
+void* flyx_seq::host_piece(size_t bytes, unsigned flags) {
+  const size_t aligned = flyx::cuda::checkpoint_align(bytes);
+  if (dry) {
+    arena_host_bytes = flyx::cuda::size_add(arena_host_bytes, aligned);
+    return reinterpret_cast<void*>(uintptr_t(256));
+  }
+  if (bytes == 0) return nullptr;
+  if (host_arena && aligned <= host_arena_cap - host_arena_off) {
+    unsigned char* p = host_arena + host_arena_off;
+    host_arena_off += aligned;
+    return p;  // zeroed once with the arena
+  }
+  void* p = nullptr;
+  host_allocs.reserve(host_allocs.size() + 1);
+  CK(flyx::cuda::cuda_alloc_pinned(&p, bytes, flags));
+  host_allocs.push_back(p);
+  std::memset(p, 0, bytes);
+  return p;
+}
+
 // The driver's allocation first.  A refused call leaves nothing behind: what it returned is freed, and its error
 // cleared (the runtime keeps it as the last error, which a later check would read as its own).  After a refused mapped
 // allocation the driver can refuse the next one at the address it picks again ("resource already mapped": Windows,
@@ -318,41 +338,30 @@ void* flyx_seq::host_arena_alloc(size_t bytes) {
   }
   if (p) (void)cudaFreeHost(p);
   (void)cudaGetLastError();
-  std::string own = "the system gave none";
+  std::string own = "not tried: the device reads registered pages at another address than the host's";
   int at_host = 0;  // the device reads registered pages at the host's address (not on Windows' WDDM driver)
-  if (registered_at_host_address(&at_host) != cudaSuccess || !at_host) {
+  if (registered_at_host_address(&at_host) != cudaSuccess) {
     (void)cudaGetLastError();
-    own = "not tried: the device reads registered pages at another address than the host's";
-  }
-  for (int at = 0; at_host && at < kOwnPageAddresses; ++at) {
-    void* pages = own_pages(bytes);
-    if (!pages) break;
-    const cudaError_t r = host_register_mapped(pages, bytes);
-    if (r == cudaSuccess) {
+  } else if (at_host) {
+    cudaError_t answer = cudaSuccess;
+    void* pages = locked_own_pages(bytes, [&](void* q) { return host_register_mapped(q, bytes); }, &answer);
+    if (pages) {
       // Kernels read the arena at its host address (a copy kept in host memory, positions past the device's part).
       // The driver's mapped allocation is there under UVA; registered pages are only where the device can use the
       // host's pointer for registered memory (the attribute asked above), else at another address: refused then, as no
       // arena, rather than faulted at the first round that reads it.
       void* at_device = nullptr;
-      const cudaError_t d = host_device_pointer(&at_device, pages);
-      if (d == cudaSuccess && at_device == pages) {
+      answer = host_device_pointer(&at_device, pages);
+      if (answer == cudaSuccess && at_device == pages) {
         host_pages.push_back({pages, bytes});
         return pages;
       }
       (void)cudaHostUnregister(pages);
       (void)cudaGetLastError();
       free_own_pages(pages, bytes);
-      own = d == cudaSuccess ? "the device reads registered pages at another address than the host's"
-                             : "its device address refused, " + cuda_refusal(d);
-      break;
     }
-    (void)cudaGetLastError();
-    own = cuda_refusal(r);
-    if (!cuda_address_refused(r)) {
-      free_own_pages(pages, bytes);
-      break;
-    }
-    set_aside_own_pages(pages, bytes);  // the address refused: the next pages elsewhere
+    own = answer == cudaSuccess ? "the device reads registered pages at another address than the host's"
+                                : cuda_refusal(answer);
   }
   char size[32];
   std::snprintf(size, sizeof(size), "%.2f GB", bytes / 1e9);
@@ -1166,7 +1175,7 @@ void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
     s->copy_chunks_cap = 1;
     s->copy_ring = m->opt.kernels.stage_ahead ? std::max(1, std::min(slots, hosted)) : 1;
   };
-  // A wide round reads the copy 16 rows at a time: of one chunk, it is copied once for all of them (layers.cpp
+  // A wide round reads the copy 16 rows at a time: of one chunk, it is copied once for all of them (attention.cpp
   // wide_strip); of more, every 16 rows would copy every chunk again, its whole copy over the bus each time.
   const int asked = m->opt.strata_copy_chunks;
   if (m->wide_round || asked == 1) return whole();

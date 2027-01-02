@@ -7,6 +7,7 @@
 #include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/flash_packed.cuh"
 #include "backends/cuda/kernels/launchers/attention.cuh"
 #include "backends/cuda/kernels/launchers/kv.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
@@ -17,10 +18,7 @@ namespace {
 
 using kv_storage::KvFormat;
 
-// A block takes 64 to 192 queries of one KV head (WARPS), 16 a warp: (row, head) pairs in order, the heads of a row
-// together, so a short pass fills its blocks at every number of heads a KV head.  Key tiles of 32 sit on absolute key
-// positions and a query is computed alone in its warp, so its bits depend neither on its pass's rows, nor on where they
-// start, nor on the warps of its block.
+// A block takes 64 to 192 queries of one KV head (flash_packed.cuh), key tiles of 32 on absolute positions.
 //
 // The tiles: a tile's bytes (K and V, codes and block scales) are read by cp.async a tile ahead.  The block converts
 // K and V once for its warps into binary16 tiles of its shared memory (exact): NVFP4's at head dim 128 into two, both
@@ -32,7 +30,7 @@ using kv_storage::KvFormat;
 // Sum16: Q K^T and P V are summed in binary16, which GeForce tensor cores do at twice the rate of float32 sums
 // (tensor_cores_halve_f32); the sums go into float32 every 64 dims of a score and every 32 keys of an output.  Each
 // query is scaled by a power of two, and P too, so that no sum leaves binary16 (kQueryTop, kProbTop).
-constexpr int kKeys = 32, kQueries = 16;
+constexpr int kKeys = 32;
 constexpr int kLoaders = 128;  // the block's threads that copy its tiles
 constexpr int kSumSteps = 4;  // MMAs of 16 dims a binary16 sum of a score takes
 
@@ -69,7 +67,7 @@ template <KvFormat F, bool Sum16>
 constexpr int kProbTop = Sum16 ? binary16_room(kKeys * tile_most<F, Sum16>()) : 14;
 
 template <int HD, KvFormat F>
-constexpr int kRowBytes = F == KvFormat::nvfp4 ? HD / 2 + 16 : HD;  // a row's codes, then its chunk of block scales
+using Tiles = FlashCodeTiles<HD, F, kKeys, kLoaders, false>;
 // binary16 tiles: K's and V's apart (NVFP4 at head dim 128: three blocks an SM still fit), or one for both in turn
 template <int HD, KvFormat F>
 constexpr int kTiles = HD == 128 && F == KvFormat::nvfp4 ? 2 : 1;
@@ -81,8 +79,8 @@ constexpr int kNarrow = 4;
 template <int HD>
 constexpr int kWide = HD == 256 ? 8 : 12;
 template <int HD, KvFormat F>
-constexpr size_t kSmem = size_t(kTiles<HD, F>) * kKeys * HD * sizeof(kv16) +
-                         size_t(2) * 2 * kKeys * (kRowBytes<HD, F> + sizeof(float));
+constexpr size_t kSmem = size_t(kTiles<HD, F>) * kKeys * HD * sizeof(kv16) + Tiles<HD, F>::kBytes +
+                         Tiles<HD, F>::kScaleBytes;
 
 __device__ __forceinline__ float pow2_f32(int e) { return __int_as_float((e + 127) << 23); }
 // 2^e for e <= 0, subnormal results too.
@@ -134,99 +132,46 @@ __global__ void __launch_bounds__(32 * WARPS)
                        int ld_out, FlashWindow win, FlashSplit split) {
   static_assert(HD == 128 || HD == 256, "a tile's rows of 8 or 16 swizzled chunks, scores of one or two sums");
   constexpr bool NV = F == KvFormat::nvfp4;
-  constexpr int NT = HD / 8, KQ = HD / 16, SG = kKeys / 8, RS = kRowBytes<HD, F>;
+  constexpr int NT = HD / 8, KQ = HD / 16, SG = kKeys / 8;
   constexpr int SH = tile_shift<F, Sum16>(), QTOP = kQueryTop<F, Sum16>, PTOP = kProbTop<F, Sum16>;
   constexpr int ROW = HD * int(sizeof(kv16));  // bytes of a tile's row, its 16-byte chunks swizzled by row & 7
   pdl_trigger();
   extern __shared__ __align__(16) unsigned char smem[];
   constexpr bool APART = kTiles<HD, F> == 2;  // V's tile beside K's
   unsigned char* const tile = smem;             // K's, then (one tile) V's
-  unsigned char* const raw = smem + size_t(kTiles<HD, F>) * kKeys * ROW;  // [2 buffers][K, V][kKeys][RS]
-  auto row_scales = reinterpret_cast<float (*)[2][kKeys]>(raw + size_t(2) * 2 * kKeys * RS);  // [buffer][K, V][key]
-  const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = lane & 3;
-  const int group = nh / nkv, kvh = blockIdx.x;
-  // The last rows see the most keys: they start first, the short blocks fill the tail.
-  const int block0 = (int(gridDim.y) - 1 - int(blockIdx.y)) * WARPS * kQueries;
-  const int query0 = block0 + (tid >> 5) * kQueries;
-  const int row0 = query0 / group, row1 = (query0 + kQueries - 1) / group;  // the warp's rows: [row0, row1]
-  const int row_at[2] = {(query0 + g) / group, (query0 + g + 8) / group};
-  const int head_at[2] = {kvh * group + (query0 + g) % group, kvh * group + (query0 + g + 8) % group};
-  const int base = P->position + pos_add;
-  if (split.partial) {  // the prefix in parts, the last two of half a chunk; the last goes on over the pass's rows
-    const int part = blockIdx.z, tail = split.count - 2, half = split.chunk / (2 * kKeys) * kKeys;
-    win.k_lo = part <= tail ? part * split.chunk : tail * split.chunk + half;
-    if (part + 1 < split.count) win.k_hi = win.k_lo + (part == tail ? half : split.chunk);
-  }
-  const int last_row = min(rows - 1, (block0 + WARPS * kQueries - 1) / group);
-  const int kwin = min(base + last_row + 1, win.k_hi);  // the block's keys: [win.k_lo, kwin)
-  const int key0 = win.k_lo / kKeys * kKeys;                             // the first tile's
-
-  // A loading thread copies the same places of every tile: chunk cc of the rows cr, cr + CR, ... of K and of V, and for
-  // NVFP4 one row's block scales (threads 0 to 2 kKeys - 1).
-  constexpr int CC = (NV ? HD / 2 : HD) / 16, CR = kLoaders / CC, CN = kKeys / CR;
-  static_assert(CC * CR == kLoaders && CN * CR == kKeys, "the loading threads take whole rows of chunks");
-  const int pitch = NV ? int(KvRef::nvfp4_row(nkv, HD)) : nkv * HD;
-  const int cc = tid % CC, cr = tid / CC;
-  const uint8_t* const codes[2] = {static_cast<const uint8_t*>(kv.k) + size_t(kvh) * CC * 16 + 16 * cc,
-                                   static_cast<const uint8_t*>(kv.v) + size_t(kvh) * CC * 16 + 16 * cc};
-  const int scales_at = nkv * (HD / 2) + kvh * (HD / 16);  // NVFP4: a row's block scales of the KV head
-  auto load = [&](int buf, int k0) {                       // keys from kwin on: zeros
-    unsigned char* to = raw + size_t(buf) * 2 * kKeys * RS;
-    const bool whole = k0 + kKeys <= kwin;
-#pragma unroll
-    for (int v = 0; v < 2 && tid < kLoaders; ++v) {
-      const uint8_t* src = codes[v] + size_t(k0) * pitch;
-      if (whole) {
-#pragma unroll
-        for (int u = 0; u < CN; ++u)
-          cp_async16(to + (v * kKeys + cr + u * CR) * RS + 16 * cc, src + (cr + u * CR) * pitch);
-      } else {
-#pragma unroll
-        for (int u = 0; u < CN; ++u) {
-          const bool ok = k0 + cr + u * CR < kwin;
-          cp_async16(to + (v * kKeys + cr + u * CR) * RS + 16 * cc, ok ? src + (cr + u * CR) * pitch : src, ok);
-        }
-      }
-    }
-    if (tid < 2 * kKeys) {
-      const int v = tid / kKeys, r = tid % kKeys;
-      const bool ok = k0 + r < kwin;
-      const int key = ok ? k0 + r : k0;
-      if constexpr (NV)
-        cp_async16(to + tid * RS + HD / 2,
-                   static_cast<const uint8_t*>(v ? kv.v : kv.k) + size_t(key) * pitch + (scales_at & ~15), ok);
-      cp_async4(&row_scales[buf][v][r], (v ? kv.vscales(key) : kv.kscales(key)) + size_t(key) * nkv + kvh, ok);
-    }
-    cp_async_commit();
-  };
+  unsigned char* const raw = smem + size_t(kTiles<HD, F>) * kKeys * ROW;
+  const FlashPackedBlock<kKeys, WARPS> block(nh, nkv, rows, P->position + pos_add, win, split);
+  const FlashPackedLane& at = block.at;
+  const int tid = threadIdx.x, lane = tid & 31, t = lane & 3, kwin = block.kwin, key0 = block.key0;
+  const Tiles<HD, F> tiles{kv, nkv, block.kvh, raw, reinterpret_cast<float (*)[2][kKeys]>(raw + Tiles<HD, F>::kBytes)};
   auto convert = [&](int buf, int v) {
 #pragma unroll
     for (int i = tid; i < kKeys * (HD / 16); i += 32 * WARPS) {
       const int r = i / (HD / 16), b = i % (HD / 16);
-      const unsigned char* src = raw + ((size_t(buf) * 2 + v) * kKeys + r) * RS;
+      const unsigned char* src = tiles.row(buf, v, r);
       uint32_t w[8];
-      if constexpr (NV) convert16<F, Sum16>(src + 8 * b, src[HD / 2 + (scales_at & 15) + b], w);
+      if constexpr (NV) convert16<F, Sum16>(src + 8 * b, tiles.block_scale(src, b), w);
       else convert16<F, Sum16>(src + 16 * b, 0, w);
       unsigned char* to = tile + (APART && v ? size_t(kKeys) * ROW : 0) + size_t(r) * ROW;
       *reinterpret_cast<uint4*>(to + 16 * ((2 * b) ^ (r & 7))) = make_uint4(w[0], w[1], w[2], w[3]);
       *reinterpret_cast<uint4*>(to + 16 * ((2 * b + 1) ^ (r & 7))) = make_uint4(w[4], w[5], w[6], w[7]);
     }
   };
-  if (win.k_lo < kwin) load(0, key0);
+  if (win.k_lo < kwin) tiles.load(0, key0, kwin);
 
   uint32_t qa[KQ][4];  // the queries as A fragments, each times a power of two
   float unit[2];       // what a score times its key's scale is multiplied by: that power and the tile's undone, log2(e)
   {
     float fit[2];
-    const float* at[2];
+    const float* from[2];
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
-      at[half] = row_at[half] < rows ? q + (size_t(row_at[half]) * nh + head_at[half]) * HD : nullptr;
+      from[half] = at.row(half) < rows ? q + (size_t(at.row(half)) * nh + at.head(half)) * HD : nullptr;
       float n2 = 0.f;
-      if (at[half])
+      if (from[half])
 #pragma unroll 1
         for (int d = 2 * t; d < HD; d += 8)
-          n2 = __fmaf_rn(at[half][d], at[half][d], __fmaf_rn(at[half][d + 1], at[half][d + 1], n2));
+          n2 = __fmaf_rn(from[half][d], from[half][d], __fmaf_rn(from[half][d + 1], from[half][d + 1], n2));
       n2 += __shfl_xor_sync(0xffffffffu, n2, 1);
       n2 += __shfl_xor_sync(0xffffffffu, n2, 2);
       const int e = int((__float_as_uint(n2) >> 23) & 0xFFu) - 127;  // |q|^2 < 2^(e + 1)
@@ -239,8 +184,9 @@ __global__ void __launch_bounds__(32 * WARPS)
 #pragma unroll
       for (int x = 0; x < 4; ++x) {
         const int half = x & 1, i = 16 * kq + 2 * t + 8 * (x >> 1);
-        qa[kq][x] = at[half] ? pack_f16(at[half][tile_dim<F>(i)] * fit[half], at[half][tile_dim<F>(i + 1)] * fit[half])
-                             : 0u;
+        qa[kq][x] = from[half] ? pack_f16(from[half][tile_dim<F>(i)] * fit[half],
+                                          from[half][tile_dim<F>(i + 1)] * fit[half])
+                               : 0u;
       }
   }
   // The online softmax: each query's maximum (of scores before `unit`) and exponent above the value scales so far, the
@@ -249,25 +195,14 @@ __global__ void __launch_bounds__(32 * WARPS)
   int ve[2] = {kNoScale, kNoScale};
 #pragma unroll
   for (int n = 0; n < NT; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
-  auto carry = [&](bool store) {  // FlashWindow::state, exact both ways
+  auto carry = [&](bool store) {  // FlashWindow::state, with the exponents
+    flash_state(store, win.state, nh, HD, rows, at, o, m, l);
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
-      if (row_at[half] >= rows) continue;
-      float* p = win.state + (size_t(row_at[half]) * nh + head_at[half]) * kFlashStateFloats(HD);
-      if (store) {
-        if (t == 0) p[0] = m[half], p[5] = __int_as_float(ve[half]);
-        p[1 + t] = l[half];
-      } else {
-        m[half] = p[0], ve[half] = __float_as_int(p[5]), l[half] = p[1 + t];
-      }
-#pragma unroll
-      for (int n = 0; n < NT; ++n)
-#pragma unroll
-        for (int e = 0; e < 2; ++e) {
-          float& x = p[8 + n * 8 + 2 * t + e];
-          if (store) x = o[n][2 * half + e];
-          else o[n][2 * half + e] = x;
-        }
+      if (at.row(half) >= rows) continue;
+      float& e = flash_state_at(win.state, nh, at.row(half), at.head(half), HD)[5];
+      if (!store) ve[half] = __float_as_int(e);
+      else if (t == 0) e = __int_as_float(ve[half]);
     }
   };
   if (!win.first) carry(false);
@@ -278,12 +213,12 @@ __global__ void __launch_bounds__(32 * WARPS)
     if constexpr (APART) {
       cp_async_wait<0>();
       __syncthreads();  // the tile is in; every warp is done with the tile before (its row scales too) and the tiles
-      if (k0 + kKeys < kwin) load(buf ^ 1, k0 + kKeys);
+      if (k0 + kKeys < kwin) tiles.load(buf ^ 1, k0 + kKeys, kwin);
       convert(buf, 0);
       convert(buf, 1);
     } else {
       if (k0 + kKeys < kwin) {
-        load(buf ^ 1, k0 + kKeys);  // the tile before is converted: its buffer is free
+        tiles.load(buf ^ 1, k0 + kKeys, kwin);  // the tile before is converted: its buffer is free
         cp_async_wait<1>();
       } else {
         cp_async_wait<0>();
@@ -292,7 +227,7 @@ __global__ void __launch_bounds__(32 * WARPS)
       convert(buf, 0);
     }
     __syncthreads();
-    const bool sees = row0 < rows && base + min(row1, rows - 1) >= k0;  // some query of the warp a key of the tile
+    const bool sees = block.sees(k0, rows);
     uint32_t pa[2][4];
     if (sees) {
       float s[SG][4];
@@ -322,7 +257,7 @@ __global__ void __launch_bounds__(32 * WARPS)
           }
         }
       }
-      auto row_scale = [&](int v, int j, int e) { return row_scales[buf][v][j * 8 + 2 * t + e]; };
+      auto row_scale = [&](int v, int j, int e) { return tiles.row_scales[buf][v][j * 8 + 2 * t + e]; };
 #pragma unroll
       for (int j = 0; j < SG; ++j)
 #pragma unroll
@@ -337,7 +272,7 @@ __global__ void __launch_bounds__(32 * WARPS)
         constexpr bool All = decltype(all)::value;
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
-          const int seen = row_at[half] < rows ? min(base + row_at[half] + 1, kwin) : 0;  // its keys: [0, seen)
+          const int seen = at.row(half) < rows ? min(block.base + at.row(half) + 1, kwin) : 0;  // its keys: [0, seen)
           float most = -INFINITY, vmost = 0.f;
 #pragma unroll
           for (int j = 0; j < SG; ++j)
@@ -387,15 +322,10 @@ __global__ void __launch_bounds__(32 * WARPS)
             }
         }
       };
-      if (base + row0 >= k0 + kKeys - 1 && k0 + kKeys <= kwin && row1 < rows) softmax(std::true_type{});
+      if (block.sees_all(k0, rows)) softmax(std::true_type{});
       else softmax(std::false_type{});
 #pragma unroll
-      for (int i = 0; i < 2; ++i) {
-        pa[i][0] = pack_f16(s[2 * i][0], s[2 * i][1]);
-        pa[i][1] = pack_f16(s[2 * i][2], s[2 * i][3]);
-        pa[i][2] = pack_f16(s[2 * i + 1][0], s[2 * i + 1][1]);
-        pa[i][3] = pack_f16(s[2 * i + 1][2], s[2 * i + 1][3]);
-      }
+      for (int i = 0; i < 2; ++i) flash_prob_fragment(pa[i], s, 2 * i);
     }
     if constexpr (!APART) {
       __syncthreads();
@@ -431,34 +361,13 @@ __global__ void __launch_bounds__(32 * WARPS)
     carry(true);
     return;
   }
-#pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    float sum = l[half];
-    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
-    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-    const int row = row_at[half], head = head_at[half];
-    if (row >= rows) continue;
-    float inv = (sum > 0.f ? 1.f / sum : 0.f) * pow2_f32(SH - PTOP);
-    if (ve[half] != kNoScale) inv *= pow2_f32(ve[half]);
-    float* partial = nullptr;
-    if (split.partial) {
-      partial = split.partial + ((size_t(row) * nh + head) * split.count + blockIdx.z) * (HD + 2);
-      if (t == 0) partial[0] = m[half] * unit[half], partial[1] = sum;
-    }
-#pragma unroll
-    for (int n = 0; n < NT; ++n)
-#pragma unroll
-      for (int e = 0; e < 2; ++e) {
-        const int d = tile_dim<F>(n * 8 + 2 * t + e);
-        float v = o[n][2 * half + e] * inv;
-        if (partial) {
-          partial[2 + d] = v;
-        } else {
-          if (gate) v *= 1.f / (1.f + __expf(-gate[size_t(row) * ld_gate + head * HD + d]));
-          put(out, size_t(row) * ld_out + head * HD + d, (size_t(row) * nh + head) * HD + d, v);
-        }
-      }
-  }
+  flash_packed_out<HD>(
+      out, ld_out, nh, rows, gate, ld_gate, split, at, o, l, m, unit,
+      [&](int half, float inv) {
+        inv *= pow2_f32(SH - PTOP);
+        return ve[half] != kNoScale ? inv * pow2_f32(ve[half]) : inv;
+      },
+      [](int column) { return tile_dim<F>(column); });
 }
 
 // The parts of a query's softmax as one, in the keys' order: each thread an output column.
@@ -499,7 +408,7 @@ void launch(const float* q, const KvRef& kv, int nh, int nkv, int rows, float sc
     auto kernel = k_flash_gqa_scaled<HD, F, Sum16, warps>;
     static const bool attr = set_dynamic_smem(kernel, smem);
     (void)attr;
-    kernel<<<dim3(nkv, ceil_div(queries, warps * kQueries), split.count), 32 * warps, smem, st>>>(
+    kernel<<<dim3(nkv, ceil_div(queries, warps * 16), split.count), 32 * warps, smem, st>>>(
         q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, win, split);
   };
   constexpr int wide = kWide<HD>;
@@ -507,7 +416,7 @@ void launch(const float* q, const KvRef& kv, int nh, int nkv, int rows, float sc
     // Two waves of wide blocks or more: fewer would leave SMs idle that narrow ones fill.
     static ResidentCache resident;
     const int wave = resident.get(k_flash_gqa_scaled<HD, F, Sum16, wide>, 32 * wide, smem);
-    if (int64_t(nkv) * split.count * (queries / (wide * kQueries)) >= 2 * int64_t(wave))
+    if (int64_t(nkv) * split.count * (queries / (wide * 16)) >= 2 * int64_t(wave))
       return go(std::integral_constant<int, wide>{});
   }
   go(std::integral_constant<int, kNarrow>{});
