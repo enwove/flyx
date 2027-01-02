@@ -1724,6 +1724,15 @@ void test_layout_move_lays_out_cpu_mlps() {
   const auto on = plan_of3(false, true, FLYX_RES_HOST_PINNED);
   check(std::fabs(layout_round_trip_ms(off, on, sp, fits) - 2 * still - copy_ms - 32 * 0.6) < 1e-9,
         "returning 64 MiB and giving it up again pays for one map, access and unmap per granule");
+  const auto one_way = layout_move_ms(off, on, sp, fits);
+  auto swapped = off;
+  swapped.walk_plan.keep[0] = Keep::resident;
+  const auto exchange = layout_round_trip_ms(swapped, on, sp, fits);
+  sp.vmm->create_release_ms_per_granule = 0.5;
+  check(std::fabs(layout_round_trip_ms(off, on, sp, fits) - 2 * still - copy_ms - 32 * 1.1) < 1e-9,
+        "only the new physical handles pay one create and release each");
+  check(layout_round_trip_ms(swapped, on, sp, fits) == exchange && layout_move_ms(off, on, sp, fits) == one_way,
+        "a same-size exchange and ordinary layout prices keep their pooled handles");
 }
 
 MoeShape block_drafter_shape() {
@@ -4535,6 +4544,13 @@ void test_sessions_weighing_with_drafter() {
     const auto pays = [&](int tokens) {
       return changed.price_decode_recovery(base, room, tokens, rounds, cache_layers).pays();
     };
+    DecodeHomeChoice choice;
+    check(changed.recovery_can_pay(choice), "a missing price leaves the full recovery quote available");
+    choice.drafters.emplace().priced = 1.0;
+    choice.weighing.ahead = 2 * kLayoutGraphRecaptureMs + kSolveMs + 1;
+    check(changed.recovery_can_pay(choice), "a reply can save more than the fixed cost of recovery");
+    choice.weighing.who.unshown_tokens = 1;
+    check(!changed.recovery_can_pay(choice), "no drain when even free remaining rounds cannot repay the move");
     check(!pays(4096), "a token limit alone promises no decode work");
     changed.generation_decoded(4096, 1024);
     check(!pays(1), "a short reply cannot pay for moving weights both ways");

@@ -157,9 +157,16 @@ double move_leg_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hardwar
       evicted += o.bytes;
     }
   }
-  // A granule's price includes its unmap. The outward leg paid the whole cycle for the net
-  // growth, leaving only the exchange's temporary slack to map again on the way back.
-  if (returning) added = evicted = std::min(added, evicted);
+  // The outward leg priced map, access and unmap for the net growth. On return only the
+  // exchange's temporary slack maps again. Only the net growth needed new physical handles.
+  double handles_ms = 0.0;
+  if (returning) {
+    if (evicted > added && speeds.vmm && speeds.vmm->valid()) {
+      const auto count = ceil_granules(evicted - added, speeds.vmm->granule_bytes);
+      handles_ms = double(count) * speeds.vmm->create_release_ms_per_granule;
+    }
+    added = evicted = std::min(added, evicted);
+  }
   tr.vmm_granules = exchange_vmm_granules(added, evicted, speeds);
   const double layout_ms =
       speeds.dense_cpu_repack_bytes_per_ms > 0.0 ? double(laid_out) / speeds.dense_cpu_repack_bytes_per_ms : 0.0;
@@ -168,7 +175,7 @@ double move_leg_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hardwar
   const TransitionTiming t = speeds.price_transition_components(tr);
   const double copies_and_layout_ms =
       std::max({t.decode_copy_back_ms + t.kv_reload_ms, t.d2h_ms, t.cpu_bounce_ms + layout_ms});
-  return copies_and_layout_ms + t.vmm_ms + t.stage_ring_alloc_ms + kLayoutGraphRecaptureMs;
+  return copies_and_layout_ms + t.vmm_ms + handles_ms + t.stage_ring_alloc_ms + kLayoutGraphRecaptureMs;
 }
 
 }  // namespace

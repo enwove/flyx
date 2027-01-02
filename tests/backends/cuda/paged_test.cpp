@@ -867,6 +867,7 @@ void test_paged_runtime_walk_integration_and_stats_parity() {
   EXPECT(rt.vmm_cost().granule_bytes == g);
   EXPECT(rt.vmm_cost().map_ms_per_granule > 0.0);
   EXPECT(rt.vmm_cost().unmap_ms_per_granule > 0.0);
+  EXPECT(rt.vmm_cost().create_release_ms_per_granule > 0.0);
   EXPECT(rt.vmm_cost().access_ms_per_granule > 0.0);
 
   // Build a realistic multi-layer, multi-slice manifest (weights + KV with tail write-back + 2-slice row_result).
@@ -935,6 +936,7 @@ void test_paged_runtime_walk_integration_and_stats_parity() {
 
   publish_flat(rt, flat);
   EXPECT(out_cost.granule_bytes == g && out_cost.unmap_ms_per_granule > 0.0);
+  EXPECT(out_cost.create_release_ms_per_granule == rt.vmm_cost().create_release_ms_per_granule);
   // Load-time pool prewarming + backend accounting (F-06):
   EXPECT(rt.device_pool().created_bytes() > 0);
   EXPECT(size_t(dev_acct.load()) == rt.device_pool().created_bytes());

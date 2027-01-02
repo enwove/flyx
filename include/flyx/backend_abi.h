@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 162u
+#define FLYX_BACKEND_ABI_VERSION 163u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1859,6 +1859,7 @@ typedef struct {
   double map_ms_per_granule;
   double unmap_ms_per_granule;
   double access_ms_per_granule;
+  double create_release_ms_per_granule;  /* physical handle, excluding maps and access */
 } flyx_res_vmm_cost;
 
 /* load-time VA reservation (reserve_resources) and initial weight placement (place_weights). */

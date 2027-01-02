@@ -188,7 +188,9 @@ plan::MoveTiming Engine::weigh_decode_layouts(plan::DecodeHome home) {
   if (opt_.verbose) log_decode_home(c);
   if (c.taken) bump_decode_state_epoch();
   if (c.install) install_round_prices(*c.install);
-  if (recover && !home.first_output_shown && !c.moved()) return plan::MoveTiming::once_shown;
+  if (recover && !home.first_output_shown && c.timing() == plan::MoveTiming::stay &&
+      unified_planner_.recovery_can_pay(c))
+    return plan::MoveTiming::once_shown;
   return c.timing();
 }
 

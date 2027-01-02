@@ -143,6 +143,8 @@ class UnifiedPlanner {
   // ObjectLocation::host_compute (CPU) or ObjectLocation::host_read (GPU direct PCIe).
   // Set `use_cache = false` for read-only speculative/preview solves so decode_layout_cache_ is never polluted.
   UnifiedPlan solve_decode_layout(const PlanRequest& req, int64_t post_ctx, bool use_cache = true);
+  // Before draining the rounds for a recovery quote, can the work after first output cover even its fixed cost?
+  bool recovery_can_pay(const DecodeHomeChoice& choice) const;
   // Can this reply alone pay to use room already seen by its prompt, even if it goes away again?
   DecodeRecovery price_decode_recovery(PlanRequest here, PrefillBudgets room, int tokens, const LayoutRounds& rounds,
                                        const std::vector<int>& cache_layers);

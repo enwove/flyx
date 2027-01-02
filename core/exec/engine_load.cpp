@@ -562,6 +562,7 @@ void Engine::take_layout_report(const plan::FlatResourcePlan& flat, const Layout
   vmm.map_ms_per_granule = report.vmm.map_ms_per_granule;
   vmm.unmap_ms_per_granule = report.vmm.unmap_ms_per_granule;
   vmm.access_ms_per_granule = report.vmm.access_ms_per_granule;
+  vmm.create_release_ms_per_granule = report.vmm.create_release_ms_per_granule;
   if (vmm.valid()) resource_vmm_cost_ = vmm;
 }
 

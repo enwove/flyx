@@ -308,6 +308,14 @@ const std::vector<DenseCpuFit>& cpu_fits(const LayoutRounds& rounds) {
 }
 }  // namespace
 
+bool UnifiedPlanner::recovery_can_pay(const DecodeHomeChoice& choice) const {
+  // Reuse the weighing just made. Even an infinitely fast layout can only save the time
+  // left after the parser shows the first output. A lone layout may have no price here.
+  if (!choice.drafters || !(choice.drafters->priced > 0.0)) return true;
+  const auto& w = choice.weighing;
+  return (w.ahead - w.who.unshown_tokens) / choice.drafters->priced > 2 * kLayoutGraphRecaptureMs + decode_solve_ms_;
+}
+
 DecodeRecovery UnifiedPlanner::price_decode_recovery(PlanRequest here, PrefillBudgets room, int tokens,
                                                      const LayoutRounds& rounds, const std::vector<int>& cache_layers) {
   const double ahead = tokens_ahead(reply_estimates(), tokens);
