@@ -89,11 +89,9 @@ std::unordered_map<int, WeightHostRef> build_weight_host_map(const PagedWeightsS
 void wait_evictions_before_copy(PagedRuntime& rt, cudaStream_t stream, int tid, size_t pool_offset, size_t bytes,
                                 bool host_gpu_accessible) {
   if (pool_offset != ObjectRecord::kNoPoolOffset) {
-    rt.wait_evict_fences_for_range(stream, pool_offset, pool_offset + bytes);
+    rt.evictions().before_write(stream, pool_offset, pool_offset + bytes);
   }
-  if (rt.has_pending_eviction_for_object(tid)) {
-    rt.wait_evict_for_object(tid, stream, /*host_cpu_read=*/!host_gpu_accessible);
-  }
+  rt.evictions().before_read(host_gpu_accessible ? stream : nullptr, tid);
 }
 
 bool upload_layer_dev_hosts(TransferLanes& lanes, ExpertLayer& el) {

@@ -515,7 +515,7 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->paged_device = paged_dev > ext_dev ? paged_dev - ext_dev : 0;
   out->paged_pinned = m->paged ? (uint64_t(m->paged->host_pool().created_bytes()) +
                                   uint64_t(m->paged->transfer_engine().total_accounted_pinned_bytes()))
-                               : m->pinned_weight_bytes.load(std::memory_order_relaxed);
+                               : 0;
   out->paged_pageable = m->pageable_weight_bytes.load(std::memory_order_relaxed);
   out->reclaimable_device = 0;
   return 0;

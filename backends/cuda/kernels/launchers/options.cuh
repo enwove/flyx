@@ -33,11 +33,6 @@ inline constexpr int kSituFast = 0, kSituExact = 1;
 // The kernels some values below ask for alone are compiled with the tuning candidates (FLYX_TUNE_CANDIDATES): a release
 // build leaves them out and refuses the option that names such a value (backend.cpp with_candidates).
 
-// A prompt pass's QSA attention at head dim 256 over FP8 caches (KernelOptions::qsa_union, option qsa_union): the
-// BlockUnion kernel on the e4m3 tensor cores where its code is sm_90's or later, else the per-row kernels (auto, e4m3);
-// on binary16 tensor cores on every GPU (f16); or never (off: every pass on the per-row kernels).  Other bits, not a
-// tuning: measurement and tests.
-inline constexpr int kQsaUnionAuto = -1, kQsaUnionOff = 0, kQsaUnionF16 = 1, kQsaUnionE4m3 = 2;
 struct KernelOptions {
   int tuning = -1;            // GEMM tuning table (gemm_tuning_for), -1 = the defaults
   int tuning_arch = 0;        // the compute capability whose table `tuning` is where the GPU runs it as an
@@ -64,7 +59,7 @@ struct KernelOptions {
                               // numbers; -1: moe_bf16_pass's default, the GPU table's: gemm_tuning_moe_bf16_k64)
   int moe_dp4a = -1;          // measurement: every packed expert dp4a GEMM of a type that compiles it in this
                               // configuration (moe_dp4a_name); -1: the tables' rules (moe_gate_up_dp4a)
-  int moe_down_half = -1;     // measurement: half-warp packed expert dp4a down tile (k_moe_blocks_q8_dp4a_half,
+  int moe_down_half = -1;     // measurement: half-warp packed expert dp4a down tile (MoeTile::HALF,
                               // K <= 512): -1 default (consult the GPU table's moe_down rules, keeping C = 2 on
                               // original 32-value tables-free types and full-warp elsewhere), 0 off (force
                               // full-warp), or 1/2/4 columns per half-warp (2/4/8 outputs per warp; forcing across
@@ -237,7 +232,7 @@ struct KernelOptions {
                               // as the MoE block before it ends (before_node); the backend: the GPU's own table's
                               // (gemm_tuning_mixer_ahead_blocks) unless option mixer_ahead_blocks says.  Same bits
   int index_prec = 2;         // materialized QSA group_keys precision: 0 = fp32, 1 = fp16, 2 = fp8 (IndexPrec)
-  int qsa_union = kQsaUnionAuto;  // a prompt pass's QSA BlockUnion kernel and its tensor cores (kQsaUnion*)
+  bool qsa_union = true;  // a prompt pass's QSA attention 8 rows a block, where it can be (qsa_attend_union.cu)
   // Prompt-pass MoE options, each the same bits as without it (decode rounds untouched), on by default:
   bool moe_q8_fast = true;     // Q8_0 and Q5_0 experts' prompt MMQ: 64x128x64 tiles, 3-stage cp.async (Q8_0's codes
                                 // read by a swizzled ldmatrix, Q5_0's blocks decoded by the lane that takes them);

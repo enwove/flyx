@@ -98,9 +98,6 @@ void bound_pool_on(const interfaces::ResourceManifest& manifest, const BoundPool
 // object i, or nullptr.  Slots naming other ids are left out.
 std::vector<const PoolSlotLayout*> slots_by_object(const PoolLayout& layout, size_t object_count);
 
-// True for kinds that hold mutable per-sequence state and so never move with the phase pool.
-bool pool_layout_fixed_kind(interfaces::ObjectKind kind);
-
 // Lays out `request.objects` in reverse-layer watermark order.  Refuses (valid = false) out-of-range or duplicate
 // ids, mis-sized per-object vectors, a non-power-of-two alignment, and kinds that never sit in a decode pool
 // (row_result, feature_tap, staging, graph).  Zero-byte objects get no slot.  No slot is dual_copy until tag_dual_copy.

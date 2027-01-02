@@ -143,7 +143,7 @@ VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, bool exact)
   } else {
     l.each_plane([&](auto*& plane, size_t bytes) {
       auto* on_device = m_->alloc<uint8_t>(bytes);
-      upload_staged(on_device, plane, bytes);
+      upload(on_device, plane, bytes);
       VisionLin::point(plane, on_device);
     });
     m_->vision_dev_bytes += l.bytes();
@@ -160,15 +160,14 @@ void WeightLoader::fill_vision_lin(const std::vector<int>& ws, const VisionLin& 
     if (l.quantized) {
       quantize_vision_rows(w, l, row);
     } else if (l.form == VisionLin::Form::bf16) {
-      put_bf16(l.w.w + row * K, w, {}, /*host=*/true);
+      lay_weight(w, StackForm::dense, {}, {{reinterpret_cast<uint8_t*>(l.w.w + row * K)}}, /*host=*/true);
     } else if (l.form == VisionLin::Form::nvfp4) {
-      upload_nvfp4_planes(w, {}, l.w.q + row * K / 2, l.w.s + row * K / 16, l.w.rs + row, /*to_host=*/true);
+      const RowPlanes planes{{l.w.q, l.w.s, reinterpret_cast<uint8_t*>(l.w.rs)}};
+      lay_weight(w, StackForm::fp4, {}, planes.past(quant_row_planes(DraftQuant::kNvfp4, K), row), /*host=*/true);
     } else {
       const BlockMat& to = l.w.blk[run];
-      const BlockLayout lo = blocks_layout(to.dtype);
-      const size_t blocks = row * (K / size_t(lo.values));
-      pack_rows(w, {}, payloads(to) + blocks * size_t(lo.stride), scales(to) + blocks * size_t(lo.scales),
-                /*host=*/true);
+      const RowPlanes planes{{payloads(to), reinterpret_cast<uint8_t*>(scales(to))}};
+      lay_weight(w, StackForm::blocks, {}, planes.past(block_rows(to.dtype, K).row, row), /*host=*/true);
       if (row + rows == size_t(to.rows)) {
         ++run;
         row = 0;

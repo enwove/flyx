@@ -2839,7 +2839,7 @@ void batched_attention() {
   require(batch_takes(&p), "a plain tap node is batched");
 }
 
-// A staging slot's chunk of GGML-block rows (pack_rows, expert_mat) is at most the slot in the file too, so the core's
+// A staging slot's chunk of GGML-block rows (RowFormat::slot_rows) is at most the slot in the file too, so the core's
 // reads take every range the loader asks for (flyx_file_reads declines one past FLYX_FILE_READS_MAX_BYTES).
 void staging_file_ranges() {
   int types = 0;
@@ -3758,6 +3758,74 @@ struct FakeFileReads {
   }
 };
 
+// The rows of an upload as RowSource gives them, a chunk and a part of a chunk at a time: one weight's, one's in
+// another order, and several stacked a turn at a time; through the mapping and through the core's reads, which are
+// asked for ahead as they are taken and bring every byte once.
+void row_sources() {
+  constexpr size_t kRow = 24;
+  uint32_t h = 2166136261u;
+  const auto pick = [&h](size_t n) { return size_t((h = h * 1664525u + 1013904223u) >> 8) % n; };
+  for (int round = 0; round < 200; ++round) {
+    const size_t weights = 1 + pick(3), turns = 1 + pick(5);
+    const bool ordered = weights == 1 && pick(3) == 0;
+    std::vector<std::vector<uint8_t>> files(weights);
+    std::vector<size_t> each(weights);  // a turn's rows of each weight
+    RowSource source;
+    std::vector<const uint8_t*> want;  // where each row of the upload is in the file
+    for (size_t w = 0; w < weights; ++w) {
+      each[w] = 1 + pick(7);
+      files[w].resize(turns * each[w] * kRow);
+      for (uint8_t& b : files[w]) b = uint8_t(pick(256));
+      source.parts.push_back({files[w].data(), each[w]});
+      source.rows += turns * each[w];
+    }
+    for (size_t t = 0; t < turns; ++t)
+      for (size_t w = 0; w < weights; ++w)
+        for (size_t r = 0; r < each[w]; ++r) want.push_back(files[w].data() + (t * each[w] + r) * kRow);
+    if (ordered) {
+      source.order = [n = source.rows](size_t r) { return n - 1 - r; };
+      std::reverse(want.begin(), want.end());
+    }
+    RowFormat format = plain_rows(kRow);
+    FakeFileReads fake;
+    FileReads reads;
+    if (round % 2) reads.reset(&fake.abi);
+    require(format.slot_rows() == kLoadSlotBytes / kRow, "a slot of whole rows");
+    const bool ahead = round % 4 < 2;
+    if (ahead) source.read_ahead(reads, format);
+    const size_t asked = fake.begun.size(), chunk = ahead ? format.slot_rows() : 1 + pick(source.rows);
+    std::vector<uint8_t> got;
+    for (size_t first = 0; first < source.rows; first += chunk) {
+      const RowChunk rows(reads, source, kRow, first, std::min(chunk, source.rows - first));
+      for (size_t from = 0, to; from < rows.rows(); from = to) {
+        to = std::min(rows.rows(), from + 1 + pick(9));
+        size_t next = from;
+        rows.each_run(from, to, [&](size_t row, size_t n, const uint8_t* in) {
+          require(row == next && n > 0, "runs one after the other");
+          got.insert(got.end(), in, in + n * kRow);
+          next += n;
+        });
+        require(next == to, "every row asked for");
+      }
+    }
+    bool same = got.size() == want.size() * kRow;
+    for (size_t r = 0; same && r < want.size(); ++r) same = !std::memcmp(&got[r * kRow], want[r], kRow);
+    require(same, "the upload's rows, in its order");
+    uint64_t read = 0;
+    for (const auto& range : fake.begun) read += range.second;
+    const uint64_t bytes = round % 2 && !ordered ? want.size() * kRow : 0;
+    require((!ahead || fake.begun.size() == asked) && read == bytes && fake.live.empty(),
+            "every byte read once, as it was asked for ahead, and given back");
+  }
+  // Parts of a source that does not begin at a turn's first row.
+  const std::vector<uint8_t> a(10 * kRow), b(4 * kRow);
+  const RowSource two{{{a.data(), 5}, {b.data(), 2}}, 14};
+  const size_t before[][3] = {{0, 0, 0}, {3, 3, 0}, {5, 5, 0},  {6, 5, 1},
+                              {7, 5, 2}, {9, 7, 2}, {13, 10, 3}, {14, 10, 4}};
+  for (const auto& [r, of_a, of_b] : before)
+    require(two.rows_before(0, r) == of_a && two.rows_before(1, r) == of_b, "each part's rows among the first");
+}
+
 // The planes WeightLoader::expert_mat stages for MXFP4 experts with MXFP8 or 8-bit inputs, as the host packs them:
 // gpt-oss's gate and up stacked expert by expert, random blocks (every exponent), K 2880 (90 units: E8M0 rows of 96
 // bytes, 6 of them zeros), more rows than a staging slot holds in every mode (in each, a chunk starting inside an
@@ -3792,6 +3860,7 @@ void expert_staging() {
     flyx_model_desc d{};
     d.weights = ws;
     d.n_weights = 2;
+    const size_t slot_rows = expert_rows(vg, expert_layout(ws[0], true)).slot_rows();
     for (const bool core_reads : {false, true}) {
       const std::string how = core_reads ? ", from the core's reads" : "";
       FakeFileReads fake;
@@ -3806,16 +3875,13 @@ void expert_staging() {
       };
       std::vector<std::pair<const uint8_t*, uint64_t>> ahead;  // the ranges begun before the copy
       if (core_reads) {
-        loader.expert_ahead(std::vector<int>{0, 1}, int(E), false);
+        loader.expert_ahead({0, 1});
         ahead = fake.begun;
         invert();
       }
       const ExpertMat em = loader.expert_mat(std::vector<int>{0, 1});
       loader.finish();
       if (core_reads) invert();
-      const size_t slot_rows =
-          (kLoadSlotBytes - (act == FLYX_ACT_Q8 ? 16 : 32)) /
-          (units * 16 + (act == FLYX_ACT_MXFP8 ? 0 : units) + (act == FLYX_ACT_Q8 ? 0 : pitch));
       bool in_gate = false, in_up = false;  // a chunk starting inside an expert's gate rows, one inside its up rows
       for (size_t r0 = slot_rows; r0 < rows; r0 += slot_rows) {
         in_gate = in_gate || (r0 % (2 * N) && r0 % (2 * N) < N);
@@ -5631,7 +5697,7 @@ BackendOptions resolved(const char* text, std::vector<std::pair<const char*, con
 // tuning candidates, refused in another, saying what gives them.
 void candidate_values() {
   for (const char* text : {"rows_attention=cores", "rows_attention_parts=1", "rows_attention_parts=3",
-                           "rows_attention_q=fp8", "sc_cluster=4", "attn_full_tiles=0", "qsa_union=f16",
+                           "rows_attention_q=fp8", "sc_cluster=4", "attn_full_tiles=0",
                            "index_prec=fp32", "index_prec=fp16"}) {
     BackendOptions o;
     std::string err;
@@ -8208,7 +8274,7 @@ void expert_group_delivery() {
     WeightLoader loader(&m, d);
     std::vector<std::pair<const uint8_t*, uint64_t>> ahead;
     if (core_reads) {
-      for (const ProjSpec& p : projs) loader.expert_ahead(p.ws, int(E), false);
+      for (const ProjSpec& p : projs) loader.expert_ahead(p.ws);
       ahead = fake.begun;
     }
     const ExpertDestinations dest = expert_destinations(int(E), int(G), bases, gu->bytes, up_bytes, dn->bytes);
@@ -8447,6 +8513,7 @@ int main(int argc, char** argv) {
     batched_attention();
     staging_width();
     staging_file_ranges();
+    row_sources();
     decode_once_workspace_conditional();
     decode_once_quote_dry_sizing();
     pass_gather_layer_rule();

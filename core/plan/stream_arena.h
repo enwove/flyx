@@ -25,7 +25,7 @@
 
 namespace flyx::plan {
 
-// Device pointer alignment for streaming-arena allocations (matches weights.cpp:1573, bind.cpp:284, state.cpp:775).
+// Device pointer alignment for streaming-arena allocations.
 inline constexpr uint64_t kStreamArenaAlignBytes = 256;
 // The steps' workspace in active_classes_mask.
 inline constexpr uint32_t kWorkspaceClassBit = 1u << int(interfaces::ObjectKind::workspace);

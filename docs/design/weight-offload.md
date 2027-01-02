@@ -617,7 +617,7 @@ reads use the mapped rate. Speed samples convert read time to bytes at that rate
 MoE slice (`kMoePrefillSliceRows`, `WeightBlock::read_in_place_bytes`).
 
 A prompt layout streams the experts it keeps in pageable host memory through the arena: the transfer engine's threads
-copy each group into a page-locked ring and the GPU's DMA takes it from there (`StepExecutor::submit_stage_copy`). On a
+copy each group into a page-locked ring and the GPU's DMA takes it from there (`StageRing`). On a
 desktop's two memory channels CPU threads reading beside the DMA slow its reads of host memory, so while a DMA is in
 flight the copies take two threads (one beside a write-back). Where the machine's DDR envelope (measured once per
 machine, `runtime/offload/ddr_envelope.h`) shows the GPU keeping 95% of its read rate alone beside more threads, as a

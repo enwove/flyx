@@ -836,18 +836,18 @@ uint8_t* map_prefill_workspace(flyx_bmodel* m, size_t bytes, cudaStream_t wait_s
   auto& objs = m->paged->objects();
   const size_t target = vmm::round_up(bytes, objs.granule());
   if (target > objs.get(ws_id).va_bytes) {
-    if (objs.get(ws_id).mapped_bytes > 0) {
+    if (objs.get(ws_id).mapped_bytes() > 0) {
       if (wait_stream_on_shrink) CK(cudaStreamSynchronize(wait_stream_on_shrink));
       objs.unmap_device(ws_id);
     }
     m->paged->ensure_workspace_va(target);
   }
   const auto& rec = objs.get(ws_id);
-  if (target < rec.mapped_bytes && wait_stream_on_shrink) {
+  if (target < rec.mapped_bytes() && wait_stream_on_shrink) {
     CK(cudaStreamSynchronize(wait_stream_on_shrink));
   }
   objs.map_device(ws_id, target);
-  return objs.get(ws_id).device_ptr();
+  return objs.get(ws_id).fixed_device_ptr();
 }
 
 void unmap_prefill_workspace(flyx_bmodel* m, cudaStream_t wait_stream, bool release_to_driver) {
@@ -855,7 +855,7 @@ void unmap_prefill_workspace(flyx_bmodel* m, cudaStream_t wait_stream, bool rele
   const int ws_id = m->paged->workspace_object();
   if (ws_id >= 0) {
     auto& objs = m->paged->objects();
-    if (objs.get(ws_id).mapped_bytes > 0) {
+    if (objs.get(ws_id).mapped_bytes() > 0) {
       if (wait_stream) CK(cudaStreamSynchronize(wait_stream));
       objs.unmap_device(ws_id);
     }
@@ -1026,9 +1026,9 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
 void carve_pool_prefill(flyx_bmodel* m, flyx_plan* p, int rows) {
   const size_t total = prefill_carried_bytes(m, rows, p->owned_layer_major, nullptr);
   const size_t at = m->paged->carried_prefill_offset();
-  uint8_t* const pool = m->paged->objects().stream_arena_ptr();
+  uint8_t* const pool = m->paged->objects().arena().ptr();
   if (!pool || total > m->paged->carried_prefill_bytes() ||
-      m->paged->objects().stream_arena_mapped_bytes() < at + total) {
+      m->paged->objects().arena().mapped_bytes() < at + total) {
     throw std::out_of_range("carried prefill (" + std::to_string(total) + " B) exceeds the arena's carried bytes (" +
                             std::to_string(m->paged->carried_prefill_bytes()) + " B)");
   }

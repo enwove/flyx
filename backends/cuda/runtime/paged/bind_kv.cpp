@@ -552,7 +552,7 @@ size_t ensure_direct_region(ObjectTable& table, HostTransferEngine& xfer, Transf
   const size_t was = held;
   held = want_end;
   if (zero && was == offset && stream) {
-    uint8_t* base = pool ? table.current_device_base_ptr(tid) : rec.device_ptr();
+    uint8_t* base = pool ? table.current_device_base_ptr(tid) : rec.fixed_device_ptr();
     CK(cudaMemsetAsync(base + offset, 0, bytes, stream));
   }
   replay_host_valid_span(table, xfer, lanes, tid, offset, want_end, stream);
@@ -665,13 +665,9 @@ bool trim_host_outside_spans(ObjectTable& table, int tid, const std::vector<std:
     const size_t end = std::min(rec.va_bytes, off + bytes);
     mark_granules(keep_g, off, end - off, gran);
   }
-  const auto is_backed = [&](size_t g) -> bool {
-    if (rec.host_tier == HostTier::pageable) return g < rec.pageable_granules.size() && rec.pageable_granules[g] != 0;
-    return g < rec.host_granules.size() && rec.host_granules[g] != 0;
-  };
   bool any = false;
   for_each_granule_run(
-      0, total_g, gran, rec.va_bytes, [&](size_t g) { return !keep_g[g] && is_backed(g); },
+      0, total_g, gran, rec.va_bytes, [&](size_t g) { return !keep_g[g] && rec.own_host().backed(g); },
       [&](size_t lo, size_t len) {
         table.release_host_granule_range(tid, lo, len);
         any = true;
@@ -962,8 +958,8 @@ bool paged_window_host_foldable(const flyx_bmodel* m, int tid, const void* win, 
   // Not one granule of it mapped (device_range_mapped asks the converse: all of them): a window partly on the device
   // has no single home a fold could take, and goes to the caller's reset.
   const size_t granules = (win_bytes + rec.granule - 1) / rec.granule;
-  for (size_t g = 0; g < granules && g < rec.device_granules.size(); ++g)
-    if (rec.device_granules[g] != 0) return false;
+  for (size_t g = 0; g < granules; ++g)
+    if (rec.device.backed(g)) return false;
   return rec.host_range_valid(0, win_bytes);
 }
 
@@ -1109,9 +1105,9 @@ void bind_paged_kv(const flyx_bmodel* m, bool* copies_pending) {
           const size_t r_lo = begin, r_hi = std::min(end, cap);
           if (r_hi <= r_lo) continue;
           const size_t first_g = r_lo / gran;
-          const size_t end_g = std::min((r_hi + gran - 1) / gran, rec.device_granules.size());
+          const size_t end_g = (r_hi + gran - 1) / gran;
           for_each_granule_run(
-              first_g, end_g, gran, r_hi, [&](size_t g) { return rec.device_granules[g] != 0; },
+              first_g, end_g, gran, r_hi, [&](size_t g) { return rec.device.backed(g); },
               [&](size_t lo, size_t len) { reload_span(std::max(r_lo, lo), lo + len); });
         }
       }

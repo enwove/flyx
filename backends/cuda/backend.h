@@ -6,7 +6,8 @@
 //   options.cpp         the table of the options (BackendOptions), its parser and description
 //   blocks.h the model as blocks and the state table
 //   loader/bind*.cpp    the description's tables -> blocks and state, weights laid out for the kernels
-//   loader/weights.cpp  weights onto the device, the NVFP4 copies drafting reads
+//   loader/weights.cpp  the form each matrix and vector is held in; expert_weights.cpp a layer's experts
+//   loader/row_upload.cpp  the file's rows (row_format.h) onto the device or into host memory, or quantized on the way
 //   runtime/state.cpp   building and sizing a sequence, row buffers (sizes, layout), the shared prefill buffers
 //   runtime/session_state.cpp  a sequence's state: its K/V caches (kv_cache_rules.h what each is, kv_tier_plan.h where
 //                       it goes, kv_cache_alloc.h), their pageable layers (kv_spill_buffers.h), recurrent states
@@ -190,11 +191,10 @@ inline void destroy_side(SideStream& s) {
 //                         caches with 1 or 2 warps per row (16w* at head dim <= 128 only, 8 rows/block at G = 16).
 //                         Same bits; non-default overrides require FLYX_TUNE_CANDIDATES=ON (every applicable kv/hd).
 //                         (rows_attention=cores, rows_attention_parts, rows_attention_q=fp8, sc_cluster=4,
-//                         attn_full_tiles=0, qsa_union=f16 and index_prec=fp32|fp16 too: their kernels
-//                         are no default's, and a release build refuses them: options.cpp, with_candidates)
-//   qsa_union=auto|off|f16|e4m3  a prompt pass's QSA attention (head dim 256, FP8 caches): the BlockUnion kernel on
-//                         e4m3 tensor cores where its code is sm_90's, else the per-row kernels (auto, e4m3); on
-//                         binary16 tensor cores everywhere (f16); never (off).  Other bits: measurement
+//                         attn_full_tiles=0 and index_prec=fp32|fp16 too: their kernels are no default's, and a
+//                         release build refuses them: options.cpp, with_candidates)
+//   qsa_union=0|1         (1) a prompt pass's QSA attention (head dim 256, FP8 caches) 8 rows a block on the union of
+//                         their keys, where the code is sm_90's or later.  0: a row a block.  Other bits: measurement
 //   index_prec=fp32|fp16|fp8  QSA materialized group-key precision (default: fp8 e4m3 with per-group float32 scale,
 //                         ~1/4 memory; fp16: half memory; fp32: exact); a DSA indexer's keys are kept at their own
 //                         bits whatever it says (binary16 at index_key_bits 16, float32 at 32)
@@ -265,8 +265,8 @@ inline void destroy_side(SideStream& s) {
 //                         elsewhere; original: those tiles everywhere.  A release build compiles non-original
 //                         configurations only for fused gate|up and down in the row bands and architectures its tables
 //                         reach, so forcing a non-original override requires FLYX_TUNE_CANDIDATES=ON.
-//   moe_down_half=default|off|1|2|4  measurement: half-warp down tile (k_moe_blocks_q8_dp4a_half, K <= 512, 0-ULP
-//                         bit-identical to full-warp moe_dp4a_tile) outputs per half-warp (2*C outputs per warp).
+//   moe_down_half=default|off|1|2|4  measurement: half-warp down tile (K <= 512, 0-ULP bit-identical to the
+//                         full-warp one) outputs per half-warp (2*C outputs per warp).
 //                         default: consult the GPU table's [rules] moe_down entries (keeping C = 2 on original
 //                         32-value tables-free types Q4_0, Q5_0, Q8_0, IQ4_NL, NVFP4 q8, and full-warp elsewhere);
 //                         off: force full-warp everywhere; 1|2|4: force half-warp C across all half-capable types
@@ -999,15 +999,6 @@ struct BatchRounds {
   }
 };
 
-// Seconds since an arbitrary start, for the load's report.
-inline double load_clock() {
-  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-// fn(a, b) for the rows [a, b) of n, the rows split among up to 16 threads (this one among them): laying out a
-// tensor's blocks at load is the CPU's work, and the threads' reads of the file keep the disk busy.
-void parallel_rows(size_t n, const std::function<void(size_t, size_t)>& fn);
-
 // Device memory as one address range mapped from pieces of kPieceBytes (the last one shorter), so Windows places it
 // as it does allocations that small (kPiecesFloor); freed with the object.  alias: one piece of the granularity
 // mapped at every offset, for a sequence that is only captured, never run (graphs.cpp count_round_graphs).
@@ -1183,8 +1174,6 @@ struct ModelAllocations {
   // Those of paged_dev_bytes lent to buffers already billed to their session (Strata's scratch, SparseKvFetcher) or
   // to the workspace (prefill_mem, qsa_stage_mem): they outlive a plan, so memory() does not count them reclaimable.
   mutable std::atomic<size_t> external_pool_bytes{0};
-  // Backend's own counters for paged weight host slabs (updated by HostSlab::allocate/release).
-  std::atomic<size_t> pinned_weight_bytes{0};
   std::atomic<size_t> pageable_weight_bytes{0};
   ~ModelAllocations() {
     for (const auto& entry : allocs) cudaFree(entry.first);
@@ -2737,7 +2726,7 @@ int auto_vision_device(const flyx_model_desc& desc, const BackendOptions& opt, u
 // flyx_backend_api::qsa_host_bytes_per_position): pure host, no device.
 int qsa_host_bytes_per_position(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t* out_bytes);
 
-// loader/weights.cpp
+// loader/sign_heads.cpp
 bool want_sign_head(const HeadBlock& h, const BackendOptions& o);
 bool build_sign_head_into(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int N, int K, uint32_t* dst_bits,
                           bf16* dst_scales, bool to_device, const char* what, const Lin* fp4 = nullptr);

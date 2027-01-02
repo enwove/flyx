@@ -675,11 +675,11 @@ void test_sparse_index_indirection() {
 
 static void test_qsa_prefill_tc_cols_bits();
 
-// A launch whose prompt passes take the per-row kernels at every shape (option qsa_union=off).
+// A launch whose prompt passes take the per-row kernels at every shape (option qsa_union=0).
 static Launch per_row_launch() {
   static const KernelOptions off = [] {
     KernelOptions o = opts(TL);
-    o.qsa_union = kQsaUnionOff;
+    o.qsa_union = false;
     return o;
   }();
   Launch L = TL;
@@ -853,19 +853,18 @@ void test_sparse_index_prefill_tc() {
     std::printf("  %-4s qsa prefill BlockUnion RMS rel err (%s) %.2e (tol 6e-02)\n", rms_ok ? "ok" : "FAIL",
                 gated ? "gated" : "no gate", rms_rel);
     if (!rms_ok) ++g_fail;
-    // Every form of the pass (option qsa_union): the BlockUnion kernel on e4m3 tensor cores (sm_90's code) and on
-    // binary16 ones (option f16, any GPU), and the per-row kernel (off) — each against float32 and float64, and
-    // in 8 bits for an out projection that takes them (stage_q8): the bits blocks_stage leaves from its float32 rows.
+    // The pass 8 rows a block (qsa_attend_union.cu, sm_90's code) and a row a block (option qsa_union=0): each against
+    // float32 and float64, and in 8 bits for an out projection that takes them (stage_q8): the bits blocks_stage leaves
+    // from its float32 rows.
     // Against the exact float32 path (want_u: float32 K/V of the same selection, checked against float64 above).
     const std::string gtag = gated ? "gated" : "no gate";
-    for (const int form : {kQsaUnionE4m3, kQsaUnionF16, kQsaUnionOff}) {
-      if (form == kQsaUnionE4m3 && !sm90_or_newer()) continue;  // below sm_90 e4m3 is the per-row kernels (off)
-      if (form == kQsaUnionF16 && !kEveryKernel) continue;
+    for (const bool united : {true, false}) {
+      if (united && !sm90_or_newer()) continue;
       KernelOptions ko = opts(TL);
-      ko.qsa_union = form;
+      ko.qsa_union = united;
       Launch RL = TL;
       RL.opt = &ko;
-      const std::string ftag = form == kQsaUnionE4m3 ? "e4m3" : form == kQsaUnionF16 ? "f16" : "off";
+      const std::string ftag = united ? "1" : "0";
       IndexCache c_form = make_index_cache(max_groups, 512, D);
       upload_index_prefix(ixu, c_form, raw_keys, base);
       float* out_x = dev<float>(size_t(RU) * nh * hd);
@@ -874,11 +873,11 @@ void test_sparse_index_prefill_tc() {
                         {dq, tkv.ref, nh, nkv, hd, dg, ld, out_x}, RU, params(base), nullptr,
                         {part, kQsaDecodeSplits, true, -1}, RL, RU);
       const Vec got_x = down(out_x, size_t(RU) * nh * hd);
-      if (form == kQsaUnionE4m3) expect("qsa union=e4m3 is the default pass (" + gtag + ")", got_x, got_u, 0);
+      if (united) expect("qsa union=1 is the default pass (" + gtag + ")", got_x, got_u, 0);
       expect("qsa prefill union=" + ftag + " R=140 vs FP32 (" + gtag + ")", got_x, want_u,
-             form == kQsaUnionE4m3 ? 1e-1 : 3e-3);
-      // In 8 bits: the union kernel's epilogue (f16, e4m3) or the pass's float32 rows staged (off), against
-      // blocks_stage of this form's float32 rows.
+             united ? 1e-1 : 3e-3);
+      // In 8 bits: the union kernel's epilogue or the pass's float32 rows staged, against blocks_stage of the same
+      // kernel's float32 rows.
       blocks_stage(out_x, nh * hd, nh * hd, RU, TL, true);
       const Q8Rows staged = q8_rows(RU, nh * hd);
       CK(cudaMemset(TL.scratch->q8, 0x55, size_t(RU) * nh * hd));
@@ -904,13 +903,12 @@ void test_sparse_index_prefill_tc() {
   // A pass's rows in one launch against launches of 512 rows and of 264 (whole blocks of the union kernel: 8 rows from
   // a multiple of 8 positions), against the pass as a hosted QSA layer attends it (its K/V in a QSA cache's cells,
   // qsa_cells: kQsaCacheTile rows a launch, the pass's rows in total_rows), and against passes that start and end
-  // elsewhere (Contract K): bit for bit, in each form of the union kernel (e4m3 from sm_90, binary16 on every GPU).
-  for (const int RW : {100, 1100})
-    for (const int form : {kQsaUnionE4m3, kQsaUnionF16}) {
-      if (form == kQsaUnionE4m3 ? !sm90_or_newer() : !kEveryKernel) continue;
+  // elsewhere (Contract K): bit for bit.
+  if (sm90_or_newer())
+    for (const int RW : {100, 1100}) {
       constexpr int nh = 16, nkv = 2, hd = 256, keep_u = 64;
       constexpr int base = 512;
-      seed("qsa prefill union launches", nh, nkv, hd, RW, form);
+      seed("qsa prefill union launches", nh, nkv, hd, RW);
       const int positions = base + RW, max_groups = positions / G + 2, ld = nh * hd;
       const SparseIndex ixu{D, Q, G, keep_u, rot, theta, MRoPE{{sec[0], sec[1], sec[2]}, 1, nullptr}, ones, ones,
                             1e-6f, 0.f};
@@ -919,12 +917,8 @@ void test_sparse_index_prefill_tc() {
       for (double& x : packed) x = double(float(x));
       const Vec q = randv(size_t(RW) * nh * hd), gate = randv(size_t(RW) * ld);
       const TestKv tkv = make_test_kv(positions, nkv, hd, true);
-      KernelOptions ko = opts(TL);
-      ko.qsa_union = form;
-      Launch RL = TL;
-      RL.opt = &ko;
-      const std::string tag =
-          "qsa prefill R=" + std::to_string(RW) + " union=" + (form == kQsaUnionE4m3 ? "e4m3" : "f16");
+      const Launch RL = TL;
+      const std::string tag = "qsa prefill union R=" + std::to_string(RW);
       float* scores = dev<float>(size_t(kIndexTile) * max_groups);
       int* selected = dev<int>(size_t(RW) * keep_u);
       float* part = dev<float>(size_t(kIndexTile) * nh * kQsaDecodeSplits * (hd + 2));

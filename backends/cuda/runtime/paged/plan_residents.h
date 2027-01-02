@@ -18,7 +18,7 @@ struct PlanInput;
 struct PlanResidents {
   std::vector<StepPiece> pieces;   // every resident range, in the plan's order
   std::vector<StepPiece> fixed;    // those at their objects' own addresses
-  std::vector<PagedRuntime::PoolSlot> slots;  // those in the pool, by offset
+  std::vector<PoolSlot> slots;  // those in the pool, by offset
   std::unordered_set<int> decode_streamed;    // a decode plan's dense weights, copied into the dense ring
   std::vector<int> host_read;                 // active objects read from the host in place
 };
@@ -27,7 +27,7 @@ struct PlanResidents {
 struct LoadPlacement {
   std::unordered_set<int> session_resident;  // resident in every plan of the session
   std::unordered_set<int> first_pack;        // still to be laid out in the pool, each at its slot
-  std::unordered_map<int, PagedRuntime::PoolSlot> first_pack_slots;
+  std::unordered_map<int, PoolSlot> first_pack_slots;
   std::unordered_set<int> dual_copy;         // keep a pinned host mirror
 };
 

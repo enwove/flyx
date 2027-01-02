@@ -297,7 +297,7 @@ void place_table(WeightLoader& L, flyx_bmodel* m, const flyx_ple_block& pb, cons
   p.store.reset();
   if (m->ple_placement == FLYX_PLE_GPU) {
     auto* data = m->alloc<uint8_t>(t.nbytes);
-    L.upload_staged(data, t.data, t.nbytes);
+    L.upload(data, t.data, t.nbytes);
     p.table = data;
     return;
   }
@@ -330,7 +330,7 @@ void bind_ple(WeightLoader& L, flyx_bmodel* m, const flyx_ple_block& pb, const S
   p.stride = size_t(t.nbytes / std::max<int64_t>(1, t.shape[0]));
   const auto upload = [&](const uint64_t* src, int count) {
     auto* dst = m->alloc<uint64_t>(size_t(count));
-    L.upload_staged(dst, src, size_t(count) * sizeof(uint64_t));
+    L.upload(dst, src, size_t(count) * sizeof(uint64_t));
     return dst;
   };
   p.host_multipliers.assign(pb.multipliers, pb.multipliers + pb.ngram);
