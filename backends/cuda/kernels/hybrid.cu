@@ -162,6 +162,7 @@ __global__ void k_hybrid_wait(HybridMailbox* box, HybridVisit* visit, unsigned l
   const uint32_t gen = visit->gen;
   const unsigned long long t0 = global_ns();
   int late = 1;
+  bool refused = false;
   unsigned long long waited = 0;
   for (bool first = true;; first = false) {
     const uint32_t ticket = box->ticket;
@@ -170,7 +171,8 @@ __global__ void k_hybrid_wait(HybridMailbox* box, HybridVisit* visit, unsigned l
       late = 0;
       break;
     }
-    if (ticket == (gen | kHybridRefused) || global_ns() - t0 > wait_ns) break;
+    refused = ticket == (gen | kHybridRefused);
+    if (refused || global_ns() - t0 > wait_ns) break;
 #if __CUDA_ARCH__ >= 700
     __nanosleep(256);
 #endif
@@ -184,6 +186,13 @@ __global__ void k_hybrid_wait(HybridMailbox* box, HybridVisit* visit, unsigned l
     visit->cache.experts += visit->cache_jobs;
     visit->cache.late_experts += late ? visit->cache_jobs : 0;
     visit->cache.waited_ns += waited;
+    if (refused) {
+      ++visit->cache.refusals;
+      visit->cache.refusal_wait_ns += waited;
+    } else if (late) {
+      ++visit->cache.timeouts;
+      visit->cache.timeout_wait_ns += waited;
+    }
   }
 }
 }  // namespace
@@ -202,7 +211,7 @@ void hybrid_publish(HybridPublish a, cudaStream_t st) {
     sums = !f32 && (moe_q8_mins(a.gate_up) || (a.up.n_experts && moe_q8_mins(a.up)));
   }
   a.in = f32 ? HybridRows{a.in.x} : HybridRows{nullptr, a.in.q8_a, a.in.q8_d, sums ? a.in.q8_s : nullptr};
-  if (a.rows < 1 || a.rows > kHybridMaxRows || a.rows * a.top_k > kHybridPublishPairs ||
+  if (!cold_split::can_publish(a.rows, a.top_k) ||
       !(f32 ? a.in.x != nullptr : a.in.q8_a && a.in.q8_d && (a.in.q8_s || !sums)) ||
       (w.down_dtype && !w.gateless && !moe_act_base(a.act)) || !hybrid_work_fits(w, a.box->K_max, a.box->N_max))
     throw std::logic_error("hybrid_publish: a round the mailbox does not take");

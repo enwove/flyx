@@ -646,6 +646,60 @@ void split_timing(flyx_cold_split policy) {
   }
   check(t.begin(1, 1, 0, 1, 100) == 0, "switch back when the handoff slows down");
 
+  // A covered CPU prefix can miss its deadline even without a larger candidate.
+  // Retry on completed visits, independently of the layer's miss count.
+  {
+    CacheSplitTiming busy;
+    check(busy.begin(4, 9, 3, 6, 100) == 3, "start at the covered prefix");
+    busy.finish(200, 3, true);
+    check(busy.begin(1, 9, 3, 6, 100) == 3, "independent row counts during backoff");
+    busy.finish(200, 3, false);
+    check(busy.begin(4, 16, 8, 8, 100) == 2, "reduce even a full mailbox");
+    busy.finish(200, 0, false);
+    check(busy.begin(4, 9, 3, 6, 100) == 2, "an unsent job cannot advance recovery");
+    busy.finish(200, 2, true);
+    check(busy.begin(4, 16, 8, 8, 100) == 1, "reduce a second time");
+    const int delays[] = {4, 8, 16, 32, 32};
+    for (int delay : delays) {
+      busy.finish(200, 1, true);
+      for (int i = 0; i < delay; ++i) {
+        check(busy.begin(4, 9, 3, 6, 100) == 0, "leave all misses to the GPU while the CPU stalls");
+        busy.finish(200, 0, false);
+      }
+      check(busy.begin(4, 9, 3, 6, 100) == 1, "probe the failed size first after a bounded interval");
+    }
+    busy.finish(200, 1, false);
+    check(busy.begin(4, 9, 3, 6, 100) == 3, "reduced visits leave the original comparison untouched");
+    busy.finish(200, 3, false);
+    check(busy.begin(4, 14, 5, 5, 100) == 5, "another layer can cover more jobs");
+    busy.finish(200, 5, true);
+    check(busy.begin(4, 14, 5, 5, 100) == 4, "back off an unopposed prefix");
+    busy.finish(200, 4, false);
+    check(busy.begin(4, 9, 3, 6, 100) == 5, "retry before a larger trial in another layer");
+    busy.finish(200, 5, false);
+    check(busy.begin(4, 9, 3, 6, 100) == 6, "resume trials after recovery");
+  }
+
+  // Six misses can have different row histograms. A new pair owns the shared bucket only once timed.
+  {
+    CacheSplitTiming mixed;
+    for (int i = 0; i < 8; ++i) {
+      const int n = mixed.begin(4, 6, 2, 4, 100);
+      mixed.finish(n == 4 ? 120 : 200, n, false);
+    }
+    check(mixed.begin(4, 6, 2, 3, 100) == 2, "another histogram starts with the covered prefix");
+    mixed.finish(200, 0, false);
+    check(mixed.begin(4, 6, 2, 4, 100) == 4, "an unsent pair cannot erase the winner");
+    mixed.finish(120, 4, false);
+    check(mixed.begin(4, 5, 2, 3, 100) == 2, "another layer tries two jobs");
+    mixed.finish(200, 2, true);
+    check(mixed.begin(4, 6, 2, 3, 100) == 1, "reduce the new pair");
+    mixed.finish(200, 1, false);
+    check(mixed.begin(4, 6, 2, 3, 100) == 2, "recover with the new pair");
+    mixed.finish(200, 2, false);
+    check(mixed.begin(4, 6, 2, 4, 100) == 4, "reduced visits and recovery preserve the winner");
+  }
+
   // Alternating layers can cover the same number of CPU jobs but price different prefixes.
   for (int expected : paired) {
     const int take = t.begin(4, 10, 4, 6, 100);
@@ -689,6 +743,24 @@ void split_timing(flyx_cold_split policy) {
     check(timed.start && timed.extra && wide.read(cache.head, 1)[0].fills == 3 &&
               wide.read(split.handed, 9) == std::vector<uint8_t>{1, 1, 1, 1, 1, 1, 0, 0, 0},
           "the GPU tries the full priced prefix above the mailbox capacity");
+  }
+
+  // One fill covers a full mailbox. There is no larger trial to time.
+  {
+    CacheRig full(1, 9, 9, 64, 0, 9, /*vacant=*/9);
+    auto& cache = full.t[0];
+    cache.cpu_busy = full.put(std::vector<uint32_t>{0});
+    const auto* ids = full.put(std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7, 8});
+    const flyx_cold_split rates{1000, 100, 1000, 100, 10, 1, 100, 15, 1, 10};
+    HybridVisit late{};
+    late.timing.begin(1, 9, 8, 8, 100);
+    late.timing.finish(200, 8, true);
+    const ExpertCacheSplit split{full.put(std::vector<HybridMailbox>(1)), full.put(std::vector{late}),
+                                 full.put(std::vector<uint8_t>(9)), 0, rates, 1, nullptr};
+    expert_cache_plan_split(cache, split, ids, 9, TL);
+    CK(cudaStreamSynchronize(TL.st));
+    check(full.read(split.visit, 1)[0].timing.offered == 7 && full.read(cache.head, 1)[0].fills == 2,
+          "the GPU reduces an unopposed covered prefix after a timeout");
   }
 
   // Replay a fill, an unanswered handoff, promotion and a hit. No worker reads the mailbox.
@@ -749,6 +821,7 @@ void split_timing(flyx_cold_split policy) {
     CK(cuda_copy(&v, split.visit, sizeof(v), cudaMemcpyDeviceToHost));
     const auto& p = v.timing.samples[0][0];
     check(!v.timing.start && p.visits == (i ? 2u : 1u) && p.ns[0] && !p.ns[1], "time only completed visits");
+    check(v.cache.timeouts == (i ? 1u : 0u) && !v.cache.refusals, "count only the unanswered handoff");
     const auto slots = rig.read(rig.layer_tables[0].expert_slot, 2);
     check(slots[0] == 0 && slots[1] == (i == 0 ? kExpertCacheHost : i == 1 ? kExpertCacheDeferred : 1),
           "promote a repeated lone miss");

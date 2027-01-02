@@ -18,6 +18,7 @@
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "flyx/cold_split.h"
 
 namespace flyx::cuda {
 
@@ -53,7 +54,7 @@ static bool hybrid_kernel(const Pass& ps, const MoeBlock& f, const MoeScratch* m
 static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc) {
   const RowView& rv = ps.v;
   if (!ps.round || !rv.b.hybrid_box) return false;
-  if (ps.rows > kHybridMaxRows || ps.rows * f.top_k > kHybridPublishPairs || rv.L.st != ps.s->st) return false;
+  if (!cold_split::can_publish(ps.rows, f.top_k) || rv.L.st != ps.s->st) return false;
   if (!hybrid_kernel(ps, f, msc)) return false;
   return f.in_groups() && f.paged_any_cpu_compute && f.paged_hybrid_ready && !f.paged_all_resident &&
          f.paged_group_hosts_dev && f.paged_cpu_ok_dev;
@@ -120,7 +121,7 @@ struct MoeRun {
   bool splits_misses() const {
     const MoeScratch* const sc = rv.b.moe_sc.pairs ? &rv.b.moe_sc : nullptr;
     return cache_beside && f.paged_cache_handed && rv.b.hybrid_box && rv.b.hybrid_visit && rv.b.hybrid_ids &&
-           R <= kHybridMaxRows && R * K <= kHybridPublishPairs && sc && sc->q8_a && sc->down_buf &&
+           cold_split::can_publish(R, K) && sc && sc->q8_a && sc->down_buf &&
            !sc->down16 && sc->q8_capacity() >= size_t(R) * size_t(K) * size_t(I) &&
            moe_grouped_kernel(f.gate_up, R, K, Hx, sc, L, biased, gateless) == GroupedMoe::dp4a &&
            moe_grouped_kernel(f.down, R, K, I, sc, L, biased, gateless) == GroupedMoe::dp4a;

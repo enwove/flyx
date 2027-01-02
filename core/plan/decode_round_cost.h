@@ -106,7 +106,9 @@ double price_round_step(const DecodeRoundModel& model, size_t step, int rows, in
 
 // What its target's steps read, by where: what its time is fitted to (HardwareSpeeds' round regression).  None where the
 // reads alone do not say the time they take: layers the ring carries and experts staged from pageable memory are copied
-// beside other work, as are the hosted caches' rows, and a low-bit K/V copy is scanned first.
+// beside other work, as are the hosted caches' rows, and a low-bit K/V copy is scanned first. An expert cache's
+// estimated misses price the layout but leave actual GPU and CPU reads unknown, including a running drafter's.
+// CPU handoffs overlap GPU work and may fall back, even with a fixed assignment.
 std::optional<ReadBytes> decode_round_reads(const DecodeRoundModel& model, int rows, int64_t ctx);
 
 // What a round's reads of the drafters' weights take where the decode placement keeps them: from device memory at its

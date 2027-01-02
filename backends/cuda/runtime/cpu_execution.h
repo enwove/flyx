@@ -32,8 +32,7 @@ class CpuExecution {
 };
 
 void detach_cpu_session(flyx_bmodel* model, const flyx_seq* sequence);
-// Verbose, as a request ends: what became of the experts its rounds' caches missed where they split them with the CPU
-// (ExpertCacheSplit): those the CPU took, of them the late or refused ones, those copied, and the mean wait.  Waits for
-// the sequence's rounds.
+// At the end of a verbose request, wait for the sequence's rounds and report cache misses split with
+// the CPU (ExpertCacheSplit), including how long the GPU waited for each kind of outcome.
 void report_split_misses(flyx_seq* sequence);
 }  // namespace flyx::cuda

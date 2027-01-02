@@ -5397,6 +5397,17 @@ void test_prompt_off_decode_layouts_a_pass_cannot_read() {
        },
        true},
   };
+  // With the same experts read in place, a bound round still contributes a bandwidth sample.
+  {
+    BoundDecodeRig rig;
+    rig.lctx.estimate_step_work = test::routed_step_work(1);
+    UnifiedExecutionLoop loop;
+    rig.bind(loop);
+    CHECK(loop.prepare_step(rig.work(600, 1, true)).ok);
+    const auto reads = loop.round_reads(1, 601, 0);
+    constexpr double kEmbeddingRow = 4096.0;
+    CHECK(reads && reads->host_bytes > kEmbeddingRow && reads->device_bytes > 0.0);
+  }
   for (const Case& c : cases) {
     BoundDecodeRig rig;
     rig.state = c.state;
@@ -5411,18 +5422,15 @@ void test_prompt_off_decode_layouts_a_pass_cannot_read() {
     flyx::test::check(c.holds(rig.allocator), what + ": the decode layout is of the case");
     flyx::test::check(rig.allocator.decode_ring() == c.ring,
                       what + (c.ring ? ": its rounds run through a ring" : ": no ring"));
-    const std::optional<ReadBytes> reads = loop.round_reads(1, 601);
-    constexpr double kEmbeddingRow = 4096.0;  // kept in host memory, read in place
-    flyx::test::check(c.ring ? !reads : reads && reads->cpu_bytes > 0.0 && reads->host_bytes == kEmbeddingRow,
-                      what + (c.ring ? ": a round's reads, copied beside its work, say nothing of its time"
-                                     : ": a round's reads are counted where the published layout keeps the weights"));
+    flyx::test::check(!loop.round_reads(1, 601, 0),
+                      what + ": overlapping transfers or CPU handoffs preclude fitting bandwidth from a round");
     flyx::test::check(
         !loop.prompt_on_bound_decode(rig.work(0, 40, false)) && !loop.prompt_on_bound_decode(rig.work(0, 8, false)),
         what + ": a short prompt solves its own layout");
     flyx::test::check(loop.prepare_step(rig.work(0, 40, false)).ok && rig.allocator.active_phase() == 0 &&
                           rig.allocator.decode_ring() == c.ring,
                       what + ": the prompt's own layout leaves the decode layout's ring as it was");
-    flyx::test::check(!loop.round_reads(1, 601), what + ": no round's reads where a prompt's layout is published");
+    flyx::test::check(!loop.round_reads(1, 601, 0), what + ": no round's reads where a prompt's layout is published");
   }
 }
 

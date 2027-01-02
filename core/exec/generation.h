@@ -617,7 +617,7 @@ class Generation {
   // The timed pass in flight has run (prefill_schedule_'s next one starts, or its token was read): its sample.
   void end_prefill_timing();
   void unified_record_prefill_metrics(int rows, int64_t pos_begin, double elapsed_ms);
-  void unified_record_decode_metrics(int rows, int64_t pos_begin, double elapsed_ms);
+  void unified_record_decode_metrics(const ReadRound& read, int rows);
 };
 
 // Tells the generations whose rounds go out in step the host's turn between their launches and the others' time each

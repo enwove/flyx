@@ -6,7 +6,6 @@
 // known until its routers finish.
 #include <algorithm>
 
-#include "core/interfaces/hybrid_limits.h"
 #include "core/plan/decode_layout.h"
 #include "flyx/cold_split.h"
 
@@ -104,7 +103,7 @@ class ColdSplits {
     const auto& work = t_.facts.step_work[size_t(step)];
     if (work.moe_flops_per_route <= 0.0) return;
     const flyx_cold_split costs = costs_of(layer, work);
-    const int jobs = std::min(top_k, interfaces::kHybridMaxJobs);
+    const int jobs = std::min(top_k, cold_split::kHybridMaxJobs);
     if (cold_split::choose_cache(costs, 1, top_k, top_k, nullptr, jobs).priced)
       state_split(layer, costs);
   }

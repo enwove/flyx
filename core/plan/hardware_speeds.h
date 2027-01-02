@@ -82,7 +82,6 @@ struct TransitionTiming {
 struct ReadBytes {
   double device_bytes = 0.0;  // weights and K/V from device memory
   double host_bytes = 0.0;    // ... in place from host memory, over the link
-  double cpu_bytes = 0.0;     // the cold expert weights the CPU computes with
 };
 
 // Plain-data execution telemetry emitted asynchronously by the executor after a pass or sampled decode round.
@@ -140,9 +139,9 @@ enum class SpeedParam : uint8_t { hbm = 0, pcie_h2d, pcie_d2h, host_read, stage,
 inline constexpr size_t kSpeedParamCount = size_t(SpeedParam::count);
 
 // Online ridge regression of a sampled decode round's time on what it read:
-//   t_ms = a * hbm_GB + b * host_read_GB + c * cpu_cold_GB + d
+//   t_ms = a * hbm_GB + b * host_read_GB + c
 // over exponentially forgotten normal equations (kWindow samples' memory).  A small ridge pulls each coefficient to its
-// prior (1e9 / the rate it was probed or seeded at; d to 0) with kRidgeWeight samples of its feature's mean square:
+// prior (1e9 / the rate it was probed or seeded at; c to 0) with kRidgeWeight samples of its feature's mean square:
 // enough to keep a one-regime system solvable, too little to bias an identified rate (what a rate learns from a round
 // is its feature's variance, not its mean square: at kMinPartialCv a round's information is 1/400 of the mean square,
 // so a ridge of a whole sample's would outweigh hundreds of rounds).  Unidentified rates are protected by the
@@ -153,7 +152,7 @@ inline constexpr size_t kSpeedParamCount = size_t(SpeedParam::count);
 // appeared, or stayed constant (one placement, one width), or moved only in step with another identifies nothing.
 class DecodeRoundRegression {
  public:
-  static constexpr int kRates = 3;  // hbm, host_read, cpu_cold
+  static constexpr int kRates = 2;  // hbm, host_read
   static constexpr int kTerms = kRates + 1;
   static constexpr double kWindow = 256.0;
   static constexpr double kRidgeWeight = 1.0e-3;
@@ -177,7 +176,7 @@ class DecodeRoundRegression {
   void reset() { *this = DecodeRoundRegression{}; }
 
  private:
-  // Sums over x = (hbm_GB, host_read_GB, cpu_cold_GB, 1): sxx_ = sum w x x^T, sxy_ = sum w x t, n_eff_ = sum w.
+  // Sums over x = (hbm_GB, host_read_GB, 1): sxx_ = sum w x x^T, sxy_ = sum w x t, n_eff_ = sum w.
   std::array<std::array<double, kTerms>, kTerms> sxx_{};
   std::array<double, kTerms> sxy_{};
   double n_eff_ = 0.0;
@@ -287,12 +286,9 @@ class HardwareSpeeds final {
   std::vector<ComputeAnchor> version_anchor_gemm;  // each anchor's rate at the last bump (an inserted one: the price
                                                    // its width had before it)
 
-  // Online estimates of the rates the decode layout cache key reads at their live value (host_read_bytes_per_ms,
-  // cpu_cold_bytes_per_ms): the decode round regression moves these, and the live rates take them only at a version
-  // bump (one of them >= 15% from its live rate, or any other drift), so steady decode never re-solves on calibration
-  // noise.  0: no estimate yet.
-  double fitted_host_read_bytes_per_ms = 0.0;
-  double fitted_cpu_cold_bytes_per_ms = 0.0;
+  // The decode layout key uses the live host read rate. Apply its fit only at a version bump so noise
+  // cannot re-key a steady decode. CPU expert bandwidth comes from the hardware probe.
+  double fitted_host_read_bytes_per_ms = 0.0;  // 0 until identified
 
   // Provenance of each SpeedParam.  anchor: the value the last prior or probe stamp gave it, the centre online fits are
   // pulled to and held within [kObservedFloor, kObservedCeil] of.
@@ -316,7 +312,7 @@ class HardwareSpeeds final {
   // An online observation moved p: kObserved.
   void stamp_observed(SpeedParam p);
 
-  // The sampled decode rounds' regression (ExecutionMetrics::decode_features).
+  // The sampled decode rounds' regression (ExecutionMetrics::round_reads).
   DecodeRoundRegression decode_regression;
   uint64_t decode_regression_samples = 0;
 
@@ -385,7 +381,7 @@ class HardwareSpeeds final {
   // allow_version_bump false (a drain during steady decode) the drift is left for a later commit: the live rates the
   // decode layout key reads at their value, and the version, stay as they are, so no steady decode home re-solves.
   bool ingest(const ExecutionMetrics& m, bool allow_version_bump = true);
-  // The version bump ingest deferred (or any drift since the last one): commits the fitted rates waiting for one and
+  // The version bump ingest deferred (or any drift since the last one): commits the pending host read fit and
   // re-anchors.  True when the version moved.
   bool commit_version_if_drifted();
   void anchor_version();  // the rates now are the last bump's

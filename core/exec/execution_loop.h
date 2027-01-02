@@ -202,7 +202,7 @@ class UnifiedExecutionLoop {
   bool sample_decode_round(double round_ms);
   // What a decode round of `rows` rows at `ctx` reads on the published layout (plan::decode_round_reads); none where no
   // decode layout is, or its reads do not say its time.  Under the engine's resource_plan_mu, as solves are.
-  std::optional<plan::ReadBytes> round_reads(int rows, int64_t ctx) const;
+  std::optional<plan::ReadBytes> round_reads(int rows, int64_t ctx, int draft_steps) const;
   // Pushes the round sample_decode_round just granted (once); anything else is dropped, so a refused or
   // already-pushed claim never carries into another round.
   void push_decode_sample(const plan::ExecutionMetrics& metrics);

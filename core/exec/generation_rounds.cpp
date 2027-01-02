@@ -508,7 +508,7 @@ void Generation::count_round(const ReadRound& read) {
   ++u.rounds;
   u.accepted_drafts += r.n_accepted;
   u.drafted += drafted;
-  unified_record_decode_metrics(1 + drafted, read.was.at, read.took_ms);
+  unified_record_decode_metrics(read, 1 + drafted);
   if (req_.on_round) req_.on_round(drafted, r.n_accepted);
   if (req_.on_round_detail)
     req_.on_round_detail({drafted + 1, drafted, r.n_accepted, r.n_tokens, plan, read.took_ms, read.interval_ms});
@@ -625,19 +625,24 @@ bool Generation::finish_up() {
   return ended(finish_);
 }
 
-void Generation::unified_record_decode_metrics(int rows, int64_t pos_begin, double elapsed_ms) {
+void Generation::unified_record_decode_metrics(const ReadRound& read, int rows) {
+  const double elapsed_ms = read.took_ms;
   if (!unified_active_ || !(elapsed_ms > 0.0)) return;
   // Sampling is decided first, once per round: the rounds not sampled (>= 99%) pay nothing below.
   if (!unified_loop_.sample_decode_round(elapsed_ms)) return;
   plan::ExecutionMetrics m;
   m.rows = rows;
-  m.ctx_pos = pos_begin;
+  m.ctx_pos = read.was.at;
   m.is_decode_round = true;
   m.compute_ms = elapsed_ms;
   // The old K/V tiers (--kv-gpu) and low-bit copies hold K/V where no layout says.
   if (const flyx_seq_size& seq = s_->bytes(); seq.copies == 0 && seq.host_mapped == 0) {
     std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());  // the allocator's state, as solves hold it
-    m.round_reads = unified_loop_.round_reads(rows, pos_begin);
+    const int drafter = read.was.round.drafter;
+    // A lookup verifies several rows without a drafter. A block may run even if it verifies no drafts.
+    int steps = 0;
+    if (drafter >= 0) steps = e_->model().drafts_sequentially(drafter) ? std::max(1, rows - 1) : 1;
+    m.round_reads = unified_loop_.round_reads(rows, read.was.at, steps);
   }
   unified_loop_.push_decode_sample(m);  // the round sample_decode_round granted above, counted once
 }

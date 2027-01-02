@@ -919,6 +919,12 @@ for a cache fill. Ties, absent counts and fixed shares use the first route in th
 - **Automatic.** The target's routed layers must share a supported shape. The planner uses measured CPU
   projection and GPU read rates, plus the shared bandwidth sample nearest the worker count. It enables the
   mailbox only if a row missing all its experts could benefit. Missing rates or workers keep work on the GPU.
+  Estimated cache misses help compare layouts. They cannot tell how many experts the GPU copied or the
+  CPU computed, so rounds that use this estimate do not update the planner's bandwidth regression.
+  This also covers a running drafter's expert cache. A lookup runs no drafter. Uncached CPU handoffs
+  also preclude a fit. Even a fixed assignment can leave the down projection on the GPU or fall back
+  to it after a timeout. CPU expert bandwidth comes from the hardware probe. Per-visit timings still
+  guide the split.
   The router prices prefixes of that order, including contention and handoff. For a prefix with one row
   per expert, the measured one-row rate already includes both projections and the activation. A prefix
   with a repeated expert also pays the arithmetic bound from the multi-row probe. The probes warm up
@@ -931,7 +937,13 @@ for a cache fill. Ties, absent counts and fixed shares use the first route in th
   Above mailbox capacity, it groups visits by row count and both candidate job counts, so alternating
   splits with the same covered count keep independent timings. After four pairs, the device uses the faster
   split and rechecks a pair every 32 visits. A late or refused trial needs a successful probe before
-  it can win again. Only the job displacing the last fill records a deferral. With decode counts, this is
+  it can win again.
+  If even the covered prefix times out or is refused, the sequence gives the CPU at least one fewer
+  job for that row count, down to zero if necessary. This also applies when there is no larger trial.
+  It retries after one completed visit, doubling the interval on repeated failures up to 32 visits.
+  A successful retry restores the normal choice. A new pair replaces the old timings only when it
+  supplies a sample. Unsent jobs, reduced visits and recovery attempts leave the old timings untouched.
+  Only the job displacing the last fill records a deferral. With decode counts, this is
   the most frequently routed of the eligible single-row misses. After that first probe, the clock can
   keep choosing to defer its fill until another CPU visit would cost more in total than one copy.
   The next use then requests a slot.
@@ -944,6 +956,7 @@ squared ReLU and down projection with the GPU's arithmetic. On refusal or timeou
 the same graph recomputes those jobs on the GPU. Both paths restore the original pair order before summing
 for bit-identical results. An outstanding visit blocks new handoffs until it completes or is refused.
 With `-v`, each reply reports CPU jobs, late or refused jobs, copies and mean wait per layer visit.
+It also separates timeout and refusal counts by visit and totals the wait for each outcome, including success.
 
 While a worker reads a host expert, the cache leaves that layer's host addresses intact. Other layers
 may continue to move experts. The graph budget includes the extra kernels until the split is counted.

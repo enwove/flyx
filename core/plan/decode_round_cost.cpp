@@ -43,6 +43,10 @@ bool routed_group(const ResourceObject& o) {
   return o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer;
 }
 
+bool cached_layer(const DecodeRoundModel& model, int layer) {
+  return model.cache_layers && std::ranges::find(*model.cache_layers, layer) != model.cache_layers->end();
+}
+
 // What a use reads where it lies, a round: all its bytes but where it states fewer.
 double read_bytes(const interfaces::StepUse& u) {
   return double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
@@ -112,7 +116,7 @@ struct RoutedReads {
   }
 
   static double miss_share(const DecodeRoundModel& model, int layer) {
-    if (!model.cache_layers || std::ranges::count(*model.cache_layers, layer) == 0) return 1.0;
+    if (!cached_layer(model, layer)) return 1.0;
     return model.shares->known(layer) ? kCacheMissKnown : kCacheMissUniform;
   }
 };
@@ -137,14 +141,29 @@ class RoundPrice {
 
   std::optional<ReadBytes> reads() const {
     if (hosted_fetch_bytes() > 0.0) return {};
+    const auto cached = [&](int layer) {
+      return cached_layer(model_, layer) || model_.cache_misses.contains(layer);
+    };
     ReadBytes sum;
     for (size_t s = 0; s < m_.steps.size(); ++s) {
-      if (!target_step(m_.steps[s])) continue;
+      const ResourceStep& st = m_.steps[s];
+      // The clock includes the drafter when it ran. Its expert banks have no target layer step.
+      if (st.kind == StepKind::drafter_round && model_.draft_steps.value_or(0.0) > 0.0) {
+        bool dynamic = false;
+        each_use(m_, st, [&](const ResourceObject& o, const interfaces::StepUse&) {
+          if (!routed_group(o)) return;
+          if (cached(o.owner.index) || (model_.walk && cpu_computes(*model_.walk, size_t(o.id)))) dynamic = true;
+        });
+        if (dynamic) return {};
+      }
+      if (!target_step(st)) continue;
+      // Even initially resident experts can be evicted. Fitting predicted misses as GPU reads credits
+      // the GPU with the CPU's work too and can price the CPU out of the next layout.
+      if (cached(st.physical_layer)) return {};
       const StepPrice p = step(s);
-      if (p.off.layer >= 0 || p.stages || p.scans) return {};
+      if (!p.fixed_reads) return {};
       sum.device_bytes += p.reads.device_bytes;
       sum.host_bytes += p.reads.host_bytes;
-      sum.cpu_bytes += p.reads.cpu_bytes;
     }
     return sum;
   }
@@ -160,7 +179,7 @@ class RoundPrice {
     OffDevice off;
     bool holds_link = false;  // it reads host memory in place over the link
     bool stages = false;      // it copies pageable experts to the device
-    bool scans = false;       // it reads K/V through a low-bit copy
+    bool fixed_reads = false;  // its placement and reads suffice for bandwidth calibration
     int launches = 1;
     ReadBytes reads;
   };
@@ -177,10 +196,10 @@ class RoundPrice {
     p.ms += p.off.cpu_ms + speeds_.price_step_compute_ms(w, rows_);
     p.holds_link = r.in_place + r.experts.pinned > 0.0;
     p.stages = r.experts.staged_ms > 0.0;
-    p.scans = r.scans;
+    // Even a forced handoff can leave down on the GPU or fall back after a missed deadline.
+    p.fixed_reads = p.off.layer < 0 && !p.stages && !r.scans && r.experts.cpu_layer < 0;
     p.reads = {.device_bytes = w.weight_read_bytes + w.kv_read_bytes,
-               .host_bytes = r.in_place + r.experts.pinned + (kv - w.kv_read_bytes),
-               .cpu_bytes = r.experts.cpu};
+               .host_bytes = r.in_place + r.experts.pinned + (kv - w.kv_read_bytes)};
     return p;
   }
 

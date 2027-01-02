@@ -5,6 +5,15 @@
 
 namespace flyx::cold_split {
 
+// Both the planner and the backend must agree on which routed jobs can reach the CPU.
+inline constexpr int kHybridMaxJobs = 8;  // distinct experts per layer visit
+inline constexpr int kHybridMaxRows = FLYX_MAX_ROWS;
+inline constexpr int kHybridPublishPairs = 256;  // routed pairs in one publish
+
+inline bool can_publish(int rows, int top_k) {
+  return rows > 0 && rows <= kHybridMaxRows && top_k > 0 && int64_t(rows) * top_k <= kHybridPublishPairs;
+}
+
 #ifdef __CUDACC__
 #define FLYX_SPLIT_HD __host__ __device__
 #else

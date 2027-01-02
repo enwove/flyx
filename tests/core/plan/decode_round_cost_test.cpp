@@ -18,7 +18,7 @@
 //     them, apart from its parts, priced as a layer's groups (pinned ones in place, a pageable group copied whole);
 //   * of a round with its drafter's steps, what each further draft step reads again;
 //   * plan::decode_round_reads: what the round reads by where the placement keeps it, in all what it reads with every
-//     weight on the device; none where copies run beside the steps or a low-bit K/V copy is scanned;
+//     weight on the device; none where copies overlap, a low-bit K/V copy is scanned or cache misses are estimated;
 //   * nothing priced without a manifest, an estimate or valid speeds.
 #include <cmath>
 #include <cstdint>
@@ -414,6 +414,22 @@ void drafter_experts_apart() {
 
   WalkPlan wp = resident(x);
   const interfaces::ModuleNode* node = &tree;
+  const ExpertGroupShares routed(m, nullptr);
+  const std::vector<int> cached = {kOwn};
+  DecodeRoundModel round{.manifest = &m, .walk = &wp, .estimate = estimate(), .shares = &routed, .speeds = &sp,
+                         .cache_layers = &cached};
+  check(decode_round_reads(round, kRoundRows, 64).has_value(), "an idle drafter leaves the target's reads alone");
+  round.draft_steps = 3;
+  check(!decode_round_reads(round, kRoundRows, 64), "a drafter's own cache changes the measured round");
+  round.cache_layers = nullptr;
+  round.cache_misses = {{kOwn, 0.5}};
+  check(!decode_round_reads(round, kRoundRows, 64), "the drafter's predicted misses cannot measure bandwidth");
+  round.cache_misses.clear();
+  to_cpu(&wp, e0);
+  check(!decode_round_reads(round, kRoundRows, 64), "a running drafter can hand routed experts to the CPU");
+  round.draft_steps.reset();
+  check(decode_round_reads(round, kRoundRows, 64).has_value(), "an idle drafter hands off no experts");
+  wp = resident(x);
   const auto price = [&] {
     const ExpertGroupShares shares(m, nullptr);
     return price_drafter_reads({.manifest = &m, .walk = &wp, .shares = &shares, .speeds = &sp, .tree = node});
@@ -521,7 +537,7 @@ void drafters_steps_of_a_round() {
 }
 
 void reads_by_where_they_are() {
-  const HardwareSpeeds sp = speeds();
+  HardwareSpeeds sp = speeds();
   const Model x = make();
   const auto at = [&](const WalkPlan& wp, int rows, const std::vector<int>* cached = nullptr) {
     const ExpertGroupShares shares(x.m, nullptr);
@@ -535,7 +551,7 @@ void reads_by_where_they_are() {
   const double kv = 64.0 * double(kKvPerToken), fixed = double(kDenseBytes) + 2.0 * 64.0 * double(kMiB) + kv;
   const double all = fixed + 2.0 * group * touch;
   const auto held = at(res, 4);
-  check(held && near(held->device_bytes, all) && held->host_bytes == 0.0 && held->cpu_bytes == 0.0,
+  check(held && near(held->device_bytes, all) && held->host_bytes == 0.0,
         "every weight and the K/V on the device: all of it read there (" + mib(all) + ")");
   check(at(res, 8)->device_bytes > held->device_bytes, "more rows read more experts");
 
@@ -544,15 +560,27 @@ void reads_by_where_they_are() {
   to_cpu(&cpu, x.g1);
   dense.keep[size_t(x.dense)] = Keep::host_read;
   hosted.keep[size_t(x.kv)] = Keep::host_read;
-  const auto in_place = at(cold, 4), on_cpu = at(cpu, 4);
+  const auto in_place = at(cold, 4);
   check(in_place && near(in_place->host_bytes, group * touch) && near(in_place->device_bytes, all - group * touch),
         "half the experts in host memory: half the experts' bytes over the link");
-  check(on_cpu && near(on_cpu->cpu_bytes, group * touch) && on_cpu->host_bytes == 0.0,
-        "computed by the CPU: its bytes, none over the link");
-  const std::vector<int> cached = {kLayer};
-  const auto found = at(cold, 4, &cached);
-  check(found && found->host_bytes < in_place->host_bytes && near(found->host_bytes + found->device_bytes, all),
-        "an expert cache finds part of them on the device");
+  sp.cold_layer_caps = {FLYX_COLD_CAP_CPU_GATE_UP};
+  check(!at(cpu, 1), "the CPU can run just gate and up, leaving down on the GPU");
+  sp.cold_layer_caps[0] |= FLYX_COLD_CAP_CPU_WHOLE;
+  check(!at(cpu, 1), "even one forced handoff can fall back to the GPU");
+  cpu.cold_splits.resize(kLayer + 1);
+  cpu.cold_splits[kLayer].gpu_read_ns = 100;
+  check(!at(cpu, 1), "an automatic split decides how many CPU jobs to publish after routing");
+  const std::vector<int> cached = {kLayer}, other = {kLayer + 1};
+  check(!at(cold, 4, &cached), "a cache's estimated misses cannot measure the GPU's host read rate");
+  check(!at(res, 4, &cached), "a shared cache can evict experts that start on the device");
+  const ExpertGroupShares shares(x.m, nullptr);
+  check(!decode_round_reads({.manifest = &x.m, .walk = &res, .estimate = estimate(), .shares = &shares, .speeds = &sp,
+                             .cache_misses = {{kLayer, 0.5}}},
+                            4, 64),
+        "a predicted miss share cannot stand in for measured reads");
+  const auto unrelated = at(cold, 4, &other);
+  check(unrelated && near(unrelated->host_bytes, in_place->host_bytes),
+        "a cache on another layer leaves the measured reads alone");
   check(near(at(dense, 4)->host_bytes, double(kDenseBytes)) && near(at(hosted, 4)->host_bytes, kv),
         "dense weights and K/V in host memory are read from it");
 
