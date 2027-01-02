@@ -2441,7 +2441,7 @@ void test_i8_block() {
       const std::vector<float> tall = run(0, R, false, 256);
       Vec want(size_t(R) * N), got(want.size());
       const flyx_tensor_view view{"w", FLYX_DT_F64, 2, {N, K}, rounded.data(), rounded.size() * sizeof(double)};
-      ops::linear_a8(x.data(), R, K, &view, N, want.data(), 256);
+      ops::linear_a8_groups(x.data(), R, K, &view, N, want.data(), 256);
       bool beside = true;
       for (int r = 0; r < R; ++r)
         for (int n = 0; n < kLdy; ++n) {

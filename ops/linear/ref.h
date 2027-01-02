@@ -67,7 +67,7 @@ inline void linear_amxfp8(const double* x, int rows, int K, const flyx_tensor_vi
 
 // Of inputs rounded to 8-bit integers with a scale per `group` values (round_q8).  Rows whose K is not a multiple of it
 // (e.g. quantized vision MLPs with padded weights) are zero-padded to one before rounding.
-inline void linear_a8(const double* x, int rows, int K, const flyx_tensor_view* W, int N, double* y, int group) {
+inline void linear_a8_groups(const double* x, int rows, int K, const flyx_tensor_view* W, int N, double* y, int group) {
   const int K_pad = (K + group - 1) / group * group;
   std::vector<double> padded(static_cast<size_t>(K_pad), 0.0);
   std::vector<int8_t> p(static_cast<size_t>(K_pad));
@@ -81,11 +81,11 @@ inline void linear_a8(const double* x, int rows, int K, const flyx_tensor_view* 
 
 // By 32: GGML block weights in every pass when the weight says so (FLYX_ACT_Q8; since ABI 18 rounds too).
 inline void linear_a8(const double* x, int rows, int K, const flyx_tensor_view* W, int N, double* y) {
-  linear_a8(x, rows, K, W, N, y, 32);
+  linear_a8_groups(x, rows, K, W, N, y, 32);
 }
 
-// GGML k- or i-quant weights [N, K] as a prompt pass's int8 GEMM rounds them (round_i8_block), in float64: linear_a8 of
-// them with a scale per 256 inputs is that GEMM.  K % 256 == 0.
+// GGML k- or i-quant weights [N, K] as a prompt pass's int8 GEMM rounds them (round_i8_block), in float64:
+// linear_a8_groups of them with a scale per 256 inputs is that GEMM.  K % 256 == 0.
 inline std::vector<double> i8_block_weights(int32_t dtype, const uint8_t* data, int N, int K) {
   std::vector<double> w(size_t(N) * K);
   for (size_t at = 0; at < w.size(); at += 256) {

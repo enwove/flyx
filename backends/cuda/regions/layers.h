@@ -9,6 +9,7 @@
 #include <span>
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/runtime/side_stream.h"
 #include "ops/sampling/sampling.h"
 
