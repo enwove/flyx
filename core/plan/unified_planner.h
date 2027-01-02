@@ -79,6 +79,11 @@ class RecoveryWindow {
     if (tokens > 0) lost_ms_ += tokens * per_token_ms_;
   }
   bool priced() const { return per_token_ms_ > 0.0; }
+  // A previous quote for this same rise can rule out an early check. The next
+  // scheduled poll still prices the layouts afresh, even if the workload changed.
+  bool could_pay(int remaining, double until_poll_ms) const {
+    return !priced() || (remaining * per_token_ms_ > move_ms_ && until_poll_ms > move_ms_);
+  }
   bool earned(const ReplyObjective& objective) const {
     return move_ms_ > 0.0 && lost_ms_ >= objective.cost_ms(move_ms_, 0.0);
   }
@@ -164,7 +169,7 @@ class UnifiedPlanner {
   // ObjectLocation::host_compute (CPU) or ObjectLocation::host_read (GPU direct PCIe).
   // Set `use_cache = false` for read-only speculative/preview solves so decode_layout_cache_ is never polluted.
   UnifiedPlan solve_decode_layout(const PlanRequest& req, int64_t post_ctx, bool use_cache = true);
-  // Before draining the rounds for a recovery quote, can the work after first output cover even its fixed cost?
+  // Before asking for an early recovery quote, can the work after first output cover even its fixed cost?
   bool recovery_can_pay(const DecodeHomeChoice& choice, double until_poll_ms) const;
   bool recovery_can_pay(double until_poll_ms) const { return until_poll_ms > recovery_floor_ms(); }
   // Can this reply alone pay to use the room seen now, even if it goes away again?

@@ -476,10 +476,12 @@ class Engine {
   // Whether the decode layout bound was solved on a budget that has moved since (true until decode_home_solved()).
   bool follow_device_memory(const plan::ReplyObjective& admission);
   template <class Home>
-  bool poll_decode_memory(Home home, exec::DecodeGrowth& preparation) {
-    if (!preparation.complete() && until_device_poll_ms() > 0.0) return device_budget_moved();
+  bool poll_decode_memory(Home home, exec::DecodeGrowth& preparation, bool shown = false) {
+    const bool early = shown && preparation.check_on_show;
+    if (!early && !preparation.complete() && until_device_poll_ms() > 0.0) return device_budget_moved();
     std::lock_guard<std::recursive_mutex> lock(resource_plan_mu_);
-    if (steady_decode_budgets_ && (preparation.complete() || until_device_poll_ms() <= 0.0)) {
+    if (early) preparation.check_on_show = false;
+    if (steady_decode_budgets_ && ((early && growth_) || preparation.complete() || until_device_poll_ms() <= 0.0)) {
       const auto reply = home();
       PrefillBudgetSnapshot now;
       read_device_budget(now, {.reply = &reply, .preparation = &preparation});

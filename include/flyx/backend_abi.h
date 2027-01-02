@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 164u
+#define FLYX_BACKEND_ABI_VERSION 165u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2228,8 +2228,8 @@ typedef struct flyx_backend_api {
   int (*enter_decode)(flyx_bmodel* m, const flyx_res_pass_plan* plan);
   /* Optional on backends with a paged arena. While decode runs, back at most step_bytes of its unused tail,
    * leaving the binding intact. target_arena_bytes and ready_bytes are absolute arena ends. The extra pages
-   * stay reclaimable within pool_limit_bytes (memory().paged_device). A zero target trims idle pages above
-   * that limit. With a nonzero target, step_bytes=0 queries readiness without allocating. Returns 0 on
+   * stay reclaimable within pool_limit_bytes (memory().paged_device). A zero target returns at most
+   * step_bytes of idle pages above that limit. A zero step only queries readiness. Returns 0 on
    * progress or completion, 1 if the step cannot reach further, negative on error. */
   int (*prepare_decode_growth)(flyx_bmodel* m, uint64_t target_arena_bytes, uint64_t pool_limit_bytes,
                                uint64_t step_bytes, uint64_t* ready_bytes);

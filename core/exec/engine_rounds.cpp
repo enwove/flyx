@@ -175,15 +175,10 @@ std::string Engine::workload_text() const {
 }
 
 plan::MoveTiming Engine::weigh_decode_layouts(plan::DecodeHome home, exec::DecodeGrowth* preparation) {
-  // A parser can hold the first token. Use the same drained return to decode as a waiting layout move.
-  const bool recover = growth_ && (home.prompt || home.move_waits) && !home.ended && home.budget > 0;
+  const bool recover = growth_ && home.prompt && !home.ended && home.budget > 0;
   if (recover && home.first_output_shown) {
     PrefillBudgetSnapshot now;
     read_device_budget(now, {.reply = &home, .preparation = preparation});
-  } else if (recover && home.prompt && !recovery_window_.priced()) {
-    // A parser can buffer the whole reply. Price its actual work against the prompt's
-    // reading without a second poll, a drain or permission to publish before output.
-    quote_growth(home, growth_->budget, HUGE_VAL, nullptr);
   }
   home.rounds = [this] { return layout_rounds(); };
   home.prices_at = prices_.at;
@@ -191,10 +186,22 @@ plan::MoveTiming Engine::weigh_decode_layouts(plan::DecodeHome home, exec::Decod
   const plan::DecodeHomeChoice c = unified_planner_.weigh_decode_layouts(home);
   if (opt_.verbose) log_decode_home(c);
   if (c.taken) bump_decode_state_epoch();
-  if (c.install) install_round_prices(*c.install);
-  if (recover && !home.first_output_shown && c.timing() == plan::MoveTiming::stay &&
-      unified_planner_.recovery_can_pay(c, until_device_poll_ms()))
-    return plan::MoveTiming::once_shown;
+  if (c.install) {
+    install_round_prices(*c.install);
+    // The old rate and the loss at that rate belonged to the displaced layout.
+    recovery_window_.quote({});
+    pricing_growth_ = false;
+  }
+  // A quote alone must not drain the pipeline. Check at the read that first shows
+  // output, just like a scheduled poll. Only an actual move needs a new decode home.
+  if (recover && preparation && !home.first_output_shown) {
+    // A parser can buffer the entire reply. Price its tokens for admission on the
+    // prompt's reading, once the layout those tokens will run on is known.
+    if (!recovery_window_.priced()) quote_growth(home, growth_->budget, HUGE_VAL, nullptr);
+    const double horizon = until_device_poll_ms();
+    preparation->check_on_show = recovery_window_.priced() && recovery_window_.could_pay(home.budget, horizon) &&
+                                 unified_planner_.recovery_can_pay(c, horizon);
+  }
   return c.timing();
 }
 

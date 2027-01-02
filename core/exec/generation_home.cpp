@@ -94,7 +94,10 @@ plan::DecodeHome Generation::decode_home(int64_t live_pos) {
           .move_waits = move_waits_,
           .ended = ended(),
           .budget = req_.shows_output() ? std::max(0, max_new_ - emitted_) : 0,
-          .request = [this, live_pos] { return unified_loop_.plan_request(unified_work_batch(1, live_pos, true)); },
+          .request = [this, live_pos] {
+            decide_anew();  // exclude layout solves from the host turn, but keep ordinary memory polls
+            return unified_loop_.plan_request(unified_work_batch(1, live_pos, true));
+          },
           .objective = objective_,
           .first_output_shown = shown(),
           .given = emitted_};
@@ -198,7 +201,7 @@ void Generation::check_home() {
     unified_replan_due_ = true;
     rehome_for_move_ = false;
   } else if (e_->poll_decode_memory([&] { return decode_home(std::max<int64_t>({live_pos, pos_, 1})); },
-                                   preparation_)) {
+                                   preparation_, shown_noted_)) {
     memory_moved_ = unified_replan_due_ = true;
     rehome_for_move_ = false;
   } else if (e_->unified_planner().heat_check_due(&heat_ledger_, {.emitted = emitted_,

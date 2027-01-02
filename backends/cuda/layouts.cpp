@@ -461,17 +461,18 @@ int prepare_decode_growth(flyx_bmodel* m, uint64_t target_arena_bytes, uint64_t 
   const size_t external = m->external_pool_bytes.load(std::memory_order_relaxed);
   const size_t active = usage.lent - std::min(usage.lent, external);
   const size_t room = pool_limit_bytes > active ? size_t(pool_limit_bytes - active) : 0;
-  if (!target_arena_bytes && usage.idle > room) pool.trim(room);
+  const size_t granule = pool.granule();
+  if (!target_arena_bytes && step_bytes && usage.idle > room) pool.trim(room, nullptr, step_bytes);
   const size_t mapped = arena.mapped_bytes();
   const size_t ready = mapped + arena.held_bytes();
   *ready_bytes = ready;
   if (!target_arena_bytes) return 0;
   if (active + usage.idle > pool_limit_bytes || target_arena_bytes > arena.va_bytes()) return 1;
   if (target_arena_bytes <= ready) return 0;
-  const size_t granule = pool.granule();
   const size_t target = vmm::round_up(size_t(target_arena_bytes), granule);
-  if (target - mapped > room || step_bytes < granule) return 1;
-  const size_t next = ready + std::min(target - ready, size_t(step_bytes / granule) * granule);
+  const size_t step = size_t(step_bytes / granule) * granule;
+  if (target - mapped > room || !step) return 1;
+  const size_t next = ready + std::min(target - ready, step);
   const size_t needed = next - mapped;
   if (needed > usage.idle && needed - usage.idle > device_spare(pieces_floor())) return 1;
   try {
@@ -479,7 +480,7 @@ int prepare_decode_growth(flyx_bmodel* m, uint64_t target_arena_bytes, uint64_t 
   } catch (...) {
     // ensure takes the held run before acquiring new pages. Restore it even on a partial allocation.
     arena.shrink(mapped);
-    pool.trim(usage.idle);
+    pool.trim(usage.idle, nullptr, next - ready);
     throw;
   }
   arena.shrink(mapped);

@@ -4472,7 +4472,10 @@ void test_recovery_window() {
   const DecodeRecovery small{.saved_ms = 2, .move_ms = 10, .saved_per_token_ms = 2};
   RecoveryWindow window;
   window.observe(512 * kMiB);
+  check(window.could_pay(1, 1), "without a quote even a short reply may be worth checking");
   window.quote(small);
+  check(!window.could_pay(5, 100) && !window.could_pay(100, 10) && window.could_pay(6, 11),
+        "an early check needs both enough tokens at the quoted saving and enough time before the poll");
   window.note_tokens(3);
   window.observe(513 * kMiB);
   window.quote(small);
@@ -4486,7 +4489,8 @@ void test_recovery_window() {
   const ReplyObjective streamed{.first_output_weight = kChatFirstOutputWeight};
   check(!window.earned(streamed), "admission prices the wait for the new request's first output");
   window.note_tokens(80);
-  check(window.earned(streamed), "a stream of short replies can still earn growth");
+  check(window.earned(streamed) && !window.could_pay(1, 100),
+        "a stream of short replies can earn growth at admission but cannot buy an early check");
   window.observe(1024 * kMiB);
   window.note_tokens(20);
   check(!window.priced() && !window.earned({}), "a different amount of room needs its own quote and work");
@@ -4597,7 +4601,7 @@ void test_sessions_weighing_with_drafter() {
     check(changed.recovery_can_pay(choice, HUGE_VAL), "the visible reply can cover the fixed cost of recovery");
     check(!changed.recovery_can_pay(choice, floor_ms + 1), "the wait for first output eats into the lead on the poll");
     choice.weighing.ahead -= 1;
-    check(!changed.recovery_can_pay(choice, HUGE_VAL), "no drain when even free remaining rounds cannot repay the move");
+    check(!changed.recovery_can_pay(choice, HUGE_VAL), "no early check when even free remaining rounds cannot repay the move");
     check(!price(4096).pays(), "a token limit alone promises no decode work");
     check(price(4096, HUGE_VAL, 1024).pays(), "a long first reply need not wait for a completed one");
     check(!price(1, HUGE_VAL, 1024).pays(), "past tokens cannot buy the move at the end of a long reply");

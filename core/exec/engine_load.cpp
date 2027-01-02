@@ -1319,12 +1319,9 @@ int Engine::prepare_growth(exec::DecodeGrowth& p, double deadline_ms) {
   const double start = os::now_ms();
   const auto step = p.step_bytes(deadline_ms - start, vmm);
   if (!step) return 0;
-  if (!p.ready) {
-    p.epoch = epoch;
-    p.initial = now.base_inputs.live_paged_pool_device_bytes;
-  }
+  if (!p.ready) p.begin(epoch, now.base_inputs.live_paged_pool_device_bytes, deadline_ms - start, vmm);
   uint64_t ready = 0;
-  const int rc = api_->prepare_decode_growth(bm_, p.target, std::min(p.limit, live.device_bytes), step, &ready);
+  const int rc = api_->prepare_decode_growth(bm_, p.target, p.pool_limit(live.device_bytes), step, &ready);
   if (rc < 0) return rc;
   if (rc > 0) return p.cancel(*api_, bm_, epoch);
   const double elapsed = os::now_ms() - start;
@@ -1439,7 +1436,8 @@ bool Engine::read_device_budget(PrefillBudgetSnapshot& now, BudgetRead reading) 
       const bool valid = !prepared || (generations() == 1 && preparation->still_ready(*api_, bm_, live.device_bytes));
       plan::DecodeRecovery price;
       if (valid && reply->first_output_shown && !reply->ended && reply->budget > 0) {
-        if (unified_planner_.recovery_can_pay(horizon))
+        if ((!early || recovery_window_.could_pay(reply->budget, horizon)) &&
+            unified_planner_.recovery_can_pay(horizon))
           price = quote_growth(*reply, budget, horizon, prepared ? preparation : nullptr);
         else if (!recovery_window_.priced())
           // A short reply can end before every poll. Price its tokens for admission only.

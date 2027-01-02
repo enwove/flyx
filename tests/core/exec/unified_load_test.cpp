@@ -481,26 +481,36 @@ int main(int argc, char** argv) {
         const auto epoch = e->decode_state_epoch();
         check(loop.prepare_step(prompt).ok && ceiling() == before - 512 * kMiB && !e->device_budget_moved(),
               "a prompt leaves new room unused until the first output");
-        const auto return_to_decode = [&](bool shown, bool waiting = false) {
-          plan::DecodeHome home{.move_waits = waiting,
-                                .budget = 127,
-                                .request = [&] { return loop.plan_request(round); },
-                                .first_output_shown = shown};
-          if (!waiting) home.prompt.emplace();
-          return e->weigh_decode_layouts(std::move(home));
+        exec::DecodeGrowth preparation;
+        const auto reply = [&](bool shown) {
+          return plan::DecodeHome{.budget = 127,
+                                  .request = [&] { return loop.plan_request(round); },
+                                  .first_output_shown = shown};
         };
-        check(return_to_decode(false) == plan::MoveTiming::once_shown,
-              "a buffered first token must not lose the opportunity to recover");
-        check(memory_reads == 1 && e->decode_state_epoch() == epoch, "no recovery before the first output");
-        return_to_decode(true, true);
-        check(memory_reads == 2 && ceiling() == before - 512 * kMiB && e->decode_state_epoch() == epoch,
+        const auto return_to_decode = [&](bool shown) {
+          auto home = reply(shown);
+          home.prompt.emplace();
+          return e->weigh_decode_layouts(std::move(home), &preparation);
+        };
+        const auto poll = [&](bool shown) {
+          return e->poll_decode_memory([&] { return reply(shown); }, preparation, shown);
+        };
+        check(return_to_decode(false) == plan::MoveTiming::stay && !preparation.check_on_show,
+              "when the weights already fit, a buffered first token needs neither a drain nor another quote");
+        // Exercise the pending check a profitable prompt quote would have requested.
+        preparation.check_on_show = true;
+        check(!poll(false) && preparation.check_on_show && memory_reads == 1 && e->decode_state_epoch() == epoch,
+              "wait for the first visible output without another memory reading");
+        check(!poll(true) && !preparation.check_on_show && memory_reads == 2 &&
+                  ceiling() == before - 512 * kMiB && e->decode_state_epoch() == epoch,
               "recheck once but keep the bound state when the weights already fit");
+        check(!poll(true) && memory_reads == 2, "later rounds do not repeat the first-output check");
         return_to_decode(true);
         check(memory_reads == 2, "no repeated reading without another growth observation");
         check(loop.prepare_step(prompt).ok, "the prompt sees the room again");
         clock_ms += 1000;
-        check(return_to_decode(false) == plan::MoveTiming::stay, "no drain for a recovery the poll can already make");
-        exec::DecodeGrowth preparation;
+        check(return_to_decode(false) == plan::MoveTiming::stay && !preparation.check_on_show,
+              "the scheduled poll can already make this check");
         const auto last_token = [&] {
           return plan::DecodeHome{.budget = 1, .request = [&] { return loop.plan_request(round); }};
         };
@@ -540,10 +550,10 @@ int main(int argc, char** argv) {
         e->decode_home_solved();
         s_free_vram += 512 * kMiB;
         check(loop.prepare_step(prompt).ok, "another prompt sees room");
+        preparation.check_on_show = true;
         s_free_vram -= 1024 * kMiB;
-        return_to_decode(true);
-        check(e->device_budget_moved() && ceiling() == before - 512 * kMiB,
-              "a drop before the first output supersedes the prompt's growth observation");
+        check(poll(true) && !preparation.check_on_show && ceiling() == before - 512 * kMiB,
+              "a drop before the first visible round supersedes the prompt's growth observation");
         e->decode_home_solved();
         s_free_vram += 512 * kMiB;
         check(follows(*e) && ceiling() == before, "a poll restores the ceiling after a late drop");
@@ -574,10 +584,10 @@ int main(int argc, char** argv) {
                                             uint64_t* ready) {
             if (!target) {
               ++trims;
-              check(limit == 0, "trim to the pool size before preparation");
+              check(limit == 0 && step >= end, "return the new pages within the first round's allowance");
               end = 0;
             } else {
-              check(target <= limit, "prepare under the live pool ceiling");
+              if (target > limit) return 1;
               stepped = step;
               end += step;
               clock_ms += double(step / g) * 2.0;
@@ -587,14 +597,22 @@ int main(int argc, char** argv) {
           };
           e->generation_began();
           const auto advance = [&](double slack) { return e->prepare_growth(preparation, clock_ms + slack); };
+          // The memory reading takes 1 ms. Six new pages take 1.5 ms to unmap, even when
+          // the first page alone takes just 0.5 ms to prepare.
+          preparation = {.target = 6 * g, .limit = before};
+          check(advance(2) == 0 && !preparation.active() && !end && !trims,
+                "decline the entire tail before mapping if cancellation would exceed one round");
           preparation = {.target = 6 * g, .limit = before};
           check(advance(1) == 0 && !stepped, "the live memory check can use up the round");
           check(advance(11) == 0 && stepped == g && !preparation.complete(), "sample a single page");
+          const uint64_t allowance = preparation.rollback_bytes;
+          check(allowance == 40 * g, "one round pays for all new pages at the measured return price");
           const int reads = memory_reads;
           check(advance(1) == 0 && end == g && memory_reads == reads,
                 "do not read memory when even a single measured page cannot fit");
           check(advance(6) == 0 && stepped == 2 * g && end == 3 * g, "a slow page cuts the next step");
           check(advance(20) == 0 && stepped == 3 * g && preparation.complete(), "stop at the compact target");
+          check(preparation.rollback_bytes == allowance, "later rounds cannot extend the cancellation allowance");
           check(!e->poll_decode_memory(last_token, preparation) && trims == 1 && !preparation.active(),
                 "completion rechecks live memory before publishing and returns idle pages if the room is gone");
           preparation = {.target = 6 * g, .limit = before};
@@ -613,7 +631,15 @@ int main(int argc, char** argv) {
           check(advance(10) == 0 && trims == 3 && !preparation.active(), "another request takes precedence");
           e->generation_ended();
           e->generation_ended();
-          preparation = {.epoch = e->plan_allocator().epoch() + 1, .target = 6 * g, .ready = g};
+          preparation = {.target = 6 * g, .limit = before};
+          preparation.begin(e->plan_allocator().epoch(), 6 * g, 0.1, {.granule_bytes = g,
+                                                                   .unmap_ms_per_granule = 0.05,
+                                                                   .create_release_ms_per_granule = 0.2});
+          check(preparation.pool_limit(before) == 6 * g, "existing idle pages fit even with no new handles allowed");
+          preparation.ready = 6 * g;
+          e->cancel_growth(preparation);
+          check(trims == 3, "cancel does not trim pages that were already idle");
+          preparation = {.epoch = e->plan_allocator().epoch() + 1, .target = 6 * g, .rollback_bytes = g, .ready = g};
           e->cancel_growth(preparation);
           check(trims == 3 && !preparation.active(), "do not trim a new binding to the old limit");
           probe.prepare_decode_growth = original;

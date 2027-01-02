@@ -154,6 +154,20 @@ void test_page_pool_edge_cases() {
   pool.trim(0, &st);
   EXPECT(pool.created_bytes() == 0 && pool.free_bytes() == 0 && ledger.load() == 0);
 
+  // Simulate a second borrower returning its pages while trim asks the holder for one.
+  pool.acquire_granules(3, &a);
+  pool.hold(g);
+  pool.set_holder([&](size_t need, VmmStats*) {
+    EXPECT(need == g);
+    pool.unhold(g);
+    pool.give_back(a);
+  });
+  st.reset();
+  pool.trim(0, &st, 2 * g - 1);
+  EXPECT(st.release_calls == 1 && pool.free_bytes() == 2 * g && pool.created_bytes() == 2 * g);
+  pool.drop_holder();
+  pool.trim();
+
   // ObjectTable destruction with mapped device + host pages returns 100% of handles to both pools.
   PagePool host_pool(/*host=*/true);
   {
@@ -456,7 +470,12 @@ void test_prepare_decode_growth() {
   EXPECT(prepare(5 * g, 5 * g, 2 * g) == 1 && ready == 3 * g);
   EXPECT(pool.created_bytes() == 4 * g && rt.objects().arena().held_bytes() == g);
   pool.set_cap_bytes(std::numeric_limits<size_t>::max());
-  EXPECT(prepare(0, 2 * g, 0) == 0 && ready == 2 * g);
+  EXPECT(prepare(0, 2 * g, 0) == 0 && ready == 3 * g);
+  EXPECT(prepare(5 * g, 5 * g, 2 * g) == 0 && ready == 5 * g);
+  EXPECT(prepare(0, 2 * g, 2 * g - 1) == 0 && ready == 4 * g);
+  EXPECT(pool.created_bytes() == 5 * g && pool.free_bytes() == 2 * g);
+  EXPECT(prepare(0, 3 * g, 2 * g) == 0 && ready == 3 * g);
+  EXPECT(prepare(0, 2 * g, g) == 0 && ready == 2 * g);
   EXPECT(pool.created_bytes() == 3 * g && pool.free_bytes() == 0);
   EXPECT(prepare(5 * g, 5 * g, 2 * g) == 0 && ready == 4 * g);
   EXPECT(prepare(5 * g, 5 * g, 2 * g) == 0 && ready == 5 * g);

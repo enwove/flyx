@@ -122,7 +122,9 @@ class PagePool {
   void reserve_idle(size_t bytes, VmmStats* stats = nullptr);
 
   // Release idle handles back to the driver until free_bytes() <= target_free_bytes.
-  void trim(size_t target_free_bytes = 0, VmmStats* stats = nullptr);
+  // A bounded trim may stop earlier, even if another borrower returns pages during the call.
+  void trim(size_t target_free_bytes = 0, VmmStats* stats = nullptr,
+            size_t max_bytes = std::numeric_limits<size_t>::max());
 
   // Testing: acquire_granules refuses to create a handle past `cap_bytes`, as the driver does where memory is short.
   void set_cap_bytes(size_t cap_bytes);

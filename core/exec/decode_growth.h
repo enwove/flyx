@@ -17,12 +17,30 @@ struct DecodeGrowth {
   uint64_t target = 0;
   uint64_t limit = 0;
   uint64_t initial = 0;
+  uint64_t rollback_bytes = 0;
   uint64_t ready = 0;
   uint64_t prepared = 0;
   double ms_per_page = 0.0;
+  bool check_on_show = false;  // the prompt saw room but the parser buffered its first token
 
   bool active() const { return target != 0; }
   bool complete() const { return active() && ready >= target; }
+
+  // Mapping can span many rounds, cancellation cannot. Freeze a single round's allowance
+  // before drawing any pages. The backend checks the entire target against this pool size,
+  // counting existing idle pages as reusable. The joint create/release price covers release.
+  void begin(uint64_t current, uint64_t pool, double slack_ms, const plan::VmmCostModel& cost) {
+    epoch = current;
+    initial = pool;
+    const auto room = limit - std::min(limit, pool);
+    const auto price = cost.unmap_ms_per_granule + cost.create_release_ms_per_granule;
+    const auto pages = std::min(double(room / cost.granule_bytes), slack_ms / price);
+    rollback_bytes = uint64_t(pages) * cost.granule_bytes;
+  }
+
+  uint64_t pool_limit(uint64_t live_limit) const {
+    return std::min({limit, live_limit, initial + rollback_bytes});
+  }
 
   // Use the device's calibration until a step took longer. The next step gets at most
   // the time still available on the oldest outstanding round, in whole pages.
@@ -48,7 +66,7 @@ struct DecodeGrowth {
   // The scheduler can lend a held page between the last preparation and the round's read.
   bool still_ready(const flyx_backend_api& api, flyx_bmodel* model, uint64_t live_limit) const {
     uint64_t end = 0;
-    return api.prepare_decode_growth(model, target, std::min(limit, live_limit), 0, &end) == 0 && end >= target;
+    return api.prepare_decode_growth(model, target, pool_limit(live_limit), 0, &end) == 0 && end >= target;
   }
 
   // A new publish owns the whole pool, including any idle pages it kept. Only the
@@ -56,9 +74,9 @@ struct DecodeGrowth {
   int cancel(const flyx_backend_api& api, flyx_bmodel* model, uint64_t current) {
     const auto old = *this;
     *this = {};
-    if (!old.ready || current != old.epoch) return 0;
+    if (!old.ready || !old.rollback_bytes || current != old.epoch) return 0;
     uint64_t end = 0;
-    return api.prepare_decode_growth(model, 0, old.initial, 0, &end);
+    return api.prepare_decode_growth(model, 0, old.initial, old.rollback_bytes, &end);
   }
 };
 
