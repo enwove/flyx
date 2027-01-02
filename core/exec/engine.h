@@ -470,10 +470,16 @@ class Engine {
   // the budget follows (plan::device_budget_move): Windows pages memory out instead of refusing it, and the rounds
   // would read the weights paged out over the link for as long as the other program runs.  It stays where the context
   // served would not fit what is left (context_fits_after_weights): no request is refused for a move.  Asked where a
-  // reply starts and after each round; polling costs at most kFollowShare of the time. A prompt solve also
+  // reply starts and after each round; periodic readings target kFollowShare of the time. A prompt solve also
   // follows a drop it already read and flags room to recover after the first output.
   // Whether the decode layout bound was solved on a budget that has moved since (true until decode_home_solved()).
-  bool follow_device_memory();
+  bool follow_device_memory(const plan::DecodeHome* reply = nullptr);
+  template <class Home>
+  bool poll_decode_memory(Home home) {
+    if (until_device_poll_ms() > 0.0) return device_budget_moved();
+    const auto reply = home();
+    return follow_device_memory(&reply);
+  }
   void take_device_memory();  // that reading and what follows from it, now
   // Installed by the scheduler at load. Only its worker checks a proposed move against the running requests.
   void set_running_kv_check(std::function<bool()> check) { running_kv_fits_ = std::move(check); }
@@ -697,7 +703,7 @@ class Engine {
   // A prompt can shrink the budget. At its return to decode, recheck room only if the prompt saw growth.
   double until_device_poll_ms() const;
   bool read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* prompt,
-                          const plan::DecodeHome* recovery = nullptr);
+                          const plan::DecodeHome* reply = nullptr);
   bool read_load_room(LoadRoom* out, std::string* err) const;
   bool take_load_room(const LoadRoom& load, std::string* err);
   void take_layout_report(const plan::FlatResourcePlan& flat, const LayoutReport& report, int phase);
@@ -987,7 +993,9 @@ class Engine {
   // Retry a refused move at the next poll. A refused increase must not prevent a later drop.
   enum class RefusedBudget { none, shrink, grow };
   RefusedBudget refused_budget_ = RefusedBudget::none;
-  bool growth_seen_ = false;  // the last prompt reading, never a reservation of that memory
+  // A scheduled poll that defers growth to the next admission must not lose it to the poll timer.
+  enum class Growth { none, prompt, deferred };
+  Growth growth_ = Growth::none;  // a hint only, never a reservation
   std::function<bool()> running_kv_fits_;
   std::atomic<bool> device_budget_moved_{false};
   void forget_decode_budgets();  // steady_decode_budgets_ and what follows it: a load begins, or a model closes

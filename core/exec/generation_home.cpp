@@ -89,6 +89,17 @@ void Generation::forget_round_times() {
   s_->rounds().layout_changed();
 }
 
+plan::DecodeHome Generation::decode_home(int64_t live_pos) {
+  return {.beside = std::max(0, e_->generations() - 1),
+          .move_waits = move_waits_,
+          .ended = ended(),
+          .budget = req_.shows_output() ? std::max(0, max_new_ - emitted_) : 0,
+          .request = [this, live_pos] { return unified_loop_.plan_request(unified_work_batch(1, live_pos, true)); },
+          .objective = objective_,
+          .first_output_shown = shown(),
+          .given = emitted_};
+}
+
 bool Generation::ensure_decode_home(std::string* err, bool* oom, std::optional<plan::PromptTransfers> prompt) {
   if (oom) *oom = false;
   if (!unified_active_) return true;  // no resource plans to publish: rounds run under the load's plan
@@ -99,16 +110,9 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom, std::optional<p
   // Decoding may move to another decode layout (UnifiedPlanner::weigh_decode_layouts: the one for the sessions decoding
   // together, the one another kind of round is fastest in); the work below is then solved for it, never taken from the
   // bound layout's, which the bound launch knows by its rounds' width alone.
-  const plan::MoveTiming timing = e_->weigh_decode_layouts(
-      {.beside = std::max(0, e_->generations() - 1),
-       .move_waits = move_waits_,
-       .ended = ended(),
-       .budget = req_.shows_output() ? std::max(0, max_new_ - emitted_) : 0,
-       .request = [&] { return unified_loop_.plan_request(unified_work_batch(1, live_pos, true)); },
-       .objective = objective_,
-       .first_output_shown = shown(),
-       .given = emitted_,
-       .prompt = prompt});
+  auto home = decode_home(live_pos);
+  home.prompt = prompt;
+  const plan::MoveTiming timing = e_->weigh_decode_layouts(std::move(home));
   move_waits_ = timing == plan::MoveTiming::once_shown;
   const bool moved = timing == plan::MoveTiming::now;
   const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
@@ -193,7 +197,7 @@ void Generation::check_home() {
   if (unified_decode_replan_at_ > 0 && live_pos >= unified_decode_replan_at_) {
     unified_replan_due_ = true;
     rehome_for_move_ = false;
-  } else if (e_->follow_device_memory()) {
+  } else if (e_->poll_decode_memory([&] { return decode_home(std::max<int64_t>({live_pos, pos_, 1})); })) {
     memory_moved_ = unified_replan_due_ = true;
     rehome_for_move_ = false;
   } else if (e_->unified_planner().heat_check_due(&heat_ledger_, {.emitted = emitted_,

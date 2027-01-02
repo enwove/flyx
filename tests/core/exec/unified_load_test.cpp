@@ -495,7 +495,37 @@ int main(int argc, char** argv) {
         check(loop.prepare_step(prompt).ok, "the prompt sees the room again");
         clock_ms += 1000;
         check(return_to_decode(false) == plan::MoveTiming::stay, "no drain for a recovery the poll can already make");
-        check(e->follow_device_memory() && ceiling() == before, "the due poll restores the old ceiling");
+        const auto last_token = [&] {
+          return plan::DecodeHome{.budget = 1, .request = [&] { return loop.plan_request(round); }};
+        };
+        memory_reads = 0;
+        check(!e->poll_decode_memory(last_token) && ceiling() == before - 512 * kMiB && memory_reads == 1,
+              "a due poll cannot buy an unprofitable move during a reply");
+        check(!e->poll_decode_memory(last_token) && memory_reads == 1, "a declined poll still pays for its reading");
+        check(e->follow_device_memory() && ceiling() == before && memory_reads == 2,
+              "the next admission rechecks deferred growth even before the timer expires");
+        e->decode_home_solved();
+        s_free_vram -= 512 * kMiB;
+        clock_ms += 1001;
+        check(e->poll_decode_memory(last_token) && ceiling() == before - 512 * kMiB,
+              "even the last token follows a drop");
+        e->decode_home_solved();
+        s_free_vram += 512 * kMiB;
+        clock_ms += 1001;
+        const auto buffered = [&] {
+          auto home = last_token();
+          home.first_output_shown = false;
+          home.request = {};
+          return home;
+        };
+        check(!e->poll_decode_memory(buffered), "do not even quote a move before first output");
+        s_free_vram -= 512 * kMiB;
+        memory_reads = 0;
+        check(!e->follow_device_memory() && ceiling() == before - 512 * kMiB && memory_reads == 1,
+              "admission never spends room that went away after a deferred poll");
+        check(!e->follow_device_memory() && memory_reads == 1, "the reading consumed the hint");
+        s_free_vram += 512 * kMiB;
+        check(follows(*e) && ceiling() == before, "the ceiling recovers after the last token");
         e->decode_home_solved();
         s_free_vram += 512 * kMiB;
         check(loop.prepare_step(prompt).ok, "another prompt sees room");

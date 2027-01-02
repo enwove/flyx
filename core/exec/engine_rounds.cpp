@@ -176,7 +176,7 @@ std::string Engine::workload_text() const {
 
 plan::MoveTiming Engine::weigh_decode_layouts(plan::DecodeHome home) {
   // A parser can hold the first token. Use the same drained return to decode as a waiting layout move.
-  const bool recover = growth_seen_ && (home.prompt || home.move_waits) && !home.ended && home.budget > 0;
+  const bool recover = growth_ != Growth::none && (home.prompt || home.move_waits) && !home.ended && home.budget > 0;
   if (recover && home.first_output_shown) {
     PrefillBudgetSnapshot now;
     read_device_budget(now, nullptr, &home);

@@ -4542,8 +4542,9 @@ void test_sessions_weighing_with_drafter() {
     auto room = base.state.budgets;
     room.device_bytes = 8 * kGiB;
     const double floor_ms = 2 * kLayoutGraphRecaptureMs + kSolveMs;
-    const auto price = [&](int tokens, double until_poll_ms = HUGE_VAL) {
-      return changed.price_decode_recovery(base, room, tokens, until_poll_ms, rounds, cache_layers);
+    const auto price = [&](int tokens, double until_poll_ms = HUGE_VAL, int given = 0) {
+      return changed.price_decode_recovery(base, room, {.budget = tokens, .given = given}, until_poll_ms, rounds,
+                                           cache_layers);
     };
     DecodeHomeChoice choice;
     check(changed.recovery_can_pay(choice, HUGE_VAL), "a missing price leaves the full recovery quote available");
@@ -4556,6 +4557,8 @@ void test_sessions_weighing_with_drafter() {
     choice.weighing.ahead -= 1;
     check(!changed.recovery_can_pay(choice, HUGE_VAL), "no drain when even free remaining rounds cannot repay the move");
     check(!price(4096).pays(), "a token limit alone promises no decode work");
+    check(price(4096, HUGE_VAL, 1024).pays(), "a long first reply need not wait for a completed one");
+    check(!price(1, HUGE_VAL, 1024).pays(), "past tokens cannot buy the move at the end of a long reply");
     changed.generation_decoded(4096, 1024);
     check(!price(1).pays(), "a short reply cannot pay for moving weights both ways");
     const auto full = price(4096), limited = price(4096, floor_ms + 1);

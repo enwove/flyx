@@ -1299,10 +1299,11 @@ double Engine::until_device_poll_ms() const {
   return follow_at_ms_.load(std::memory_order_relaxed) - os::now_ms();
 }
 
-bool Engine::follow_device_memory() {
-  if (until_device_poll_ms() <= 0.0) {
-    std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
-    if (until_device_poll_ms() <= 0.0) take_device_memory();  // no other session has while this one waited
+bool Engine::follow_device_memory(const plan::DecodeHome* reply) {
+  std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
+  if (steady_decode_budgets_ && (until_device_poll_ms() <= 0.0 || (!reply && growth_ == Growth::deferred))) {
+    PrefillBudgetSnapshot now;
+    read_device_budget(now, nullptr, reply);
   }
   return device_budget_moved();
 }
@@ -1315,8 +1316,8 @@ void Engine::take_device_memory() {
 }
 
 bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* prompt,
-                                const plan::DecodeHome* recovery) {
-  growth_seen_ = false;
+                                const plan::DecodeHome* reply) {
+  const auto previous = std::exchange(growth_, Growth::none);
   const double began = os::now_ms();
   const bool read = capture_prefill_budget_snapshot(&now, prompt ? prompt->rows : 0);
   if (prompt && (!read || !steady_decode_budgets_ || refused_budget_ == RefusedBudget::shrink)) return read;
@@ -1332,10 +1333,17 @@ bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* pro
   // A drop always matters: returning to the old budget would remap pages the prompt just released.
   // A rise is only a hint. Mapping those pages during prefill would delay the first output.
   if (prompt && move >= 0) {
-    growth_seen_ = move > 0 && refused_budget_ != RefusedBudget::grow;
+    if (move > 0 && refused_budget_ != RefusedBudget::grow)
+      growth_ = previous == Growth::deferred ? previous : Growth::prompt;
     return read;
   }
-  if (recovery && !move) return read;
+  const bool early = reply && began < follow_at_ms_.load(std::memory_order_relaxed);
+  if (early && !move) return read;
+  const auto schedule_poll = [&](double ended) {
+    const double next = ended + (ended - began) / kFollowShare;
+    follow_at_ms_.store(prompt || early ? std::max(next, follow_at_ms_.load(std::memory_order_relaxed)) : next,
+                        std::memory_order_relaxed);
+  };
   refused_budget_ = RefusedBudget::none;
   double ended = os::now_ms();
   if (move) {
@@ -1350,17 +1358,23 @@ bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* pro
     budget.pinned_bytes = plan::pinned_budget_limit(
         before_arenas(live.pinned_bytes, held.pinned_bytes, solved.pinned_bytes), now.explicit_pinned_mb);
     budget.ram_bytes = before_arenas(live.ram_bytes, held.ram_bytes, solved.ram_bytes);
-    if (recovery && move > 0) {
-      auto here = recovery->request();
-      const auto room = decode_budget(budget, here.work, here.work.session_id, nullptr);
-      const int left = int(std::min<int64_t>(recovery->budget, here.work.max_ctx - here.work.pos_begin + 1));
-      const auto price = unified_planner_.price_decode_recovery(
-          std::move(here), room, left, until_device_poll_ms(), layout_rounds(),
-          plan_allocator_.expert_cache_live_layers());
-      if (opt_.verbose)
-        log::info("flyx: decode recovery: %.2f ms saved against %.2f ms to move%s", price.saved_ms, price.move_ms,
-                  price.pays() ? ": moving" : "");
-      if (!price.pays()) return read;
+    if (reply && move > 0) {
+      plan::DecodeRecovery price;
+      if (reply->first_output_shown && !reply->ended && reply->budget > 0) {
+        auto here = reply->request();
+        const auto room = decode_budget(budget, here.work, here.work.session_id, nullptr);
+        price = unified_planner_.price_decode_recovery(std::move(here), room, *reply,
+                                                       early ? until_device_poll_ms() : HUGE_VAL, layout_rounds(),
+                                                       plan_allocator_.expert_cache_live_layers());
+        if (opt_.verbose)
+          log::info("flyx: decode recovery: %.2f ms saved against %.2f ms to move%s", price.saved_ms, price.move_ms,
+                    price.pays() ? ": moving" : "");
+      }
+      if (!price.pays()) {
+        if (!early || previous == Growth::deferred) growth_ = Growth::deferred;
+        if (!early) schedule_poll(ended);  // the quote must not delay detection of a drop
+        return read;
+      }
     }
     steady_decode_budgets_ = budget;
     bump_decode_state_epoch();
@@ -1369,7 +1383,7 @@ bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* pro
       fit = plan::ContextFit::unsized("cannot fit the running requests' K/V");
     if (opt_.verbose)
       log::info("flyx: %s memory reading (free %.1f MiB, pool %.1f MiB): decode budget %.1f MiB -> %.1f MiB%s%s",
-                prompt ? "prompt" : recovery ? "recovery" : "poll",
+                prompt ? "prompt" : early ? "recovery" : "poll",
                 double(now.base_inputs.device_free_bytes) / double(1ull << 20),
                 double(now.base_inputs.live_paged_pool_device_bytes) / double(1ull << 20),
                 double(held.device_bytes) / double(1ull << 20), double(budget.device_bytes) / double(1ull << 20),
@@ -1387,7 +1401,7 @@ bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* pro
       };
       weigh_decode_layouts(std::move(home));
       if (prompt) unified_planner_.decode_round().stamp(prompt);
-      if (prompt || (recovery && move < 0)) return true;  // keep the existing poll deadline on a drop
+      if (prompt || (early && move < 0)) return true;  // keep the existing poll deadline on a drop
     } else {
       steady_decode_budgets_ = held;
       refused_budget_ = move < 0 ? RefusedBudget::shrink : RefusedBudget::grow;
@@ -1397,16 +1411,14 @@ bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* pro
     // so memory that comes and goes moves the layouts no more often than their share.
     if (move > 0 || !fit.fits()) ended = os::now_ms();
   }
-  const double next = ended + (ended - began) / kFollowShare;
-  follow_at_ms_.store(prompt || recovery ? std::max(next, follow_at_ms_.load(std::memory_order_relaxed)) : next,
-                      std::memory_order_relaxed);
+  schedule_poll(ended);
   return read;
 }
 
 void Engine::forget_decode_budgets() {
   steady_decode_budgets_.reset();
   running_kv_fits_ = {};
-  growth_seen_ = false;
+  growth_ = Growth::none;
   refused_budget_ = RefusedBudget::none;
   device_budget_moved_.store(false, std::memory_order_release);
   follow_at_ms_.store(HUGE_VAL, std::memory_order_relaxed);

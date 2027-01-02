@@ -145,9 +145,10 @@ class UnifiedPlanner {
   UnifiedPlan solve_decode_layout(const PlanRequest& req, int64_t post_ctx, bool use_cache = true);
   // Before draining the rounds for a recovery quote, can the work after first output cover even its fixed cost?
   bool recovery_can_pay(const DecodeHomeChoice& choice, double until_poll_ms) const;
-  // Can this reply alone pay to use room already seen by its prompt, even if it goes away again?
-  DecodeRecovery price_decode_recovery(PlanRequest here, PrefillBudgets room, int tokens, double until_poll_ms,
-                                       const LayoutRounds& rounds, const std::vector<int>& cache_layers);
+  // Can this reply alone pay to use the room seen now, even if it goes away again?
+  DecodeRecovery price_decode_recovery(PlanRequest here, PrefillBudgets room, const DecodeHome& reply,
+                                       double until_poll_ms, const LayoutRounds& rounds,
+                                       const std::vector<int>& cache_layers);
   // The decode layouts to prepare for `workload`: for each class of replies the load decodes (drafted where `req`
   // drafts, WorkBatch::speculation; plain where it runs plain rounds, LayoutRounds::plans; lookups where the workload
   // states their drafts) the one its rounds are fastest in, in ReplyClass's order.  `decode` is the caller's solve of

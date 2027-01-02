@@ -305,6 +305,7 @@ class Generation {
   int in_flight() const { return in_flight_; }
   // The next call that waits for the device would not wait.
   bool device_ready();
+  plan::DecodeHome decode_home(int64_t live_pos);
   // Publish this generation's decode home at its live position (UnifiedExecutionLoop::prepare_step on a 1-row decode
   // work; a home already active publishes nothing): after the prompt, at a K/V bucket crossing or a mid-decode
   // rebalance, and before each Scheduler batch.  True with nothing to publish off the unified loop.
@@ -525,6 +526,12 @@ class Generation {
   LaunchedRound launched_[FLYX_MAX_IN_FLIGHT];  // the rounds in flight, oldest first
   bool can_time_round_ = false;  // one read since the rounds began or the device was last shared
   double trace_read_ms_ = 0;  // last read timestamp for on_round_detail interval_ms (not cleared when untiming)
+  uint64_t trace_completed_ns_ = 0;
+  struct ReadGap {
+    double interval_ms = 0, read_ms = 0, launch_age_ms = 0, publication_ms = 0;
+    int emitted = 0, queued = 0;
+    bool captured = false;
+  } longest_gap_;
   bool alone_ = true;
   // A round behind the one in flight (in_flight_limit).
   double tokens_until_shown_ = 1;   // the tokens a reply has given when its first output is shown, the load's mean

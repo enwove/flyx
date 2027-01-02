@@ -317,11 +317,15 @@ bool UnifiedPlanner::recovery_can_pay(const DecodeHomeChoice& choice, double unt
   return std::min(until_poll_ms, w.ahead / rate) - w.who.unshown_tokens / rate > recovery_floor_ms();
 }
 
-DecodeRecovery UnifiedPlanner::price_decode_recovery(PlanRequest here, PrefillBudgets room, int tokens,
+DecodeRecovery UnifiedPlanner::price_decode_recovery(PlanRequest here, PrefillBudgets room, const DecodeHome& reply,
                                                      double until_poll_ms, const LayoutRounds& rounds,
                                                      const std::vector<int>& cache_layers) {
   if (until_poll_ms <= recovery_floor_ms()) return {};
-  const double ahead = tokens_ahead(reply_estimates(), tokens);
+  // A long reply in progress can already exceed the mean of the completed ones (or be the first).
+  auto estimates = reply_estimates();
+  estimates.reply_tokens = std::max(estimates.reply_tokens, double(reply.given));
+  const int tokens = int(std::min<int64_t>(reply.budget, here.work.max_ctx - here.work.pos_begin + 1));
+  const double ahead = tokens_ahead(estimates, tokens);
   if (!(ahead > 0.0)) return {};
   const auto in = decode_round();
   in.stamp(&here);
