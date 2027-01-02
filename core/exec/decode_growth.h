@@ -33,8 +33,7 @@ struct DecodeGrowth {
     epoch = current;
     initial = pool;
     const auto room = limit - std::min(limit, pool);
-    const auto price = cost.unmap_ms_per_granule + cost.create_release_ms_per_granule;
-    const auto pages = std::min(double(room / cost.granule_bytes), slack_ms / price);
+    const auto pages = std::min(double(room / cost.granule_bytes), slack_ms / cost.return_page_ms());
     rollback_bytes = uint64_t(pages) * cost.granule_bytes;
   }
 
@@ -45,8 +44,7 @@ struct DecodeGrowth {
   // Use the device's calibration until a step took longer. The next step gets at most
   // the time still available on the oldest outstanding round, in whole pages.
   uint64_t step_bytes(double slack_ms, const plan::VmmCostModel& cost) const {
-    const double price = std::max(ms_per_page, cost.map_ms_per_granule + cost.access_ms_per_granule +
-                                                  cost.create_release_ms_per_granule);
+    const double price = std::max(ms_per_page, cost.grow_page_ms());
     if (!(slack_ms >= price) || !(price > 0.0) || ready >= target) return 0;
     if (!ready) return cost.granule_bytes;  // measure a single page before sizing a batch
     const uint64_t left = (target - ready) / cost.granule_bytes;

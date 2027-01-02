@@ -1443,9 +1443,9 @@ bool Engine::read_device_budget(PrefillBudgetSnapshot& now, BudgetRead reading) 
           // A short reply can end before every poll. Price its tokens for admission only.
           quote_growth(*reply, budget, HUGE_VAL, nullptr);
       }
-      const bool stage = !prepared && price.pays() && price.arena_bytes && preparation &&
-                         api_->prepare_decode_growth && resource_vmm_cost_ && generations() == 1;
-      const bool publish = price.pays() && !stage && (!prepared || price.arena_bytes <= preparation->ready);
+      const bool stage = !prepared && price.pays() && price.prepare && preparation && api_->prepare_decode_growth &&
+                         generations() == 1;
+      const bool publish = price.pays() && (prepared ? price.arena_bytes <= preparation->ready : !price.prepare);
       if (opt_.verbose && price.move_ms > 0.0)
         log::info("flyx: decode recovery: %.2f ms saved against %.2f ms to move%s", price.saved_ms, price.move_ms,
                   stage ? ": preparing" : publish ? ": moving" : "");

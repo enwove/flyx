@@ -394,6 +394,10 @@ access for the new pages prepared. Uploading weights and capturing graphs still 
 ABI 165 adds a byte limit to cancellation. Before starting, the engine budgets the cost of returning
 all new physical pages together against the time left in one round. Existing idle pages already fit.
 The backend checks the whole target against that ceiling before mapping the first page.
+Preparing pages keeps the old layout for at least one more round. When growing the compact pool and
+giving those pages back each fit within the shortest priced round, the planner publishes directly.
+Both paths still charge for the full round trip. Only admission can count work from previous
+replies. It weighs each round's lost time by whether its reader was still waiting for first output.
 
 ## 6. Core Invariants
 

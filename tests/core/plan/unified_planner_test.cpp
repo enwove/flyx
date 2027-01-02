@@ -4488,7 +4488,10 @@ void test_recovery_window() {
   check(window.earned({}) && !small.pays(), "only admission may spend the loss over several short replies");
   const ReplyObjective streamed{.first_output_weight = kChatFirstOutputWeight};
   check(!window.earned(streamed), "admission prices the wait for the new request's first output");
-  window.note_tokens(80);
+  window.note_tokens(7, streamed.ms_weight(false));
+  window.note_tokens(2, streamed.ms_weight(true));
+  check(!window.earned(streamed), "work after first output no longer gets its weight");
+  window.note_tokens(1, streamed.ms_weight(true));
   check(window.earned(streamed) && !window.could_pay(1, 100),
         "a stream of short replies can earn growth at admission but cannot buy an early check");
   window.observe(1024 * kMiB);
@@ -4628,6 +4631,17 @@ void test_sessions_weighing_with_drafter() {
     check(full.arena_bytes > ring.arena_bytes && full.arena_bytes <= to.held_peak_bytes &&
               ring.arena_bytes == whole_granules(align_pool_slot(to.decode_ring_bytes), base.state.held_granule_bytes),
           "only the ring needs pool space if all resident weights have fixed addresses");
+    const auto vmm = rig.hw.vmm;
+    rig.hw.vmm = VmmCostModel{2 * kMiB, 1e-6, 1e-6, 1e-6};
+    const auto fast = price(4096);
+    rig.hw.vmm->create_release_ms_per_granule = 0.5;
+    const auto slow = price(4096);
+    rig.hw.vmm = VmmCostModel{2 * kMiB, 1e-6, 0.5, 1e-6};
+    const auto slow_return = price(4096);
+    rig.hw.vmm = vmm;
+    check(fast.pays() && !fast.prepare && slow.pays() && slow.prepare && fast.arena_bytes == slow.arena_bytes,
+          "prepare when growing the pool outlasts a round on the old layout");
+    check(slow_return.pays() && slow_return.prepare, "cheap mapping alone cannot justify a long unmap");
     check(limited.saved_ms > 0 && limited.saved_ms < full.saved_ms && limited.move_ms == full.move_ms && !limited.pays(),
           "only the work done before the next poll counts toward the same round trip");
     check(price(4096, 0).move_ms == 0, "no speculative solve at the poll deadline");

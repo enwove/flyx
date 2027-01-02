@@ -427,7 +427,8 @@ bool Generation::round(bool wait, bool* busy) {
   if (bad >= 0) return choose_again(read.r, bad, lps);
   const int before = emitted_;
   if (!deliver(read.r, lps) || read.r.stopped) launching_ = false;
-  if (unified_active_) e_->note_growth_work(emitted_ - before);
+  // The round that first showed output still ran while the reader was waiting.
+  if (unified_active_) e_->note_growth_work(emitted_ - before, objective_.ms_weight(shown_noted_));
   note_shown();
   if (launching_ && next_disk_stage_ && s_->state_pos() >= next_disk_stage_) stage_due_ = true;
   if (launching_ && unified_active_) check_home();

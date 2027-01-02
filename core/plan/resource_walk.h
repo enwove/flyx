@@ -136,6 +136,10 @@ struct VmmCostModel {
   double access_ms_per_granule = 0.0;
   double create_release_ms_per_granule = 0.0;  // only when the physical pool grows and shrinks again
 
+  // Bound either leg separately with the joint price. A round trip charges it only once.
+  double grow_page_ms() const { return map_ms_per_granule + access_ms_per_granule + create_release_ms_per_granule; }
+  double return_page_ms() const { return unmap_ms_per_granule + create_release_ms_per_granule; }
+
   bool valid() const {
     return granule_bytes > 0 && map_ms_per_granule > 0.0 && unmap_ms_per_granule > 0.0 &&
            access_ms_per_granule > 0.0;

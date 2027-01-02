@@ -66,6 +66,7 @@ struct DecodeRecovery {
   double move_ms = 0.0;             // both solves and publishes if the room goes away again
   double saved_per_token_ms = 0.0;  // what staying costs for each token actually decoded
   uint64_t arena_bytes = 0;         // the destination's compact pool, including its ring
+  bool prepare = false;            // growing or releasing the pool takes longer than one round
   bool pays() const { return saved_ms > move_ms; }
 };
 
@@ -75,8 +76,8 @@ class RecoveryWindow {
  public:
   void observe(uint64_t extra_bytes);
   void quote(const DecodeRecovery& price);
-  void note_tokens(int tokens) {
-    if (tokens > 0) lost_ms_ += tokens * per_token_ms_;
+  void note_tokens(int tokens, double weight = 1.0) {
+    if (tokens > 0) lost_ms_ += tokens * per_token_ms_ * weight;
   }
   bool priced() const { return per_token_ms_ > 0.0; }
   // A previous quote for this same rise can rule out an early check. The next

@@ -359,17 +359,33 @@ DecodeRecovery UnifiedPlanner::price_decode_recovery(PlanRequest here, PrefillBu
   // Price the same rounds on both placements. No past loss buys the move: memory may be taken
   // again at the very next prompt, so this reply must cover both transitions.
   const auto mix = whole_mix(choices_.recent);
-  const auto rate = [&](const UnifiedPlan& p) {
-    const auto prices = price_layout_rounds(rounds, p, *p.manifest, kLayoutPriceContext, cache_layers, in.sessions);
-    return layout_rate(rounds, prices, mix, in.sessions);
+  const auto prices = [&](const UnifiedPlan& p) {
+    return price_layout_rounds(rounds, p, *p.manifest, kLayoutPriceContext, cache_layers, in.sessions);
   };
-  const double current = rate(from), next = rate(to) * (1.0 - kUntriedLead);
+  const auto old = prices(from), fresh = prices(to);
+  const double current = layout_rate(rounds, old, mix, in.sessions);
+  const double next = layout_rate(rounds, fresh, mix, in.sessions) * (1.0 - kUntriedLead);
   if (!(current > 0.0 && next > current)) return {};
   // The destination may preserve holes, but even a complete repack needs this much.
-  uint64_t packed = align_pool_slot(to.decode_ring_bytes);
-  for (const auto& o : to.manifest->objects)
-    if (in_packed_pool(to.walk_plan, o, here.state.active_classes_mask) && !fixed_weights.contains(object_key_of(o)))
-      packed += align_pool_slot(o.bytes);
+  const auto compact = [&](const UnifiedPlan& p) {
+    uint64_t packed = align_pool_slot(p.decode_ring_bytes);
+    for (const auto& o : p.manifest->objects)
+      if (in_packed_pool(p.walk_plan, o, here.state.active_classes_mask) && !fixed_weights.contains(object_key_of(o)))
+        packed += align_pool_slot(o.bytes);
+    return whole_granules(packed, here.state.held_granule_bytes);
+  };
+  const auto arena = compact(to);
+  // Preparing even one page keeps the old placement for at least one more round.
+  // Stage only when adding or returning the new pages would itself take longer
+  // than an ordinary round. The round trip below still charges for both legs.
+  bool prepare = false;
+  if (const auto& v = rounds.speeds->vmm; v && v->valid()) {
+    double shortest = HUGE_VAL;
+    for (const auto* group : {&old.ms, &old.stop_ms, &old.lookup_ms})
+      for (double ms : *group) shortest = std::min(shortest, ms);
+    const auto pages = ceil_granules(arena - std::min(arena, compact(from)), v->granule_bytes);
+    prepare = double(pages) * std::max(v->grow_page_ms(), v->return_page_ms()) > shortest;
+  }
   // At the poll the old placement can recover too. Only price the tokens it would have
   // decoded by then, even when the new placement could finish the reply sooner.
   const double before_poll = std::min(ahead, until_poll_ms * current);
@@ -378,7 +394,8 @@ DecodeRecovery UnifiedPlanner::price_decode_recovery(PlanRequest here, PrefillBu
           .move_ms = layout_round_trip_ms(from, to, *rounds.speeds, cpu_fits(rounds), prepared_bytes) +
                      2 * decode_solve_ms_,
           .saved_per_token_ms = per_token,
-          .arena_bytes = whole_granules(packed, here.state.held_granule_bytes)};
+          .arena_bytes = arena,
+          .prepare = prepare};
 }
 
 MoveTiming UnifiedPlanner::weigh_sessions(const DecodeHome& home, PlanRequest here,

@@ -488,10 +488,10 @@ class Engine {
     }
     return device_budget_moved();
   }
-  void note_growth_work(int tokens) {
+  void note_growth_work(int tokens, double weight) {
     if (!pricing_growth_.load(std::memory_order_relaxed)) return;
     std::lock_guard<std::recursive_mutex> lock(resource_plan_mu_);
-    recovery_window_.note_tokens(tokens);
+    recovery_window_.note_tokens(tokens, weight);
   }
   int prepare_growth(exec::DecodeGrowth& preparation, double deadline_ms);
   void cancel_growth(exec::DecodeGrowth& preparation);
