@@ -117,8 +117,9 @@ uint64_t exchange_vmm_granules(uint64_t added, uint64_t evicted, const HardwareS
   return ceil_granules(std::min<uint64_t>(paired, 64ull << 20) + net, granule_of(speeds.vmm));
 }
 
-double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds,
-                      const std::vector<DenseCpuFit>& fits) {
+namespace {
+double move_leg_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds,
+                   const std::vector<DenseCpuFit>& fits, bool returning) {
   const auto resident = [](const UnifiedPlan& p, const ResourceObject& o) {
     return size_t(o.id) < p.walk_plan.keep.size() && p.walk_plan.keep[size_t(o.id)] == Keep::resident;
   };
@@ -156,6 +157,9 @@ double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hard
       evicted += o.bytes;
     }
   }
+  // A granule's price includes its unmap. The outward leg paid the whole cycle for the net
+  // growth, leaving only the exchange's temporary slack to map again on the way back.
+  if (returning) added = evicted = std::min(added, evicted);
   tr.vmm_granules = exchange_vmm_granules(added, evicted, speeds);
   const double layout_ms =
       speeds.dense_cpu_repack_bytes_per_ms > 0.0 ? double(laid_out) / speeds.dense_cpu_repack_bytes_per_ms : 0.0;
@@ -165,6 +169,18 @@ double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hard
   const double copies_and_layout_ms =
       std::max({t.decode_copy_back_ms + t.kv_reload_ms, t.d2h_ms, t.cpu_bounce_ms + layout_ms});
   return copies_and_layout_ms + t.vmm_ms + t.stage_ring_alloc_ms + kLayoutGraphRecaptureMs;
+}
+
+}  // namespace
+
+double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds,
+                      const std::vector<DenseCpuFit>& fits) {
+  return move_leg_ms(from, to, speeds, fits, false);
+}
+
+double layout_round_trip_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds,
+                            const std::vector<DenseCpuFit>& fits) {
+  return move_leg_ms(from, to, speeds, fits, false) + move_leg_ms(to, from, speeds, fits, true);
 }
 
 bool holds_all_of(const UnifiedPlan& a, const UnifiedPlan& b) {

@@ -1719,6 +1719,11 @@ void test_layout_move_lays_out_cpu_mlps() {
     check(std::fabs(bounced - still - (copy_ms + layout_ms)) < 1e-9,
           "a pageable copy: the CPU bounces it before it lays the MLP out");
   }
+  sp.vmm = VmmCostModel{2 * kMiB, 0.1, 0.2, 0.3};
+  const auto off = plan_of3(false, false, FLYX_RES_HOST_PINNED);
+  const auto on = plan_of3(false, true, FLYX_RES_HOST_PINNED);
+  check(std::fabs(layout_round_trip_ms(off, on, sp, fits) - 2 * still - copy_ms - 32 * 0.6) < 1e-9,
+        "returning 64 MiB and giving it up again pays for one map, access and unmap per granule");
 }
 
 MoeShape block_drafter_shape() {
@@ -4528,7 +4533,7 @@ void test_sessions_weighing_with_drafter() {
     auto room = base.state.budgets;
     room.device_bytes = 8 * kGiB;
     const auto pays = [&](int tokens) {
-      return changed.recover_decode_room(base, room, tokens, rounds, cache_layers);
+      return changed.price_decode_recovery(base, room, tokens, rounds, cache_layers).pays();
     };
     check(!pays(4096), "a token limit alone promises no decode work");
     changed.generation_decoded(4096, 1024);

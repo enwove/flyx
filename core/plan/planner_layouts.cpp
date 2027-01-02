@@ -302,25 +302,25 @@ bool UnifiedPlanner::weighing_due(const WeighingAt& at) const {
 }
 
 namespace {
-double move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const LayoutRounds& rounds) {
-  const std::vector<DenseCpuFit> no_fits;
-  return layout_move_ms(from, to, *rounds.speeds, rounds.dense_cpu ? *rounds.dense_cpu : no_fits);
+const std::vector<DenseCpuFit>& cpu_fits(const LayoutRounds& rounds) {
+  static const std::vector<DenseCpuFit> none;
+  return rounds.dense_cpu ? *rounds.dense_cpu : none;
 }
 }  // namespace
 
-bool UnifiedPlanner::recover_decode_room(PlanRequest here, PrefillBudgets room, int tokens, const LayoutRounds& rounds,
-                                         const std::vector<int>& cache_layers) {
+DecodeRecovery UnifiedPlanner::price_decode_recovery(PlanRequest here, PrefillBudgets room, int tokens,
+                                                     const LayoutRounds& rounds, const std::vector<int>& cache_layers) {
   const double ahead = tokens_ahead(reply_estimates(), tokens);
-  if (!(ahead > 0.0)) return false;
+  if (!(ahead > 0.0)) return {};
   const auto in = decode_round();
   in.stamp(&here);
   const auto end = here.work.post_ctx();
   const auto from = solve_decode_layout(here, end, /*use_cache=*/false);
-  if (!from.ok) return false;
+  if (!from.ok) return {};
   here.state.budgets = room;
   here.state.decode_budgets = room;
   const auto to = solve_decode_layout(here, end, /*use_cache=*/false);
-  if (!to.ok || holds_all_of(from, to)) return false;
+  if (!to.ok || holds_all_of(from, to)) return {};
 
   // Price the same rounds on both placements. No past loss buys the move: memory may be taken
   // again at the very next prompt, so this reply must cover both transitions.
@@ -329,8 +329,10 @@ bool UnifiedPlanner::recover_decode_room(PlanRequest here, PrefillBudgets room, 
     const auto prices = price_layout_rounds(rounds, p, *p.manifest, kLayoutPriceContext, cache_layers, in.sessions);
     return layout_rate(rounds, prices, mix, in.sessions);
   };
-  const double cost = move_ms(from, to, rounds) + move_ms(to, from, rounds) + decode_solve_ms_;
-  return LayoutRental{}.leave(0.0, rate(from), rate(to), cost, ahead) == MoveTiming::now;
+  const double current = rate(from), next = rate(to);
+  if (!(current > 0.0 && next > current)) return {};
+  return {.saved_ms = ahead * (1.0 / current - 1.0 / next),
+          .move_ms = layout_round_trip_ms(from, to, *rounds.speeds, cpu_fits(rounds)) + decode_solve_ms_};
 }
 
 MoveTiming UnifiedPlanner::weigh_sessions(const DecodeHome& home, PlanRequest here,
@@ -355,7 +357,7 @@ MoveTiming UnifiedPlanner::weigh_sessions(const DecodeHome& home, PlanRequest he
   };
   const SessionsQuote quote{.current = priced(from),
                             .measured = priced(to),
-                            .move_ms = move_ms(from, to, r)};
+                            .move_ms = layout_move_ms(from, to, *r.speeds, cpu_fits(r))};
   const LayoutChoice weighing = weigh_session_layouts(quote, current, decode_solve_ms_, choice->weighing, r, rentals);
   choice->sessions = weighing;
   if (weighing.timing != MoveTiming::now) return weighing.timing;
@@ -422,7 +424,7 @@ std::vector<PreparedLayout> UnifiedPlanner::prepare_decode_layouts(const PlanReq
                           cache_layers ? *cache_layers : l.plan.expert_cache_layers);
     l.move_ms.assign(layouts.size(), 0.0);
     for (size_t j = 0; j < layouts.size(); ++j)
-      if (j != i) l.move_ms[j] = move_ms(l.plan, layouts[j].plan, rounds);
+      if (j != i) l.move_ms[j] = layout_move_ms(l.plan, layouts[j].plan, *rounds.speeds, cpu_fits(rounds));
   }
   return layouts;
 }

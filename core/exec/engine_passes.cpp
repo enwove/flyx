@@ -380,6 +380,12 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     deduct(b.ram_bytes, usage.other_pageable);
     return b;
   };
+  const auto decode_budget = [this, available](plan::PrefillBudgets b, const plan::WorkBatch& work) {
+    b = available(b, work.decode_demand_end(work.post_ctx()));
+    if (api_->kv_pool_usage)
+      debit_extra_arenas(b, full_session_.size, ledger_.reservations("session"), sessions_.committed());
+    return b;
+  };
   const auto budget_for = [this, solve_scope](const plan::HandPlanShape& sh, plan::PrefillBudgets* out) -> bool {
     if (solve_scope->active) {
       if (!solve_scope->snap_ok) return false;
@@ -389,7 +395,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
   };
   const bool pageable_weights_only = (placement_.pinned_host_mb == 0);
   ctx.decode_state_epoch = [this]() -> uint64_t { return decode_state_epoch(); };
-  ctx.prefill_budget_scope = [this, solve_scope, session_id, decode_tokens, available](
+  ctx.prefill_budget_scope = [this, solve_scope, session_id, decode_tokens, decode_budget](
                                  plan::WorkBatch* prompt, bool preview, const exec::UnifiedExecutionLoop* solve) {
     solve_scope->active = prompt != nullptr;
     if (!prompt) return;
@@ -399,20 +405,21 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
       solve_scope->snap_ok = capture_prefill_budget_snapshot(&snap, prompt->rows);
       return;
     }
-    solve_scope->snap_ok = read_device_budget(snap, prompt, [&](plan::PrefillBudgets live) {
+    solve_scope->snap_ok = read_device_budget(snap, prompt, [&](plan::PrefillBudgets budget) {
       if (!solve || !decode_tokens) return false;
-      // Both layouts use this session's geometry and the same K/V debit as the prompt's return.
-      auto work = *prompt;
-      work.pos_begin = prompt->post_ctx() - 1;
-      work.rows = 1;
-      work.is_decode_round = true;
-      work.prefill_passes.reset();
-      const auto room = available(live, work.decode_demand_end(work.post_ctx()));
-      return unified_planner_.recover_decode_room(solve->plan_request(work), room, decode_tokens, layout_rounds(),
-                                                 plan_allocator_.expert_cache_live_layers());
+      // The first token is already recorded when the generation asks for its decode home.
+      auto work = make_unified_work_batch(1, prompt->post_ctx() + 1, true, session_id);
+      work.max_ctx = prompt->max_ctx;
+      const auto room = decode_budget(budget, work);
+      const auto price = unified_planner_.price_decode_recovery(
+          solve->plan_request(work), room, decode_tokens, layout_rounds(), plan_allocator_.expert_cache_live_layers());
+      if (opt_.verbose)
+        log::info("flyx: decode recovery: %.2f ms saved against %.2f ms to move%s", price.saved_ms, price.move_ms,
+                  price.pays() ? ": moving" : "");
+      return price.pays();
     });
   };
-  ctx.snapshot_state = [this, snapshot_max_prefill_rows, pageable_weights_only, available,
+  ctx.snapshot_state = [this, snapshot_max_prefill_rows, pageable_weights_only, available, decode_budget,
                         budget_for](const plan::WorkBatch& work) -> plan::RuntimeStateSnapshot {
     plan::RuntimeStateSnapshot st;
     st.active_classes_mask = resource_active_classes_mask_;
@@ -431,10 +438,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     st.held_granule_bytes = pool_granule_bytes();
     if (steady_decode_budgets_) {
       // The prompt prices its return on the same steady budget the round will use, with the round's own KV demand.
-      st.decode_budgets = available(*steady_decode_budgets_, work.decode_demand_end(work.post_ctx()));
-      if (api_->kv_pool_usage)
-        debit_extra_arenas(*st.decode_budgets, full_session_.size, ledger_.reservations("session"),
-                           sessions_.committed());
+      st.decode_budgets = decode_budget(*steady_decode_budgets_, work);
     }
     if (work.is_decode_round && steady_decode_budgets_) {
       st.budgets = *st.decode_budgets;

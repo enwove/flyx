@@ -61,6 +61,12 @@ struct DecodeMeasurements {
 };
 ReplyEstimates reply_estimates(const DecodeMeasurements& m);
 
+struct DecodeRecovery {
+  double saved_ms = 0.0;  // what this reply's remaining rounds save
+  double move_ms = 0.0;   // the solve and both publishes if the room goes away again
+  bool pays() const { return saved_ms > move_ms; }
+};
+
 // Decode layout `from` walked again for another session's manifest `target` (its request `target_req`): each object
 // takes the decision `from` made for the object of its kind, owner and part (the session's objects named as the
 // target session's, every decision then following its stable key: project_pass_walk_plan), and the walk, its pageable
@@ -138,8 +144,8 @@ class UnifiedPlanner {
   // Set `use_cache = false` for read-only speculative/preview solves so decode_layout_cache_ is never polluted.
   UnifiedPlan solve_decode_layout(const PlanRequest& req, int64_t post_ctx, bool use_cache = true);
   // Can this reply alone pay to use room already seen by its prompt, even if it goes away again?
-  bool recover_decode_room(PlanRequest here, PrefillBudgets room, int tokens, const LayoutRounds& rounds,
-                           const std::vector<int>& cache_layers);
+  DecodeRecovery price_decode_recovery(PlanRequest here, PrefillBudgets room, int tokens, const LayoutRounds& rounds,
+                                       const std::vector<int>& cache_layers);
   // The decode layouts to prepare for `workload`: for each class of replies the load decodes (drafted where `req`
   // drafts, WorkBatch::speculation; plain where it runs plain rounds, LayoutRounds::plans; lookups where the workload
   // states their drafts) the one its rounds are fastest in, in ReplyClass's order.  `decode` is the caller's solve of

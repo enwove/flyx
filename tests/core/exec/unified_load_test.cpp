@@ -477,6 +477,21 @@ int main(int argc, char** argv) {
         check(follows(*e) && ceiling() == before, "a later poll restores the old ceiling");
         e->decode_home_solved();
 
+        s_free_vram += 512 * kMiB;
+        e->set_running_kv_check([] { return false; });
+        check(!follows(*e), "a refused increase keeps the lower ceiling");
+        e->set_running_kv_check({});
+        const auto refused = e->decode_state_epoch();
+        check(loop.prepare_step(prompt).ok && !e->device_budget_moved() && e->decode_state_epoch() == refused,
+              "a prompt does not retry a refused increase");
+        s_free_vram -= 1024 * kMiB;
+        check(loop.prepare_step(prompt).ok && e->device_budget_moved() && ceiling() == before - 512 * kMiB,
+              "a refused increase cannot mask a subsequent drop");
+        e->decode_home_solved();
+        s_free_vram += 512 * kMiB;
+        check(follows(*e) && ceiling() == before, "a poll can restore the budget again after the drop");
+        e->decode_home_solved();
+
         // The same change between two passes, after the planner chose the split. Only the actual bind
         // can change the budget, even if compilation of the second pass sees the smaller reading.
         auto split = prompt;

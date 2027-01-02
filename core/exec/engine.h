@@ -979,7 +979,9 @@ class Engine {
   static constexpr double kFollowShare = 1e-3;
   // follow_device_memory: when to read the device's memory next (os::now_ms), never without a budget to follow it.
   std::atomic<double> follow_at_ms_{HUGE_VAL};
-  bool shrink_refused_ = false;  // retry the full-context check at the next poll, not every prompt
+  // Retry a refused move at the next poll. A refused increase must not prevent a later drop.
+  enum class RefusedBudget { none, shrink, grow };
+  RefusedBudget refused_budget_ = RefusedBudget::none;
   std::function<bool()> running_kv_fits_;
   std::atomic<bool> device_budget_moved_{false};
   void forget_decode_budgets();  // steady_decode_budgets_ and what follows it: a load begins, or a model closes

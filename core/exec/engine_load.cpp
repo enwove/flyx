@@ -1314,7 +1314,7 @@ bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* pro
                                 const std::function<bool(plan::PrefillBudgets)>& recover) {
   const double began = os::now_ms();
   const bool read = capture_prefill_budget_snapshot(&now, prompt ? prompt->rows : 0);
-  if (prompt && (!read || !steady_decode_budgets_ || shrink_refused_)) return read;
+  if (prompt && (!read || !steady_decode_budgets_ || refused_budget_ == RefusedBudget::shrink)) return read;
   // The sessions opened past those the load committed to are in the live figure, and off the budget at each solve.
   const plan::PrefillBudgets held = *steady_decode_budgets_;
   plan::PrefillBudgets solved = held, live;
@@ -1326,12 +1326,12 @@ bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* pro
   const int64_t move = plan::device_budget_move(solved.device_bytes, live.device_bytes);
   // A drop always matters: returning to the old budget would remap pages the prompt just released.
   // Growth can wait for the poll unless the reply pays for the move.
-  if (prompt && (!move || (move > 0 && !recover(live)))) return read;
-  shrink_refused_ = false;
+  if (prompt && (!move || (move > 0 && refused_budget_ == RefusedBudget::grow))) return read;
+  refused_budget_ = RefusedBudget::none;
   double ended = os::now_ms();
   if (move) {
     // What leaves the device goes to host memory, so both budgets are taken as they are now.
-    plan::PrefillBudgets& budget = *steady_decode_budgets_;
+    plan::PrefillBudgets budget = held;
     // The steady limits are before the extra arenas, the reading already after them. Restore the debit
     // on every tier so the next solve takes it off once. Zero remains an unlimited tier.
     const auto before_arenas = [](uint64_t room, uint64_t base, uint64_t net) {
@@ -1341,6 +1341,8 @@ bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* pro
     budget.pinned_bytes = plan::pinned_budget_limit(
         before_arenas(live.pinned_bytes, held.pinned_bytes, solved.pinned_bytes), now.explicit_pinned_mb);
     budget.ram_bytes = before_arenas(live.ram_bytes, held.ram_bytes, solved.ram_bytes);
+    if (prompt && move > 0 && !recover(budget)) return read;
+    steady_decode_budgets_ = budget;
     bump_decode_state_epoch();
     auto fit = context_fits_after_weights();
     if (fit.fits() && running_kv_fits_ && !running_kv_fits_())
@@ -1368,8 +1370,8 @@ bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* pro
         if (move < 0) return true;  // keep the existing poll deadline on a drop
       }
     } else {
-      budget = held;
-      shrink_refused_ = move < 0;
+      steady_decode_budgets_ = held;
+      refused_budget_ = move < 0 ? RefusedBudget::shrink : RefusedBudget::grow;
       bump_decode_state_epoch();
     }
     // More taken is followed at the next reading; after a move back, or one refused, the next waits for its cost too,
@@ -1385,7 +1387,7 @@ bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* pro
 void Engine::forget_decode_budgets() {
   steady_decode_budgets_.reset();
   running_kv_fits_ = {};
-  shrink_refused_ = false;
+  refused_budget_ = RefusedBudget::none;
   device_budget_moved_.store(false, std::memory_order_release);
   follow_at_ms_.store(HUGE_VAL, std::memory_order_relaxed);
   bump_decode_state_epoch();
