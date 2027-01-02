@@ -29,9 +29,6 @@ constexpr int kStages = 3, kBK = 64, kSwizzle = 512;
 constexpr int kSteps = kI8Block / kBK;  // A's stages a block
 constexpr int kGroupM = 16;             // row tiles walked before the next columns: a wave shares W's blocks in L2
 
-struct alignas(64) TmaMap {
-  unsigned long long w[16];
-};
 struct Params {
   TmaMap a, a_scale;
   Tables tables;
