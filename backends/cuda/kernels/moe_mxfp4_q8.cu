@@ -180,7 +180,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
         ldmatrix_x4(q[mt], S.w + wlm + 16 * mt * WR + (SU == 2 ? 0 : 16 * u2));
-        const uint8_t* sp = weights.exponents(S, j) + sl + 16 * mt * SR + u2;
+        const uint8_t* sp = weights.exponents(S, j, g) + sl + 16 * mt * SR + u2;
         pa[mt] = *reinterpret_cast<const uint16_t*>(sp);
         pb[mt] = *reinterpret_cast<const uint16_t*>(sp + 8 * SR);
       }

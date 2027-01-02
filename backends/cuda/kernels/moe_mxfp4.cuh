@@ -95,13 +95,14 @@ __device__ __forceinline__ void mxfp4_stage_exponents(uint8_t* dst, const uint8_
 }
 
 // BF16 and Q8 stage their inputs differently but copy the same weight blocks and exponents each stage.
-// A two-unit stage takes the aligned word containing its pair of exponents, alternating halves.
+// A two-unit stage takes one aligned word. Wider stages may straddle one extra word when a row
+// starts halfway through a word. Only shared memory needs the extra space.
 template <int SU>
-constexpr int kMxfp4ScaleRow = SU == 2 ? 4 : SU;
+constexpr int kMxfp4ScaleRow = SU == 2 ? 4 : SU + 4;
 
 template <bool FUSE_ACT, int BM, int SU, int NTH, int WR, int SR>
 struct Mxfp4PassWeights {
-  int units;
+  int units, row_skew;
   static constexpr int WC = BM * SU, WQ = (WC + NTH - 1) / NTH;
   uint32_t wsrc[WQ], wdst[WQ];
   int wu[WQ];
@@ -111,6 +112,9 @@ struct Mxfp4PassWeights {
 
   __device__ __forceinline__ Mxfp4PassWeights(int e, int N_exp, int k_units, int c0, int cols) : units(k_units) {
     const Mxfp4Rows<FUSE_ACT> wrow{c0, cols};
+    // Two rows of even length fill whole words without reading past either end of the expert.
+    // The gate and up rows of a fused tile must have the same alignment.
+    row_skew = (units & 3) == 2 && ((N_exp | cols) & 1) == 0 ? 2 : 0;
     const int tid = threadIdx.x;
 #pragma unroll
     for (int q = 0; q < WQ; ++q) {
@@ -140,14 +144,21 @@ struct Mxfp4PassWeights {
     for (int q = 0; q < SQ; ++q) {
       if (SC % NTH == 0 || tid + q * NTH < SC) {
         const int dst = 4 * (tid + q * NTH);
-        mxfp4_stage_exponents(S.s + dst, D + ssrc[q], units, (u0 & ~3) + dst % SR);
+        const int word = dst % SR;
+        if (row_skew) {
+          const uint32_t start = ssrc[q] + uint32_t(u0);
+          const bool ok = word < n_s + int(start & 2u);
+          cp_async4(S.s + dst, D + (ok ? (start & ~3u) + word : 0), ok);
+        } else if (word < SU) {
+          mxfp4_stage_exponents(S.s + dst, D + ssrc[q], units, (u0 & ~3) + word);
+        }
       }
     }
   }
 
   template <class Stage>
-  __device__ __forceinline__ const uint8_t* exponents(const Stage& S, int j) const {
-    return S.s + ((j * SU) & 3);
+  __device__ __forceinline__ const uint8_t* exponents(const Stage& S, int j, int g) const {
+    return S.s + ((j * SU + g * row_skew) & 3);
   }
 };
 

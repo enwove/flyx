@@ -1629,8 +1629,8 @@ void q8_pass_case(int E, int top_k, int H, int I, int H_dn, int R) {
   float* d_os = dev<float>(size_t(M) * (I / 32));
   auto ref = [&](const int8_t* xa, const float* xs, const ExpertMat& W, bool is_down, int K, float* out) {
     const size_t n = size_t(M) * W.N;
-    k_q8_pass_ref<<<unsigned((n + 255) / 256), 256>>>(xa, xs, W.blk.data, reinterpret_cast<const uint8_t*>(W.blk.scales),
-                                                      d_eidx, M, top_k, is_down,
+    const auto* exponents = reinterpret_cast<const uint8_t*>(W.blk.scales);
+    k_q8_pass_ref<<<unsigned((n + 255) / 256), 256>>>(xa, xs, W.blk.data, exponents, d_eidx, M, top_k, is_down,
                                                      W.N, K, out);
   };
   ref(msc.q8_a, msc.q8_d, w_gu, false, H, d_raw);
@@ -2158,6 +2158,7 @@ void test_gpt_oss() {
   nvfp4_case(8, 2, 192, 256);
   // units odd in both GEMMs (scales one by one), part-full column blocks, the down GEMM's 136 outputs
   q8_pass_case(4, 2, 160, 96, 136, 324);
+  q8_pass_case(4, 2, 192, 192, 136, 132);  // six bytes a row, alternating halves of a word and a short final stage
   q8_pass_case(4, 2, 256, 160, 256, 132);  // units even (scale pairs), I a part-full fused column block
   q8_pass_case(4, 2, 256, 100, 256, 132);  // the float32 gate|up kernels' 200 and 100 columns (no staging, no down)
   q8_pass_case(4, 2, 2304, 1152, 2304, 196);   // Inkling-2's experts: the down GEMM's last stage 4 units of 8

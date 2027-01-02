@@ -297,7 +297,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
         const int wo = wl + 16 * mt * WR + 16 * (SU == 2 ? u ^ wsw : u);
         const uint32_t qa = *reinterpret_cast<const uint32_t*>(S.w + wo);
         const uint32_t qb = *reinterpret_cast<const uint32_t*>(S.w + wo + 8 * WR);
-        const uint8_t* sp = weights.exponents(S, j) + sl + 16 * mt * SR + u;
+        const uint8_t* sp = weights.exponents(S, j, g) + sl + 16 * mt * SR + u;
         const uint32_t sa = scale_pair(sp[0]), sb = scale_pair(sp[8 * SR]);
         uint32_t pa[4], pb[4];
         mxfp4x8_to_bf16(qa, pa);
