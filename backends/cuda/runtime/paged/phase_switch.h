@@ -58,8 +58,6 @@ class PhaseSwitch {
   PinnedSpill load_spill() const { return {rt_.table_, &rt_.load_vmm_stats_, &rt_.load_vmm_stats_, &rt_}; }
   void release_stage_ring_timed();
   bool has_valid_pool_slot(int tid, size_t offset, size_t bytes) const noexcept;
-  template <class Pred>
-  void erase_pool_valid_if(Pred&& pred);
 
   void budget_transfers();
   void reserve_and_evict();
@@ -102,7 +100,7 @@ class PhaseSwitch {
 
   std::vector<StepPiece> planned_fixed_holds_;
   std::vector<StepPiece> planned_pool_holds_;
-  std::vector<PagedRuntime::PoolSlot> inplace_valid_pool_slots_;
+  std::vector<PoolSlot> inplace_valid_pool_slots_;
   std::vector<int> dropped_d2d_tids_;
   std::vector<std::pair<size_t, size_t>> inplace_scratch_ranges_;
   // Every pool range a copy of this switch writes, noted as the copy is issued, and the weights its promotions read

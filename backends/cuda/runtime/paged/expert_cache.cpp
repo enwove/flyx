@@ -348,7 +348,7 @@ void sync_expert_cache(flyx_bmodel* m) {
   ExpertCacheState& c = st.expert_cache;
   std::lock_guard<std::mutex> lock(c.mu);
   PagedRuntime& rt = *m->paged;
-  rt.drain_evictions();  // (an eviction in flight names its object by id)
+  rt.evictions().drain();  // (an eviction in flight names its object by id)
   (void)rt.lanes().d2h([&](cudaStream_t s) {
     CK(cudaStreamWaitEvent(s, c.turn, 0));  // (the last turn's end)
     settle_moves(c, s);

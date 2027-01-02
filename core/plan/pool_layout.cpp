@@ -28,10 +28,6 @@ std::vector<const PoolSlotLayout*> slots_by_object(const PoolLayout& layout, siz
   return by_object;
 }
 
-bool pool_layout_fixed_kind(ObjectKind kind) {
-  return kind == ObjectKind::kv_exact || kind == ObjectKind::kv_draft || kind == ObjectKind::recurrent_state;
-}
-
 PoolLayout build_pool_layout(const ResourceManifest& m, const PoolLayoutRequest& req) {
   PoolLayout out;
   std::vector<PackEntry> entries;

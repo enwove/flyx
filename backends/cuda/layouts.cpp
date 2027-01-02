@@ -142,10 +142,10 @@ int take_layout(flyx_bmodel* m, const flyx_res_layout* given, const char* op, ui
     if (paged::has_paged_weights(m) && m->paged->has_plan() && m->paged->plan_phase() != phase)
       drain_model_weight_streams(m);
     if (const int rc = ready()) return rc;
-    const void* arena = m->paged->objects().stream_arena_ptr();
+    const void* arena = m->paged->objects().arena().ptr();
     const MeasuredLayout measured(m, *given);
     take(measured.layout);
-    if (arena && m->paged->objects().stream_arena_ptr() != arena)
+    if (arena && m->paged->objects().arena().ptr() != arena)
       throw std::logic_error(at + "fixed DevicePool VA unexpectedly relocated");
     if (given->out_object_bytes)
       for (size_t i = 0; i < measured.objects.size(); ++i) given->out_object_bytes[i] = measured.objects[i].bytes;
@@ -219,7 +219,7 @@ size_t prompt_pool_ceiling(const flyx_bmodel* m, const flyx_res_pass_plan& plan)
 // load-staging granules immediately; on live sessions trim only when created bytes exceed the live
 // pinned ceiling / warm pool cap so warm phase-switch handles are retained.
 void trim_idle_spans(flyx_bmodel* m, const flyx_res_pass_plan& plan, size_t pinned_ceiling) {
-  if (m->paged->objects().pinned_span_idle_bytes() == 0) return;
+  if (m->paged->objects().host_arena(paged::HostTier::pinned).idle_bytes() == 0) return;
   if (plan.session_id == 0) return m->paged->trim_host_pool_reclaiming(0);
   const size_t cap = std::min(pinned_ceiling, m->paged->warm_pinned_cap(plan.pinned_peak_bytes));
   if (cap == kUnbounded) return;
@@ -263,7 +263,7 @@ void report_entered(const flyx_bmodel* m, const flyx_res_pass_plan& plan, uint32
                ull(plan.held_peak_bytes), ull(plan.device_budget_bytes), ld.device.limit, ld.device.required_arena,
                ld.device.outside_arena, m->paged->stream_arena_mapped_bytes(), dev.lent, dev.idle, pin.lent, pin.idle,
                transfers.total_accounted_pinned_bytes(), m->paged->executor().stage_ring_bytes(),
-               ull(ld.async_evict_bytes), m->paged->objects().stream_arena_held_bytes());
+               ull(ld.async_evict_bytes), m->paged->objects().arena().held_bytes());
   // The load's own driver calls (inside load=[...]); vmm_calls counts the whole publish's, the binds and the trim
   // after the load included.
   const paged::VmmStats load = log.vmm_loaded.since(log.vmm_drained);
@@ -329,12 +329,12 @@ void move_in(flyx_bmodel* m, const flyx_res_pass_plan& plan, uint32_t phase, boo
   if (auto* pool = m->cpu_workers()) pool->quiesce();
   paged::release_pageable_stage(m);
   log->vmm_drained = m->paged->load_vmm_stats();
-  const void* arena = m->paged->objects().stream_arena_ptr();
+  const void* arena = m->paged->objects().arena().ptr();
   const size_t pool_ceiling = decode ? kUnbounded : prompt_pool_ceiling(m, plan);
   const size_t pinned_ceiling = compute_live_pinned_ceiling(m);
   if (decode) m->paged->enter_decode(plan, keep_state, pinned_ceiling);
   else m->paged->enter_prefill(plan, keep_state, pool_ceiling, pinned_ceiling);
-  if (arena && m->paged->objects().stream_arena_ptr() != arena)
+  if (arena && m->paged->objects().arena().ptr() != arena)
     throw std::logic_error("fixed DevicePool VA unexpectedly relocated");
   log->vmm_loaded = m->paged->load_vmm_stats();
   log->loaded = EnterLog::Clock::now();

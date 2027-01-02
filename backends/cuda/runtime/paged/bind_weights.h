@@ -152,7 +152,7 @@ void report_dense_parts(const flyx_bmodel* m, const flyx_res_object* objects, ui
 
 // Refresh streamed weight pointers (expert_group dev_bases, dense_weights, embed_weights, head_weights)
 // from ObjectTable for the active step on compute stream `st`. Called from PagedPassScope::begin_step
-// after StepExecutor::begin_step has bound the step's streaming-arena offsets and ordered `st` after pull_done_.
+// after StepExecutor::begin_step has bound the step's streaming-arena offsets and ordered `st` after its pull.
 void rebind_step_weight_pointers(flyx_bmodel* m, int step_kind, int physical_layer, cudaStream_t st);
 
 // Restore every weight block pointer and expert dev_bases table to its plan-publish fixed-VA / host_read baseline

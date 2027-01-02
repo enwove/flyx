@@ -105,7 +105,7 @@ Pass random_pass(Rng& rng, ObjectTable& table, size_t granule, int arena_granule
     ObjectDesc d;
     d.name = "poison_piece";
     d.va_bytes = bytes;
-    d.bytes = bytes;
+    d.logical_bytes = bytes;
     if (kind != Piece::kPull) d.kind = ObjectClass::kv_exact;
     const int id = table.add_object(d);
     if (kind == Piece::kPull) {
@@ -185,7 +185,7 @@ void run_pass(Rng& rng, PagePool& dev_pool, PagePool& host_pool,
   ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
   const size_t granule = dev_pool.granule();
   const int arena_granules = pick(rng, 6, 12);
-  table.ensure_stream_arena(size_t(arena_granules) * granule);
+  table.arena().ensure(size_t(arena_granules) * granule);
   ObjectDesc ws;
   ws.name = "poison_ws";
   ws.kind = ObjectClass::workspace;

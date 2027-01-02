@@ -1175,8 +1175,6 @@ struct ModelAllocations {
   // Those of paged_dev_bytes lent to buffers already billed to their session (Strata's scratch, SparseKvFetcher) or
   // to the workspace (prefill_mem, qsa_stage_mem): they outlive a plan, so memory() does not count them reclaimable.
   mutable std::atomic<size_t> external_pool_bytes{0};
-  // Backend's own counters for paged weight host slabs (updated by HostSlab::allocate/release).
-  std::atomic<size_t> pinned_weight_bytes{0};
   std::atomic<size_t> pageable_weight_bytes{0};
   ~ModelAllocations() {
     for (const auto& entry : allocs) cudaFree(entry.first);

@@ -109,7 +109,7 @@ PlanObjectIds register_plan_objects(const PlanInput& plan, std::vector<int> tabl
       d.release_host_on_move = release_host;
       d.planned_host_tier = tier;
       d.compute_target = int8_t(fo.compute_target);
-      d.bytes = size_t(fo.bytes);
+      d.logical_bytes = size_t(fo.bytes);
       d.va_bytes = size_t(std::max(fo.max_bytes, fo.bytes));
       tid = table->add_object(d);
     } else {
