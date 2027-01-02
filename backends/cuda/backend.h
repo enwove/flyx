@@ -266,8 +266,8 @@ inline void destroy_side(SideStream& s) {
 //                         elsewhere; original: those tiles everywhere.  A release build compiles non-original
 //                         configurations only for fused gate|up and down in the row bands and architectures its tables
 //                         reach, so forcing a non-original override requires FLYX_TUNE_CANDIDATES=ON.
-//   moe_down_half=default|off|1|2|4  measurement: half-warp down tile (k_moe_blocks_q8_dp4a_half, K <= 512, 0-ULP
-//                         bit-identical to full-warp moe_dp4a_tile) outputs per half-warp (2*C outputs per warp).
+//   moe_down_half=default|off|1|2|4  measurement: half-warp down tile (K <= 512, 0-ULP bit-identical to the
+//                         full-warp one) outputs per half-warp (2*C outputs per warp).
 //                         default: consult the GPU table's [rules] moe_down entries (keeping C = 2 on original
 //                         32-value tables-free types Q4_0, Q5_0, Q8_0, IQ4_NL, NVFP4 q8, and full-warp elsewhere);
 //                         off: force full-warp everywhere; 1|2|4: force half-warp C across all half-capable types
