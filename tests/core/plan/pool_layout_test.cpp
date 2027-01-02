@@ -665,6 +665,11 @@ void prefill_adds_residents_beside_the_arena() {
   dec.end_bytes = 6 * u;
   const auto extra = place(6 * u + u / 4);
   check(extra && extra->arena_offset == 6 * u, "a weight only the decode reads still occupies its slot");
+  dec.slots = {{4, 0, u, false}, {-1, u, u, false}};
+  dec.end_bytes = 2 * u;
+  const auto tail = place(6 * u + u / 4);
+  check(tail && tail->arena_offset == 6 * u && tail->pool.slots[1].offset == 2 * u,
+        "a new resident goes above a decode-only slot even when no interior hole fits it");
 }
 
 // A prefill arena from offset 0 reaches the drafter and the head at the bottom of the decode pool.  The slots it

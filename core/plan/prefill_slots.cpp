@@ -83,6 +83,11 @@ struct PrefillSlots {
       beside_decode.emplace(free_gaps(occupied_ranges(occupied), floor, decode->end_bytes, align));
     }
     FirstFitGaps beside_placed(free_gaps(occupied_ranges(stationary), floor, UINT64_MAX, align));
+    // A slot absent from the pass's manifest is still occupied, even when the new weight must go past the old end.
+    if (decode) {
+      for (const auto& s : decode->slots)
+        if (s.object_id < 0) beside_placed.subtract(s.offset, align_up(s.offset + s.bytes, align));
+    }
     for (const PackEntry& e : displaced) {
       const uint64_t bytes = m.objects[size_t(e.id)].bytes;
       uint64_t at = 0;
