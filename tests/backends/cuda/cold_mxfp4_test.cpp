@@ -79,7 +79,7 @@ Matrix make_matrix(std::mt19937& rng, int rows, int cols, int e_low, int e_span)
   return m;
 }
 
-// One output of k_moe_blocks_q8_dp4a (moe_blocks_dp4a.cuh moe_dp4a_tile): thread t sums units t, t + 32, .. with one
+// One output of k_moe_blocks_q8_dp4a (moe_blocks_impl.cuh moe_dp4a_tile): thread t sums units t, t + 32, .. with one
 // fmaf each, words i of the codes' low nibbles against the first 16 inputs and of the high ones against the last;
 // then every thread adds its partner's sum at distances 1, 2, 4, 8, 16, and the gain.  `order`: 0 the GPU's; 1 and 2
 // two others, which must not pass for it.

@@ -22,8 +22,8 @@ struct KernelOptions;  // options.cuh
 inline constexpr int kMoeDp4aTypes[] = {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_S, FLYX_DT_GGML_IQ2_S,
                                         FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ4_NL,
                                         FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_NVFP4};
-// All block types the half-warp tile (moe_blocks_dp4a.cuh) takes (K <= 512): the 32-value tables-free types (Q4_0,
-// Q5_0, Q8_0, IQ4_NL, NVFP4) plus the remaining 256-value kMoeDp4aTypes (Q4_K, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S).
+// All block types k_moe_blocks_q8_dp4a_half supports (K <= 512): the 32-value tables-free types (Q4_0, Q5_0, Q8_0,
+// IQ4_NL, NVFP4) plus the remaining 256-value kMoeDp4aTypes (Q4_K, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S).
 // tools/codegen/gen_gemm_tables.py's MOE_DP4A_HALF_TYPES says the same.
 inline constexpr int kMoeDp4aHalfTypes[] = {FLYX_DT_GGML_Q4_0,    FLYX_DT_GGML_Q5_0,    FLYX_DT_GGML_Q8_0,
                                             FLYX_DT_GGML_IQ4_NL,  FLYX_DT_GGML_NVFP4,   FLYX_DT_GGML_Q4_K,
@@ -302,7 +302,7 @@ void moe_act_rows(const float* gu, int ld_gu, int I, const MoeAct& act, const in
 // (moe_down) give a down GEMM of `rows` rows and inner dimension `K` (skipping half-warp rules); moe_down_half: the
 // half-warp output columns per half-warp C in {1, 2, 4} the rules give for `K <= kMoeDownHalfMaxK` (keeping C = 2 on
 // original 32-value tables-free types), or 0 for full-warp; moe_down_half_compiled: whether this build compiles
-// that half-warp tile for `rows` (`rows == 1` vs `rows > 1`) on the loaded device architecture.
+// k_moe_blocks_q8_dp4a_half<dtype, C> for `rows` (`rows == 1` vs `rows > 1`) on the loaded device architecture.
 struct MoeDp4aConfig {
   int columns, units;
 };
