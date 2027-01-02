@@ -244,9 +244,9 @@ void split_planes(const uint8_t* codes, const uint8_t* scales, const Packed& in,
   for (int r = 0; r < M; ++r) out[r] = tree32_warp(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
 }
 
-// One nonnegative Q8 row (the usual case after squared ReLU) can be the unsigned operand. Keep the E2M1 values
-// signed, with no offset to remove. A 128-bit lane holds one group's low or high nibbles, two groups per load.
-template <class Dot, bool Dense>
+// A 128-bit lane holds one group's low or high nibbles, two groups per load. The unsigned operand is the Q8 row
+// after squared ReLU. For signed inputs use E2M1 + 12 instead, as in Mxfp4Split, and remove the offset in int32.
+template <class Dot, bool Dense, bool Signed>
 FLYX_SIMD_INLINE __m256i mxfp4_pair_sums(const uint8_t* codes, const uint8_t* q, unsigned live, __m256i table) {
   const __m256i mask = _mm256_set1_epi8(15);
   __m256i p[4];
@@ -259,11 +259,13 @@ FLYX_SIMD_INLINE __m256i mxfp4_pair_sums(const uint8_t* codes, const uint8_t* q,
     const __m256i lo = _mm256_shuffle_epi8(table, _mm256_and_si256(w, mask));
     const __m256i hi = _mm256_shuffle_epi8(table, _mm256_and_si256(_mm256_srli_epi16(w, 4), mask));
     const __m256i x = load256(q + 64 * i), y = load256(q + 64 * i + 32);
+    const __m256i u0 = Signed ? lo : x, u1 = Signed ? hi : y;
+    const __m256i s0 = Signed ? x : lo, s1 = Signed ? y : hi;
     if constexpr (Dot::kInt32) {
-      p[i] = _mm256_add_epi32(Dot::sum4(x, lo), Dot::sum4(y, hi));
+      p[i] = _mm256_add_epi32(Dot::sum4(u0, s0), Dot::sum4(u1, s1));
     } else {
-      // Four products per int16, at most 4 * 127 * 12 in magnitude.
-      const __m256i s = _mm256_add_epi16(_mm256_maddubs_epi16(x, lo), _mm256_maddubs_epi16(y, hi));
+      // Four products per int16, at most 4 * 128 * 24 in magnitude.
+      const __m256i s = _mm256_add_epi16(_mm256_maddubs_epi16(u0, s0), _mm256_maddubs_epi16(u1, s1));
       p[i] = _mm256_madd_epi16(s, _mm256_set1_epi16(1));
     }
   }
@@ -271,49 +273,80 @@ FLYX_SIMD_INLINE __m256i mxfp4_pair_sums(const uint8_t* codes, const uint8_t* q,
   return _mm256_permutevar8x32_epi32(sums, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
 }
 
-template <class Dot>
-bool mxfp4_nonnegative(const uint8_t* codes, size_t code_stride, const uint8_t* scales, size_t scale_stride,
-                       int count, const ColdQ8* x, int cols, uint8_t* buffer, float gain, float* out) {
-  // Eight groups at a time. The packed row's two sum arrays are unused here, leaving room for the live pair masks.
+template <class Dot, bool Signed = false>
+void mxfp4_single(const uint8_t* codes, size_t code_stride, const uint8_t* scales, size_t scale_stride,
+                  int count, const ColdQ8* x, int cols, uint8_t* buffer, float gain, float* out) {
+  // The packed row's two sum arrays have room for the per-group offsets or live pair masks.
   const int units = cols / 32;
   auto* d = reinterpret_cast<float*>(buffer + size_t(units) * 32);
-  auto* live = reinterpret_cast<uint8_t*>(d + units);
+  auto* offset = reinterpret_cast<int32_t*>(d + units);
+  auto* live = reinterpret_cast<uint8_t*>(offset);
   for (int u = 0; u < units; u += 8) {
     unsigned bits = 0;
+    __m256i sums[8];
     for (int i = 0; i < 4; ++i) {
       const int g = u + 2 * i;
       const __m256i a = load256(x[g].q), b = load256(x[g + 1].q), both = _mm256_or_si256(a, b);
-      if (_mm256_movemask_epi8(both)) return false;
+      if constexpr (!Signed) {
+        if (_mm256_movemask_epi8(both))
+          return mxfp4_single<Dot, true>(codes, code_stride, scales, scale_stride, count, x, cols, buffer, gain, out);
+      }
       d[g] = x[g].d;
       d[g + 1] = x[g + 1].d;
-      if (_mm256_testz_si256(both, both)) continue;
-      bits |= 1u << i;
+      if constexpr (Signed) {
+        sums[2 * i] = Dot::sum4(_mm256_set1_epi8(12), a);
+        sums[2 * i + 1] = Dot::sum4(_mm256_set1_epi8(12), b);
+      } else {
+        if (_mm256_testz_si256(both, both)) continue;
+        bits |= 1u << i;
+      }
       auto* pair = reinterpret_cast<__m256i*>(buffer + size_t(g) * 32);
       _mm256_storeu_si256(pair, _mm256_permute2x128_si256(a, b, 0x20));
       _mm256_storeu_si256(pair + 1, _mm256_permute2x128_si256(a, b, 0x31));
     }
-    live[u / 8] = uint8_t(bits);
+    if constexpr (Signed) {
+      __m256i lo, hi;
+      half_sums(sums, &lo, &hi);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(offset + u), _mm256_add_epi32(lo, hi));
+    } else {
+      live[u / 8] = uint8_t(bits);
+    }
   }
-  const __m256i table = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_mxfp4)));
+  __m256i table = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_mxfp4)));
+  if constexpr (Signed) table = _mm256_add_epi8(table, _mm256_set1_epi8(12));
   for (int c = 0; c < count; ++c) {
     const uint8_t* row = codes + size_t(c) * code_stride;
     const uint8_t* scale = scales + size_t(c) * scale_stride;
     __m256 acc[4]{};
-    for (int u = 0; u < units; u += 8) {
+    auto step = [&](int u, __m256& a) {
       const uint8_t* w = row + size_t(u) * 16;
       const uint8_t* q = buffer + size_t(u) * 32;
-      const unsigned bits = live[u / 8];
-      const __m256i s = bits == 15 ? mxfp4_pair_sums<Dot, true>(w, q, bits, table)
-                                   : mxfp4_pair_sums<Dot, false>(w, q, bits, table);
+      __m256i s;
+      if constexpr (Signed) {
+        s = _mm256_sub_epi32(mxfp4_pair_sums<Dot, true, true>(w, q, 15, table), load256(offset + u));
+      } else {
+        const unsigned bits = live[u / 8];
+        s = bits == 15 ? mxfp4_pair_sums<Dot, true, false>(w, q, bits, table)
+                       : mxfp4_pair_sums<Dot, false, false>(w, q, bits, table);
+      }
       // Only skip the integer dot. Even a zero sum needs the original scale multiplication and FMA (0 * inf).
       const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(scale + size_t(u) * 2));
       const __m256 dw = bf16_scales(b);
-      __m256& a = acc[(u / 8) & 3];
       a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_mul_ps(_mm256_loadu_ps(d + u), dw), a);
+    };
+    // Keep the warp's four independent vectors in registers, as in split_planes.
+    int u = 0;
+    for (; u + 32 <= units; u += 32) {
+      step(u, acc[0]);
+      step(u + 8, acc[1]);
+      step(u + 16, acc[2]);
+      step(u + 24, acc[3]);
     }
+    if (u < units) step(u, acc[0]);
+    if (u + 8 < units) step(u + 8, acc[1]);
+    if (u + 16 < units) step(u + 16, acc[2]);
     out[c] = gain * tree32_warp(acc[0], acc[1], acc[2], acc[3]);
   }
-  return true;
 }
 
 // ---- the experts' activations (situ_exact.h) ------------------------------------------------------------------------
@@ -432,7 +465,7 @@ const Q8Set* avx2_set() {
   static constexpr SplitTiles q8_split = split_tiles<Q8_0Split, Dot>(Widths());
   static constexpr SplitTiles mx_split = split_tiles<Mxfp4Split, Dot>(Widths());
   static constexpr Q8Set set{&nv_split, &q8_split, &mx_split, &pack_rows, &situ_values, &relu2_rows,
-                             &mxfp4_nonnegative<Dot>};
+                             &mxfp4_single<Dot>};
   return &set;
 }
 

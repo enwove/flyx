@@ -204,8 +204,8 @@ void projections(std::mt19937& rng) {
                   std::to_string(wide_first) + ") give other bits");
 }
 
-// A down row's four pairs of groups per SIMD step. Every live mask, a signed byte in the last pair (the
-// general tile), and a zero integer sum whose scale product overflows (the FMA must still run).
+// A down row's four pairs of groups per SIMD step. Every live mask, a signed byte in the last pair,
+// both signed extremes, and a zero integer sum whose scale product overflows (the FMA must still run).
 void sparse_rows(std::mt19937& rng) {
   constexpr int kRows = 11, kPitch = kRows + 3, kSlot = 1;
   constexpr float kGain = -0.75f;
@@ -217,13 +217,17 @@ void sparse_rows(std::mt19937& rng) {
     for (const CpuIsa isa : {CpuIsa::scalar, CpuIsa::avx2, CpuIsa::avx512})
       for (const bool vnni : {false, true}) {
         bool same = true, nan = false;
-        for (int pattern = 0; pattern < 18; ++pattern) {
+        for (int pattern = 0; pattern < 20; ++pattern) {
           std::vector<ColdQ8> x(size_t(cols / 32));
           for (size_t g = 0; g < x.size(); ++g) {
-            const int bits = (pattern + int(g / 8)) & 15;
+            const int bits = pattern >= 18 ? 15 : (pattern + int(g / 8)) & 15;
             x[g].d = pattern == 17 && g == 0 ? 4.f : 0.001f * float(1 + g % 7);
             if (pattern == 17 || !(bits & (1 << (g / 2 % 4)))) continue;
-            for (auto& q : x[g].q) q = pattern == 15 ? int8_t(127) : int8_t(rng() % 128);
+            for (auto& q : x[g].q) {
+              if (pattern == 18) q = -128;
+              else if (pattern == 19) q = int8_t(int(rng() % 256) - 128);
+              else q = pattern == 15 ? int8_t(127) : int8_t(rng() % 128);
+            }
           }
           if (pattern == 16) x.back().q[31] = -127;
           const ColdQ8* in = x.data();
@@ -239,7 +243,7 @@ void sparse_rows(std::mt19937& rng) {
             nan |= pattern == 17 && w == 1 && std::isnan(got);
           }
         }
-        test::check(same && nan, "MXFP4 single row, live pairs, signed fallback and zero times infinity (" +
+        test::check(same && nan, "MXFP4 single row, live pairs, signed inputs and zero times infinity (" +
                                      isa_name(isa) + (vnni ? ", vnni" : "") + ") K=" + std::to_string(cols));
       }
   }

@@ -213,9 +213,12 @@ Excluding subnormal products, the error against float64 is bounded by `(K / 1024
 of absolute terms. Each up tile owns complete groups for `cold_relu2` and `prepare_cold_q8`, matching
 `k_swiglu_moe_q8`. Down uses the same dot order. A nonfinite activation sends the visit back to the GPU.
 
-On one nonnegative Q8 row, AVX2 and VNNI can skip the weight products for two adjacent zero groups.
-They still scale and accumulate both integer zeros to preserve signed zeros and overflow behavior.
-Signed inputs use the general dot. `cold_mxfp4` compares sparse and dense rows against the scalar bits.
+For one Q8 row with a multiple of 256 values, AVX2 and AVX-VNNI pair adjacent MXFP4 groups.
+On signed inputs the integer weights carry a bias of 12. Subtracting `12 * sum(q)` per group in int32
+recovers the exact dot before scaling. The four products added in int16 have magnitude at most
+`4 * 24 * 128 = 12288`. On nonnegative inputs a pair of all-zero groups skips the integer dot.
+Both zeros still pass through the scale and FMA to preserve signed zeros and overflow behavior.
+`cold_mxfp4` checks signed extremes, sparse and dense rows against the scalar bits.
 
 **Late or refused visits.** The GPU recomputes assigned pairs from the original inputs. An unsupported
 `work_kind` also triggers fallback. For block formats a timely answer takes one thread per output. On fallback

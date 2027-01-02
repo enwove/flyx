@@ -251,8 +251,8 @@ Q4KPanelRates split_rates(int dtype, int threads, CpuIsa limit, size_t stream_by
 Q4KPanelRates measure_cold_split_rates(int dtype, int threads, CpuIsa limit, size_t stream_bytes) {
   Q4KPanelRates r = split_rates(dtype, threads, limit, stream_bytes, -8);
   if (dtype != FLYX_DT_GGML_MXFP4) return r;
-  // Its down reads what a squared ReLU leaves, nothing below zero, which has a kernel of its own (cold_simd.h
-  // Mxfp4Nonnegative): as many weights as the up, so the mean time of the two.
+  // Squared ReLU leaves nonnegative inputs to the down, so the single-row kernel can drop the integer
+  // offset there. The up and down have the same weight bytes: take the mean time of the two.
   const Q4KPanelRates down = split_rates(dtype, threads, limit, stream_bytes, 0);
   const auto mean = [](double a, double b) { return a > 0 && b > 0 ? 2 / (1 / a + 1 / b) : 0; };
   r.bw_gbs = mean(r.bw_gbs, down.bw_gbs), r.gflops = mean(r.gflops, down.gflops);

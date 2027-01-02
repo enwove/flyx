@@ -198,11 +198,12 @@ bool cold_split_q8_project(int dtype, const uint8_t* payload, size_t payload_str
   const cold_simd::SplitTiles& tiles = split_tiles(*set, dtype);
   constexpr int kTiles = 8;
   const size_t row_bytes = cold_simd::packed_row_bytes(cols);
-  if (n_rows == 1 && dtype == FLYX_DT_GGML_MXFP4 && set->mxfp4_nonnegative && cols % 256 == 0 &&
-      set->mxfp4_nonnegative(payload + size_t(c0) * payload_stride, payload_stride, scales + size_t(c0) * scale_stride,
-                             scale_stride, c1 - c0, in[0], cols, pack_buffer(row_bytes), gain,
-                             out + size_t(out_rows[0]) * ld_out + size_t(c0)))
+  if (n_rows == 1 && dtype == FLYX_DT_GGML_MXFP4 && set->mxfp4_single && cols % 256 == 0) {
+    set->mxfp4_single(payload + size_t(c0) * payload_stride, payload_stride, scales + size_t(c0) * scale_stride,
+                      scale_stride, c1 - c0, in[0], cols, pack_buffer(row_bytes), gain,
+                      out + size_t(out_rows[0]) * ld_out + size_t(c0));
     return true;
+  }
   for (int r0 = 0; r0 < n_rows; r0 += kTiles * kMaxTile) {
     const int rows = std::min(kTiles * kMaxTile, n_rows - r0), n_tiles = (rows + kMaxTile - 1) / kMaxTile;
     uint8_t* buffer = pack_buffer(size_t(rows) * row_bytes);
