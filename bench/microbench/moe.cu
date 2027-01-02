@@ -377,7 +377,7 @@ void bench_moe(int argc, char** argv) {
 // inkling: Inkling-2-Mini, 128 experts, 8 a row, gate|up K = 2304 with fused SiTU, down K = 1152 into its slots and the
 // weighted sum; qwen4: Qwen4-35B-A3B, 256 experts, 8 a row, K = 2048 and 512.
 // mmq: the prompt passes' kernels; mma16: options moe_mmq=0 and moe_nvfp4=0, the kernels with the rounds' bits
-// (whichever launch_mma_q8 picks for the pass, moe_blocks_impl.cuh: often the wide kernel, not the 16-row one); fp4:
+// (whichever launch_mma_q8 picks for the pass, moe_blocks_mma.cuh: often the wide kernel, not the 16-row one); fp4:
 // NVFP4 experts with NVFP4 inputs.  f16: the down pairs in binary16 where the kernel writes them so (moe_pairs_f16).
 // Rows are routed with a fixed skew (Zipf 0.8 over a shuffled bank), a type whose blocks do not divide K is skipped.
 // The FNV-1a hash of the outputs stays the same as long as the bits do.

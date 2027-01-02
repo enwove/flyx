@@ -8,7 +8,7 @@
 // l + 32, ... of a column (a unit: 32 values of K) in ascending order, each unit's products an exact integer times its
 // scales in float32, and the warp adds its lanes' sums by the fixed tree (xor 1, 2, 4, 8, 16).  So a row's output has
 // the same bits from every form of the tile and beside any other rows, as from the tensor-core kernels of
-// moe_blocks_impl.cuh: the forms differ in what a lane has on its way and holds, which the variant tables choose by.
+// moe_blocks_mma.cuh: the forms differ in what a lane has on its way and holds, which the variant tables choose by.
 #pragma once
 
 #include <stdexcept>
@@ -29,15 +29,6 @@
 
 namespace flyx::cuda {
 namespace {
-
-// Rows staged in 8 bits, units of 32 values: the values, a unit's scale and (types with minimums) the sums of its
-// halves.
-struct MoeQ8Rows {
-  const int8_t* values = nullptr;
-  const float *scales = nullptr, *sums = nullptr;
-};
-using MoeDp4aCall = MoeCall<MoeQ8Rows>;
-inline MoeQ8Rows moe_q8_rows(const MoeScratch& sc) { return {sc.q8_a, sc.q8_d, sc.q8_s}; }
 
 // ---- The tile ------------------------------------------------------------------------------------------------------
 
@@ -100,7 +91,7 @@ __device__ __forceinline__ float half_warp_tree_sum(float v) {
 // The outputs of task t's (at most BT) rows in column block `block`, each handed by a lane of its own to put(b, pair,
 // column, value).
 template <class F, class Tile, class Walk, int BT, bool ONE_ROW, class Local, class Put>
-__device__ __forceinline__ void moe_dp4a_tile(const MoeDp4aCall& a, const Local& local, const MoeTask& t, int block,
+__device__ __forceinline__ void moe_dp4a_tile(const MoeQ8Call& a, const Local& local, const MoeTask& t, int block,
                                               Put&& put) {
   constexpr int C = Tile::C, NC = Tile::FUSED ? 2 * C : C, LANES = Tile::HALF ? 16 : 32;
   constexpr int AHEAD = Walk::AHEAD, TURN = AHEAD > NC ? AHEAD / NC : 1;
@@ -241,7 +232,7 @@ struct MoeUnitsAhead {
 // (no __ldg, no const __restrict__; PRELOAD reads the tasks alone, written by an earlier one).
 template <class F, class Tile, int U, bool ONE_ROW>
 __global__ void __launch_bounds__(32 * Tile::WARPS)
-    k_moe_blocks_q8_dp4a(MoeDp4aCall a, float* out, int ld_out, bf16* out16) {
+    k_moe_blocks_q8_dp4a(MoeQ8Call a, float* out, int ld_out, bf16* out16) {
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   if constexpr (!moe_dp4a_kernel_active<F, Tile, U, ONE_ROW>(__CUDA_ARCH__ / 10)) __trap();
   else
@@ -302,7 +293,7 @@ struct MoeQ8OutForm {
 // MXFP4's up (K <= 1024: at most four groups of eight units): an octet of lanes a column of a warp's four (one row) or
 // two, each group's sums by the octet's tree and then the groups': warp_tree_sum's order.
 template <class F, int WARPS, int BT, bool ONE_ROW, class Local, class Put>
-__device__ __forceinline__ void moe_octet_tile(const MoeDp4aCall& a, const Local& local, const MoeTask& t, int block,
+__device__ __forceinline__ void moe_octet_tile(const MoeQ8Call& a, const Local& local, const MoeTask& t, int block,
                                                Put&& put) {
   constexpr int C = 8 / WARPS;
   const int lane = threadIdx.x & 7, units = a.K / 32, nb = BT < 3 ? BT : opaque(t.nb);
@@ -351,7 +342,7 @@ __device__ __forceinline__ void moe_octet_tile(const MoeDp4aCall& a, const Local
 template <class F, bool FUSED, int U, bool ONE_ROW>
 __global__ void __launch_bounds__(32 * kQ8OutWarps<F, ONE_ROW>,
                                   U == 1 ? 2 : 1)
-    k_moe_blocks_q8_dp4a_q8out(MoeDp4aCall a, MoeQ8Out out) {
+    k_moe_blocks_q8_dp4a_q8out(MoeQ8Call a, MoeQ8Out out) {
   static_assert(kMoeQ8OutType<F> && sizeof(typename F::Q8Local) <= 4096);
   constexpr bool MXFP4 = std::is_same_v<F, FMXFP4>;
   constexpr int WARPS = kQ8OutWarps<F, ONE_ROW>;
@@ -398,7 +389,7 @@ __global__ void __launch_bounds__(32 * kQ8OutWarps<F, ONE_ROW>,
 // across the entire grid and compute the other.  Each walks the visit's actual pairs: a graph replay need not know
 // their count at capture time.
 template <class F, bool FUSED, bool DOWN>
-__global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(MoeDp4aCall c, HybridFinish a) {
+__global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(MoeQ8Call c, HybridFinish a) {
   const HybridVisit& v = *a.visit;
   const int count = v.count;
   if (!count) return;
@@ -428,7 +419,7 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(MoeDp4aCal
 
 template <class F, bool DOWN>
 void launch_hybrid_finish(const HybridFinish& a, bool fuse_act, int pairs, cudaStream_t st) {
-  MoeDp4aCall c;
+  MoeQ8Call c;
   c.T = block_tables();
   c.x = {a.in.q8_a, a.in.q8_d, a.in.q8_s};
   c.w = a.w, c.up = a.up;
@@ -456,7 +447,7 @@ void moe_blocks_hybrid_finish_down(const HybridFinish& a, int pairs, cudaStream_
 // run.max_tiles tasks at most, in configuration run.dp4a (moe.cu's moe_dp4a_cfg: one this build compiles for the
 // type, op and rows) or on the down projection's half-warp tile, where K and the tables take it (moe_down_tile_half).
 template <class F, bool FUSED, bool DOWN, bool MACT = false>
-void launch_dp4a_q8(const MoeDp4aCall& a, int rows, int top_k, const MoeBlockRun& run, const Launch& L, float* out,
+void launch_dp4a_q8(const MoeQ8Call& a, int rows, int top_k, const MoeBlockRun& run, const Launch& L, float* out,
                     int ld_out, bf16* out16 = nullptr) {
   const int tasks = rows == 1 ? top_k : run.max_tiles;
   const auto launch = [&](auto tile, auto units, auto one_row) {
@@ -519,7 +510,7 @@ void launch_dp4a_q8out(const MoeGateUp& p, const MoeScratch* sc, const MoeBlockR
   const bool gateless = p.act.kind == FLYX_MOE_RELU2;
   if (!moe_act_base(p.act) && !gateless)
     throw std::logic_error("moe_gate_up: 8-bit activations of SwiGLU, SiTU or RELU2 without biases alone");
-  MoeDp4aCall a = moe_call(moe_q8_rows(*sc), p, sc, run.exact_situ);
+  MoeQ8Call a = moe_call(moe_q8_rows(*sc), p, sc, run.exact_situ);
   a.cols = p.I;
   constexpr bool MXFP4 = std::is_same_v<F, FMXFP4>;
   const int tasks = p.rows == 1 ? p.top_k : run.max_tiles;

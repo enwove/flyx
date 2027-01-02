@@ -2,7 +2,7 @@
 // The hybrid cold experts' GPU side (weight-offload.md): a round's MoE layer hands some of its host-resident experts'
 // gate|up to the CPU through the sequence's mailbox (hybrid_publish), its own gate|up GEMMs leave those pairs out, and
 // before SiTU it takes the CPU's raw sums or, where they did not come in time, computes the same ones itself
-// (hybrid_wait, then the block type's hybrid finish in moe_blocks_impl.cuh).  Whole experts, gateless ones too: the CPU
+// (hybrid_wait, then the block type's hybrid finish in moe_blocks_dp4a.cuh).  Whole experts, gateless ones too: the CPU
 // answers with their down rows (hybrid_finish_down).
 #include "backends/cuda/kernels/launchers/moe.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
