@@ -45,7 +45,7 @@ class D2hRing {
 
   // Queues jobs, in order.  The ring runs with the slots that fit when it starts; with none, each job is one copy by
   // the driver.  Its copies go on `stream` (not owned), the same one until release().  After an error, which
-  // `on_error` and the next drain() get, the jobs queued are dropped.
+  // `on_error` gets and then the next drain(), the jobs queued are dropped.
   void submit(int device, cudaStream_t stream, std::vector<Job> jobs,
               std::function<void(std::exception_ptr)> on_error = {});
   // Waits until every job is done.

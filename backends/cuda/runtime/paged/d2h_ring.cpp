@@ -195,15 +195,21 @@ void D2hRing::fail(std::exception_ptr error) {
   queue_.clear();
   sent_ = 0;
   std::function<void(std::exception_ptr)> on_error;
+  size_t dropped = 0;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    dropped = outstanding_;
+    pending_.clear();
+    on_error = on_error_;
+  }
+  // Told before drain() ends: who waits there takes the error for these jobs, not for those it submits next.
+  if (on_error) on_error(error);
   {
     std::lock_guard<std::mutex> lk(mu_);
     if (!error_) error_ = error;
-    pending_.clear();
-    outstanding_ = 0;
-    on_error = on_error_;
+    outstanding_ -= dropped;
   }
   idle_.notify_all();
-  if (on_error) on_error(error);
 }
 
 }  // namespace flyx::cuda::paged
