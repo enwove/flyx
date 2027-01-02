@@ -8140,7 +8140,7 @@ void test_inkling2_moe() {
   // passes of 19 and of 70 rows (4 experts, 2 a row: 9.5 and 35 rows an expert on average).  Under the tests' options
   // (moe_mmq on, moe_q8_fast off) both passes take the 64-row prompt kernel (k_moe_blocks_q8_mmq) on every type here,
   // each one it is compiled for (moe_mmq_type).  Under moe_mmq=0 they take the tensor-core kernels with the rounds'
-  // bits, "the 16-row kernel" of the comments below (moe.cu moe_mma_rows; moe_blocks_impl.cuh moe_wide_rows and
+  // bits, "the 16-row kernel" of the comments below (moe.cu moe_mma_rows; moe_blocks_mma.cuh moe_wide_rows and
   // launch_mma_q8):
   //   gate|up, K = 2304: the 256-value types (all but Q8_0) the wide kernel on tasks of 16 rows, at 19 and at 70 rows;
   //     Q8_0 the 16-row MMA kernel at both (it decodes cheaply, K is past one span, and max_tiles, 6 and 12, is
@@ -8919,7 +8919,7 @@ bool group_pairs_case(int M, int E, int bm, int first, int E_all) {
 }
 
 // GGML block experts over K past 4,096 (gate|up on rows of 6,144 values), in a pass of 40 rows under moe_mmq=0: the
-// wide kernel where the device's shared memory holds a task's 16 rows of all of K (moe_blocks_impl.cuh moe_wide_room:
+// wide kernel where the device's shared memory holds a task's 16 rows of all of K (moe_blocks_mma.cuh moe_wide_room:
 // H100's and B200's, not a 99 KB GPU's), the 16-row MMA kernel elsewhere, the rounds' bits either way.  The pass's
 // activations against float64 on the same 8-bit rows, and bit for bit against each row alone (a round's kernels).
 void moe_wide_long_k_case(int dt) {

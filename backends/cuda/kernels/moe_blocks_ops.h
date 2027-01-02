@@ -97,7 +97,7 @@ constexpr int kMoeMmqRows = 64;
 // Q4_K_M: Q5_0 and Q8_0 up and down, its widths no whole K-quant blocks; Nemotron-3-Nano IQ4_XS/Q4_0: Q4_0) and the K
 // and I types next to them (Q2_K, Q3_K, IQ3_S); every type costs some 70 KB of the release EXE (sm_80/89/120).  The
 // others' (Q4_1, Q5_1, IQ1_M) prompt passes keep the kernels with the rounds' bits (moe.cu's moe_mma_rows: in a dense
-// chunk k_moe_blocks_q8_wide or k_moe_blocks_q8_mma on tasks of 16 or 32 rows, as moe_blocks_impl.cuh's launch_mma_q8
+// chunk k_moe_blocks_q8_wide or k_moe_blocks_q8_mma on tasks of 16 or 32 rows, as moe_blocks_mma.cuh's launch_mma_q8
 // picks, else dp4a); numerics class K holds either way.
 constexpr bool moe_mmq_type(int dtype) {
   switch (dtype) {
@@ -151,7 +151,7 @@ struct MoeBlockOps {
   // fewer, the dp4a tile's tasks whatever their density (moe_mma_rows does not apply).
   bool rounds_only = false;
   // The rows of a task of the tensor-core kernels with the rounds' bits for M (row, expert) pairs over n_experts,
-  // rows of K values: 16, or 32 where the wide kernel takes two tiles a task (moe_blocks_impl.cuh, moe_wide_rows).
+  // rows of K values: 16, or 32 where the wide kernel takes two tiles a task (moe_blocks_mma.cuh, moe_wide_rows).
   // null: 16.
   int (*mma_rows)(int M, int n_experts, int K) = nullptr;
   // gu with out_q8 (I % 32 == 0), bit for bit gu then moe_stage_q8.  In a round: kNoLocalTable<F> types and the

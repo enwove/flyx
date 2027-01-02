@@ -56,7 +56,7 @@ const MoeBlockOps& block_ops(const ExpertMat& W, const char* what) {
 // of 16 rows or fewer too, whatever their density, so a row's sums depend neither on the pass nor on where the chunks
 // fall (numerics class K).  Everything else keeps the rounds' bits: a dense chunk of more than FLYX_MAX_ROWS rows (2 or
 // more rows an expert on average) the tensor-core kernels on tasks of 16 rows (the MMA kernel or the wide one, as
-// moe_blocks_impl.cuh's launch_mma_q8 picks) or on the type's tasks of 32 rows (MoeBlockOps::mma_rows: the wide
+// moe_blocks_mma.cuh's launch_mma_q8 picks) or on the type's tasks of 32 rows (MoeBlockOps::mma_rows: the wide
 // kernel's, the same bits at either height), the rest the low-register dp4a kernels (4-row tasks); so do a round's rows
 // (Launch::round_rows, a wide round's up to FLYX_MAX_WIDE_ROWS: numerics class R), the passes of 16 rows or fewer, and
 // every pass with option moe_mmq=0.

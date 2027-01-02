@@ -64,6 +64,15 @@ MoeCall<Rows> moe_call(const Rows& x, const MoeDown& p, const MoeScratch* sc) {
   return a;
 }
 
+// Rows staged in 8 bits, units of 32 values: the values, a unit's scale and (types with minimums) the sums of its
+// halves.
+struct MoeQ8Rows {
+  const int8_t* values = nullptr;
+  const float *scales = nullptr, *sums = nullptr;
+};
+using MoeQ8Call = MoeCall<MoeQ8Rows>;
+inline MoeQ8Rows moe_q8_rows(const MoeScratch& sc) { return {sc.q8_a, sc.q8_d, sc.q8_s}; }
+
 // Block `at` of the launch's pairs: an expert of its one row (ONE_ROW), or a task.  False: none for this launch (past
 // the tasks; outside the bank; an id below 0, a pair the CPU computes, hybrid_publish).
 template <bool ONE_ROW, class Rows>

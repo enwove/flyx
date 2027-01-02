@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // NVFP4 experts' rounds on 8-bit inputs (option moe_nvfp4_rounds=q8): the 3D NVFP4 planes as a block type of the
-// GGML block MoE kernels' dp4a tile (moe_blocks_impl.cuh), so rounds and prompt passes of 16 rows or fewer compute as
+// GGML block MoE kernels' dp4a tile (moe_blocks_dp4a.cuh), so rounds and prompt passes of 16 rows or fewer compute as
 // llama.cpp's MMVQ does over GGML's NVFP4 and as a CPU can reproduce: the inputs the GGML rounds stage
 // (moe_stage_q8, rmsnorm_moe_q8: per 32 values d = m / 127, q = the nearest integer of value / d), each 16-value group's
 // exact integer sum of doubled e2m1 codes times those inputs, one fmaf(float(sum), d * (e4m3 scale / 2), lane) a
@@ -9,7 +9,7 @@
 // keep the tensor cores (moe_nvfp4_rounds_kind), and a wide round of more than 16 rows takes the dp4a tile's tasks.
 #include "backends/cuda/kernels/launchers/moe.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
-#include "backends/cuda/kernels/moe_blocks_impl.cuh"
+#include "backends/cuda/kernels/moe_blocks_dp4a.cuh"
 
 namespace flyx::cuda {
 namespace {
@@ -88,7 +88,7 @@ void nvfp4_q8_gu(const MoeGateUp& p, const MoeScratch* sc, const MoeBlockRun& ru
   // SwiGLU and gate|up biases on NVFP4 planes in q8 rounds
   if (p.fuse_act && !moe_act_base(p.act))
     throw std::logic_error("moe_gate_up: NVFP4 rounds in 8 bits with the clamped SwiGLU or gate|up biases");
-  const MoeDp4aCall a = moe_call(moe_q8_rows(*sc), p, sc, run.exact_situ);
+  const MoeQ8Call a = moe_call(moe_q8_rows(*sc), p, sc, run.exact_situ);
   if (p.fuse_act) launch_dp4a_q8<F, true, false>(a, p.rows, p.top_k, run, L, p.out, p.ld_out, p.out16);
   else launch_dp4a_q8<F, false, false>(a, p.rows, p.top_k, run, L, p.out, p.ld_out);
 }

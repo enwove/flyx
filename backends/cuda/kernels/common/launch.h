@@ -15,7 +15,7 @@
 
 namespace flyx::cuda {
 
-inline int ceil_div(int a, int b) { return (a + b - 1) / b; }
+__host__ __device__ constexpr int ceil_div(int a, int b) { return (a + b - 1) / b; }
 
 // The launch's scratch (aborts when it has none; its members: launchers/scratch.cuh); its options: opts
 // (launchers/options.cuh).
