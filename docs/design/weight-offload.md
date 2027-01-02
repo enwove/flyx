@@ -909,7 +909,7 @@ another on the GPU while a cache is live.
 for latent MXFP4 experts with 8-bit inputs. Both projections must use `dp4a`. The limit is 16 rows and
 256 (row, expert) pairs per visit. An active MTP step can split its own experts under the same rules.
 The planner uses the drafter's route dimensions and the latent width of the transferred rows. A drafter
-with a side input can start the split before attention. Otherwise it waits for the attention result.
+with a side input can start the split before attention. Otherwise, it waits for the attention result.
 Prompt passes, batched rounds and `expert_overlap=0` skip the split.
 
 `expert_cache_plan_split` ranks misses by increasing row count. For equal work, automatic splits
@@ -928,13 +928,13 @@ for a cache fill. Ties, absent counts and fixed shares use the first route in th
   would finish last. If the choices agree and there are at most eight misses, it can try one more
   single-row job. It times both choices from the split through the wait on the GPU clock.
   Each sequence keeps averages by row and miss count, restarting when either candidate changes.
-  Above mailbox capacity it groups visits by row count and both candidate job counts, so alternating
-  splits with the same covered count keep independent timings. After four pairs the device uses the faster
+  Above mailbox capacity, it groups visits by row count and both candidate job counts, so alternating
+  splits with the same covered count keep independent timings. After four pairs, the device uses the faster
   split and rechecks a pair every 32 visits. A late or refused trial needs a successful probe before
   it can win again. Only the job displacing the last fill records a deferral. With decode counts, this is
-  the most frequently routed of the eligible single-row misses. After that first probe the clock can
-  keep choosing to defer its fill until
-  another CPU visit would cost more in total than one copy. The next use then requests a slot.
+  the most frequently routed of the eligible single-row misses. After that first probe, the clock can
+  keep choosing to defer its fill until another CPU visit would cost more in total than one copy.
+  The next use then requests a slot.
 - **Forced hybrid.** `expert_cache_cpu_share` sets the fraction of misses in thousandths (0 to 1000,
   default 500), rounded to the nearest expert. Setting the share alone disables automatic splitting.
   Zero keeps all misses on the GPU.
