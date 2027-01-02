@@ -345,6 +345,35 @@ std::optional<uint64_t> prefill_arena_offset(const PoolLayout& decode_layout, co
   return std::nullopt;
 }
 
+std::optional<PrefillPlacement> prefill_beside_slots(const ResourceManifest& m, const PoolLayoutRequest& req,
+                                                      const PoolLayout& decode, const std::vector<uint8_t>& kept,
+                                                      uint64_t arena_bytes, uint64_t ceiling_bytes) {
+  if (decode.slots.empty()) return std::nullopt;
+  // Without a floor or a slide the shared slots stay put. Reserve the newly filled gaps as well when searching
+  // for the arena, including on the second pass that can overwrite weights the prompt gives up.
+  auto pool = build_prefill_resident_slots(m, req, 0, &decode);
+  if (!pool.valid || (ceiling_bytes && pool.end_bytes > ceiling_bytes)) return std::nullopt;
+  const auto prev = slots_by_object(decode, m.objects.size());
+  PoolLayout occupied;
+  for (const auto& s : pool.slots) {
+    if (const auto* old = prev[size_t(s.object_id)]) {
+      if (old->offset != s.offset || old->bytes != s.bytes) return std::nullopt;
+    } else {
+      occupied.slots.push_back({-1, s.offset, s.bytes});
+    }
+  }
+  // With no shared weight there is nothing to save by shifting the arena off its planned pulls.
+  if (!pool.slots.empty() && occupied.slots.size() == pool.slots.size()) return std::nullopt;
+  if (!occupied.slots.empty()) {
+    occupied.slots.insert(occupied.slots.end(), decode.slots.begin(), decode.slots.end());
+    std::sort(occupied.slots.begin(), occupied.slots.end(), slot_by_offset);
+  }
+  const auto at = prefill_arena_offset(occupied.slots.empty() ? decode : occupied, kept, arena_bytes, ceiling_bytes,
+                                       req.alignment);
+  if (!at) return std::nullopt;
+  return PrefillPlacement{std::move(pool), *at};
+}
+
 bool prefill_arena_keeps_slots(const PoolLayout& decode_layout, const std::vector<uint8_t>& kept, uint64_t arena_bytes,
                                uint64_t ceiling_bytes, uint64_t alignment) {
   if (prefill_arena_offset(decode_layout, kept, arena_bytes, ceiling_bytes, alignment)) return true;

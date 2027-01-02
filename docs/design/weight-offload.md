@@ -483,8 +483,8 @@ the two (the repacks after the CPU's bounce of the pageable copies).
 
 The automatic prefill planner considers the uncached rows, pass limits and available memory. It prices the moves into
 prefill, the passes themselves and the return to decode. A prompt's layout leaves the decode layout's weights in their
-slots of the decode pool and maps its arena in a free range beside them where one fits and it adds no resident of its
-own. Otherwise the allocator lays the pool out again around the arena and the added residents, moving the slots in their
+slots of the decode pool when the added residents fit in holes or at the end and a free range can still hold the
+arena. Otherwise the allocator lays the pool out again around the arena and the added residents, moving the slots in their
 way (`build_prefill_resident_slots`). The planner prices that move against the pool the backend holds
 (`RuntimeStateSnapshot::decode_pool`: the allocator's slots, which earlier publishes and the decode expert cache's swaps
 leave in other places than a fresh layout of the decode plan would). Each slot that moves is copied within the pool, on

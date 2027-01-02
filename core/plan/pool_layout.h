@@ -144,6 +144,17 @@ std::optional<uint64_t> prefill_arena_offset(const PoolLayout& decode_layout, co
                                              uint64_t arena_bytes, uint64_t ceiling_bytes = 0,
                                              uint64_t alignment = kPoolSlotAlignment);
 
+// Keep the shared weights where they are, fit any new ones into gaps or at the end, then find space for the
+// arena. The decode pool includes slots the pass does not read (object -1). None if any shared weight must move.
+struct PrefillPlacement {
+  PoolLayout pool;
+  uint64_t arena_offset = 0;
+};
+std::optional<PrefillPlacement> prefill_beside_slots(const interfaces::ResourceManifest& manifest,
+                                                      const PoolLayoutRequest& request, const PoolLayout& decode,
+                                                      const std::vector<uint8_t>& kept, uint64_t arena_bytes,
+                                                      uint64_t ceiling_bytes);
+
 // Whether a prefill arena of `arena_bytes` leaves in place every slot of `decode_layout` the prefill keeps resident
 // (`kept`, per decode object id) that it does not reach.  It reaches none where a free range takes it whole
 // (prefill_arena_offset).  From offset 0, the kept slots the arena reaches, and any ending past

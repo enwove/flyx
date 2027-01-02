@@ -243,9 +243,9 @@ class PlanAllocator::Compiler {
 
   plan::PoolLayout prefill_layout() {
     const plan::PoolLayout* slots = slots_.slots.empty() ? nullptr : &slots_;
-    if (const std::optional<uint64_t> at = arena_beside_slots()) {
-      arena_.move_to(*at);
-      return plan::build_prefill_resident_slots(*manifest_, residents_, 0, slots, soft_ceil_, hard_ceil_);
+    if (auto beside = plan::prefill_beside_slots(*manifest_, residents_, taken_, packable_, floor_, hard_ceil_)) {
+      arena_.move_to(beside->arena_offset);
+      return std::move(beside->pool);
     }
     if (ask_.key.prefill_arena_floor > floor_ && ask_.key.prefill_arena_floor <= hard_ceil_ - packable_bytes_) {
       // Start the weights above the solved arena on every pass that can afford it. A shorter pass then keeps
@@ -256,16 +256,6 @@ class PlanAllocator::Compiler {
     }
     if (slots && hard_ceil_ > soft_ceil_) soft_ceil_ = std::clamp(stationary_end(), soft_ceil_, hard_ceil_);
     return plan::build_prefill_resident_slots(*manifest_, residents_, floor_, slots, soft_ceil_, hard_ceil_);
-  }
-
-  // Where the arena goes so that nothing moves: every weight the pass keeps has its decode slot and the slots leave the
-  // arena a range, so the pass reads them there and the decode after it finds them.  The slots of weights only the
-  // decode reads (a drafter's) are taken too, though this manifest lacks them.
-  std::optional<uint64_t> arena_beside_slots() const {
-    size_t without_slot = size_t(std::count(packable_.begin(), packable_.end(), uint8_t(1)));
-    for (const plan::PoolSlotLayout& s : slots_.slots) without_slot -= packable_[size_t(s.object_id)];
-    if (without_slot != 0) return std::nullopt;
-    return plan::prefill_arena_offset(taken_, packable_, floor_, hard_ceil_);
   }
 
   // The pool's end with every decode slot above the arena that stays left where it is.  When displaced decode slots

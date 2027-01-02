@@ -644,6 +644,29 @@ void prefill_keeps_prefix_past_hard_ceiling() {
   check(stayed >= 100 * 11 * u, "it keeps the 100 groups above floor that fit in place instead of moving every slot");
 }
 
+void prefill_adds_residents_beside_the_arena() {
+  constexpr uint64_t u = kMiB;
+  ResourceManifest m;
+  for (int l = 0; l < 5; ++l)
+    add(m, "L" + std::to_string(l), ObjectKind::dense_weights, OwnerKind::layer, l, u);
+  PoolLayout dec;
+  dec.slots = {{4, 0, u, false}, {2, 2 * u, u, false}};
+  dec.end_bytes = 3 * u;
+  PoolLayoutRequest req;
+  req.objects = all_ids(m);
+  const std::vector<uint8_t> kept{0, 0, 1, 0, 1};
+  const auto place = [&](uint64_t limit) { return plan::prefill_beside_slots(m, req, dec, kept, u / 4, limit); };
+  const auto at = place(5 * u + u / 4);
+  check(at && at->arena_offset == 5 * u && at->pool.slots.size() == 5 && validate_pool_layout(m, at->pool).empty() &&
+            at->pool.slots[0].object_id == 4 && at->pool.slots[2].object_id == 2,
+        "one new layer fits a hole and two fit above the old layers without displacing either one");
+  check(!place(5 * u + u / 4 - 1), "an arena cannot overlap a newly placed layer even by one byte");
+  dec.slots.push_back({-1, 5 * u, u, false});
+  dec.end_bytes = 6 * u;
+  const auto extra = place(6 * u + u / 4);
+  check(extra && extra->arena_offset == 6 * u, "a weight only the decode reads still occupies its slot");
+}
+
 // A prefill arena from offset 0 reaches the drafter and the head at the bottom of the decode pool.  The slots it
 // reaches move into what the kept slots past it leave free: the layers the prefill gives up from the bottom of the
 // layer zone (the highest first).  prefill_arena_keeps_slots says whether they fit there, as the prefill layout then
@@ -884,6 +907,7 @@ int main() {
   reverse_layer_order();
   fragment_room();
   prefill_keeps_prefix_past_hard_ceiling();
+  prefill_adds_residents_beside_the_arena();
   prefill_arena_reaches_the_head();
   prefill_arena_takes_a_free_range();
   prefill_places_a_layer_the_decode_layout_lacks();
