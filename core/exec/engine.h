@@ -695,6 +695,7 @@ class Engine {
   plan::PrefillBudgets decode_budget(plan::PrefillBudgets b, const plan::WorkBatch& work, uint64_t session_id,
                                     SolveBudgetScope* scope) const;
   // A prompt can shrink the budget. At its return to decode, recheck room only if the prompt saw growth.
+  double until_device_poll_ms() const;
   bool read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* prompt,
                           const plan::DecodeHome* recovery = nullptr);
   bool read_load_room(LoadRoom* out, std::string* err) const;

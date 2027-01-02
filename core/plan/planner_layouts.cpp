@@ -308,16 +308,19 @@ const std::vector<DenseCpuFit>& cpu_fits(const LayoutRounds& rounds) {
 }
 }  // namespace
 
-bool UnifiedPlanner::recovery_can_pay(const DecodeHomeChoice& choice) const {
-  // Reuse the weighing just made. Even an infinitely fast layout can only save the time
-  // left after the parser shows the first output. A lone layout may have no price here.
-  if (!choice.drafters || !(choice.drafters->priced > 0.0)) return true;
+bool UnifiedPlanner::recovery_can_pay(const DecodeHomeChoice& choice, double until_poll_ms) const {
+  // Even free rounds can only save time between showing the first output and the next
+  // poll or the end of this reply, whichever comes first. A lone layout may have no price.
+  if (!choice.drafters || !(choice.drafters->priced > 0.0)) return until_poll_ms > recovery_floor_ms();
   const auto& w = choice.weighing;
-  return (w.ahead - w.who.unshown_tokens) / choice.drafters->priced > 2 * kLayoutGraphRecaptureMs + decode_solve_ms_;
+  const double rate = choice.drafters->priced;
+  return std::min(until_poll_ms, w.ahead / rate) - w.who.unshown_tokens / rate > recovery_floor_ms();
 }
 
 DecodeRecovery UnifiedPlanner::price_decode_recovery(PlanRequest here, PrefillBudgets room, int tokens,
-                                                     const LayoutRounds& rounds, const std::vector<int>& cache_layers) {
+                                                     double until_poll_ms, const LayoutRounds& rounds,
+                                                     const std::vector<int>& cache_layers) {
+  if (until_poll_ms <= recovery_floor_ms()) return {};
   const double ahead = tokens_ahead(reply_estimates(), tokens);
   if (!(ahead > 0.0)) return {};
   const auto in = decode_round();
@@ -339,7 +342,10 @@ DecodeRecovery UnifiedPlanner::price_decode_recovery(PlanRequest here, PrefillBu
   };
   const double current = rate(from), next = rate(to);
   if (!(current > 0.0 && next > current)) return {};
-  return {.saved_ms = ahead * (1.0 / current - 1.0 / next),
+  // At the poll the old placement can recover too. Only price the tokens it would have
+  // decoded by then, even when the new placement could finish the reply sooner.
+  const double before_poll = std::min(ahead, until_poll_ms * current);
+  return {.saved_ms = before_poll * (1.0 / current - 1.0 / next),
           .move_ms = layout_round_trip_ms(from, to, *rounds.speeds, cpu_fits(rounds)) + decode_solve_ms_};
 }
 

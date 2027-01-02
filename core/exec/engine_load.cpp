@@ -1295,11 +1295,14 @@ bool Engine::take_load_room(const LoadRoom& load, std::string* err) {
   return true;
 }
 
+double Engine::until_device_poll_ms() const {
+  return follow_at_ms_.load(std::memory_order_relaxed) - os::now_ms();
+}
+
 bool Engine::follow_device_memory() {
-  const auto due = [&] { return os::now_ms() >= follow_at_ms_.load(std::memory_order_relaxed); };
-  if (due()) {
+  if (until_device_poll_ms() <= 0.0) {
     std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
-    if (due()) take_device_memory();  // no other session has while this one waited
+    if (until_device_poll_ms() <= 0.0) take_device_memory();  // no other session has while this one waited
   }
   return device_budget_moved();
 }
@@ -1352,7 +1355,8 @@ bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* pro
       const auto room = decode_budget(budget, here.work, here.work.session_id, nullptr);
       const int left = int(std::min<int64_t>(recovery->budget, here.work.max_ctx - here.work.pos_begin + 1));
       const auto price = unified_planner_.price_decode_recovery(
-          std::move(here), room, left, layout_rounds(), plan_allocator_.expert_cache_live_layers());
+          std::move(here), room, left, until_device_poll_ms(), layout_rounds(),
+          plan_allocator_.expert_cache_live_layers());
       if (opt_.verbose)
         log::info("flyx: decode recovery: %.2f ms saved against %.2f ms to move%s", price.saved_ms, price.move_ms,
                   price.pays() ? ": moving" : "");

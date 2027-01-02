@@ -189,7 +189,7 @@ plan::MoveTiming Engine::weigh_decode_layouts(plan::DecodeHome home) {
   if (c.taken) bump_decode_state_epoch();
   if (c.install) install_round_prices(*c.install);
   if (recover && !home.first_output_shown && c.timing() == plan::MoveTiming::stay &&
-      unified_planner_.recovery_can_pay(c))
+      unified_planner_.recovery_can_pay(c, until_device_poll_ms()))
     return plan::MoveTiming::once_shown;
   return c.timing();
 }

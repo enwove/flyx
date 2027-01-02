@@ -4541,24 +4541,32 @@ void test_sessions_weighing_with_drafter() {
     changed.take_decode_layouts(first, rounds, kSolveMs);
     auto room = base.state.budgets;
     room.device_bytes = 8 * kGiB;
-    const auto pays = [&](int tokens) {
-      return changed.price_decode_recovery(base, room, tokens, rounds, cache_layers).pays();
+    const double floor_ms = 2 * kLayoutGraphRecaptureMs + kSolveMs;
+    const auto price = [&](int tokens, double until_poll_ms = HUGE_VAL) {
+      return changed.price_decode_recovery(base, room, tokens, until_poll_ms, rounds, cache_layers);
     };
     DecodeHomeChoice choice;
-    check(changed.recovery_can_pay(choice), "a missing price leaves the full recovery quote available");
+    check(changed.recovery_can_pay(choice, HUGE_VAL), "a missing price leaves the full recovery quote available");
+    check(!changed.recovery_can_pay(choice, floor_ms), "an imminent poll precludes recovery even without a price");
     choice.drafters.emplace().priced = 1.0;
-    choice.weighing.ahead = 2 * kLayoutGraphRecaptureMs + kSolveMs + 1;
-    check(changed.recovery_can_pay(choice), "a reply can save more than the fixed cost of recovery");
+    choice.weighing.ahead = floor_ms + 2;
     choice.weighing.who.unshown_tokens = 1;
-    check(!changed.recovery_can_pay(choice), "no drain when even free remaining rounds cannot repay the move");
-    check(!pays(4096), "a token limit alone promises no decode work");
+    check(changed.recovery_can_pay(choice, HUGE_VAL), "the visible reply can cover the fixed cost of recovery");
+    check(!changed.recovery_can_pay(choice, floor_ms + 1), "the wait for first output eats into the lead on the poll");
+    choice.weighing.ahead -= 1;
+    check(!changed.recovery_can_pay(choice, HUGE_VAL), "no drain when even free remaining rounds cannot repay the move");
+    check(!price(4096).pays(), "a token limit alone promises no decode work");
     changed.generation_decoded(4096, 1024);
-    check(!pays(1), "a short reply cannot pay for moving weights both ways");
-    check(pays(4096), "a long reply can pay for returning to the larger layout before the poll");
+    check(!price(1).pays(), "a short reply cannot pay for moving weights both ways");
+    const auto full = price(4096), limited = price(4096, floor_ms + 1);
+    check(full.pays(), "a long reply can pay for returning to the larger layout before the poll");
+    check(limited.saved_ms > 0 && limited.saved_ms < full.saved_ms && limited.move_ms == full.move_ms && !limited.pays(),
+          "only the work done before the next poll counts toward the same round trip");
+    check(price(4096, 0).move_ms == 0, "no speculative solve at the poll deadline");
     check(changed.entered_layout() == int(in) && changed.prepared_layouts()[in].device_need == first[in].device_need,
           "pricing a return does not install it");
     room = base.state.budgets;
-    check(!pays(4096), "room that buys no placement change pays nothing");
+    check(!price(4096).pays(), "room that buys no placement change pays nothing");
   }
 
   // Another program gave memory back. A lone layout still fits, borrows nothing and has not run a round yet.

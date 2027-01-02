@@ -298,6 +298,7 @@ int main(int argc, char** argv) {
     static uint64_t s_drop_vram = 0;
     static uint64_t session_pin = 0, session_target = 0;
     static int memory_reads = 0;
+    static double clock_ms = 0.0;
     static auto demand_for = [](const flyx_seq_layout* layout) -> uint64_t {
       if (!layout || layout->max_ctx <= 0) return 0;
       const int64_t eff = layout->demand_end > 0
@@ -314,6 +315,7 @@ int main(int argc, char** argv) {
 
     probe.memory = [](flyx_bmodel*, flyx_memory_info* out) {
       ++memory_reads;
+      clock_ms += 1.0;
       *out = {};
       out->total = kTotalVram;
       out->free = s_free_vram;
@@ -408,6 +410,8 @@ int main(int argc, char** argv) {
       check(ok, "load at half the context: " + err);
       if (ok) {
         Engine::KvForecast fc{};
+        // A 1 ms memory reading leaves a deterministic window before the next poll.
+        os::ScopedNowMsForTest clock([] { return clock_ms; });
         // The first poll is due immediately after load. A preview must leave it for the first reply.
         s_free_vram -= 512 * kMiB;
         exec::PrefillPreview initial_preview;
@@ -488,7 +492,10 @@ int main(int argc, char** argv) {
               "recheck once but keep the bound state when the weights already fit");
         return_to_decode(true);
         check(memory_reads == 2, "no repeated reading without another growth observation");
-        check(follows(*e) && ceiling() == before, "a later poll restores the old ceiling");
+        check(loop.prepare_step(prompt).ok, "the prompt sees the room again");
+        clock_ms += 1000;
+        check(return_to_decode(false) == plan::MoveTiming::stay, "no drain for a recovery the poll can already make");
+        check(e->follow_device_memory() && ceiling() == before, "the due poll restores the old ceiling");
         e->decode_home_solved();
         s_free_vram += 512 * kMiB;
         check(loop.prepare_step(prompt).ok, "another prompt sees room");
