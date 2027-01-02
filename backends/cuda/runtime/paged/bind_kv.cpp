@@ -575,28 +575,47 @@ size_t PagedRuntime::ensure_direct_span(int tid, size_t offset, size_t bytes, cu
                               "direct span");
 }
 
-void PagedRuntime::release_direct_kv_holds() {
+void PagedRuntime::use_direct_holds(int tid, const flyx_seq* s) {
+  std::vector<const flyx_seq*>& users = direct_users_[tid];
+  if (std::find(users.begin(), users.end(), s) == users.end()) users.push_back(s);
+}
+
+bool PagedRuntime::uses_direct_holds(const flyx_seq* s) const {
+  return std::any_of(direct_users_.begin(), direct_users_.end(), [&](const auto& object) {
+    return std::find(object.second.begin(), object.second.end(), s) != object.second.end();
+  });
+}
+
+template <class Gone>
+void PagedRuntime::release_direct_holds(Gone&& gone) {
   note_backing_change();
-  if (direct_holds_.empty()) {
-    direct_held_end_.clear();
-    direct_span_held_end_.clear();
-    direct_seq_ = nullptr;
-    return;
-  }
-  executor_.drain();
+  const auto held = [&](const StepPiece& piece) { return gone(piece.object); };
+  if (std::any_of(direct_holds_.begin(), direct_holds_.end(), held)) executor_.drain();
   for (auto it = direct_holds_.rbegin(); it != direct_holds_.rend(); ++it) {
+    if (!held(*it)) continue;
     try {
       table_.release_device_range(it->object, it->offset, it->bytes, nullptr);
     } catch (...) {
     }
   }
-  direct_holds_.clear();
-  direct_held_end_.clear();
-  direct_span_held_end_.clear();
-  direct_seq_ = nullptr;
+  std::erase_if(direct_holds_, held);
+  std::erase_if(direct_held_end_, [&](const auto& range) { return gone(range.first); });
+  std::erase_if(direct_span_held_end_, [&](const auto& span) { return gone(span.first.first); });
+  std::erase_if(direct_users_, [&](const auto& object) { return gone(object.first); });
   // Again after the unmaps: seq_free's drain runs this without residency_mu, so a launch's check between the first
   // advance and the unmaps must not stay current.
   note_backing_change();
+}
+
+void PagedRuntime::release_direct_kv_holds() {
+  release_direct_holds([](int) { return true; });
+}
+
+void PagedRuntime::leave_direct_holds(const flyx_seq* s) {
+  std::unordered_set<int> unused;
+  for (auto& [tid, users] : direct_users_)
+    if (std::erase(users, s) > 0 && users.empty()) unused.insert(tid);
+  if (!unused.empty()) release_direct_holds([&](int tid) { return unused.count(tid) > 0; });
 }
 
 namespace {
@@ -1031,6 +1050,7 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
       if (tid < 0) continue;
       kv_plane_spans(plane.layers, plane.layer_bytes, size_t(positions), plane.row, 0, 0, spans);
       if (spans.empty()) continue;
+      rt.use_direct_holds(tid, s);
       for (const auto& [at, bytes] : spans) rt.ensure_direct_span(tid, off + at, bytes, stream, /*zero=*/false);
       any = true;
     }
@@ -1043,11 +1063,11 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
     const size_t win_bytes = shortconv_window_bytes(sc);
     const bool already_backed = table.device_range_resident_or_bound(tid, off, win_bytes);
     if (zero_sconv) rt.objects().clear_host_valid_range(tid, off, win_bytes);
+    rt.use_direct_holds(tid, s);
     rt.ensure_direct_range(tid, off + win_bytes, stream, /*zero=*/!already_backed);
     if (zero_sconv && already_backed && stream) CK(cudaMemsetAsync(sc.win, 0, win_bytes, stream));
     any = true;
   }
-  if (any) rt.set_direct_seq(s);
   return any;
 }
 
