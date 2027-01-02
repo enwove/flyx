@@ -499,8 +499,8 @@ int blocks_gate_up(const MoeGateUp& p, const MoeScratch* sc, const Launch& L) {
   const MoeBlockOps& ops = block_ops(p.W, "moe_gate_up");
   const ExpertMat& W = p.W;
   const int pass_rows = L.pass_rows ? L.pass_rows : p.rows;
-  const bool separate = p.W_up.n_experts > 0, tiles = tiles_fit(sc, W, p.top_k);
-  if (p.fuse_act && !p.out_q8 && !separate && W.N != 2 * p.I)
+  const bool tiles = tiles_fit(sc, W, p.top_k);
+  if (p.fuse_act && !p.out_q8 && !p.up() && W.N != 2 * p.I)
     throw std::logic_error("moe_gate_up: a gateless expert's activation fused in the GEMM of blocks that writes it in "
                            "8 bits alone");
   const int chunk = moe_packed_chunk(tiles ? sc : nullptr, L, p.rows, pass_rows, W.n_experts, p.top_k, size_t(p.K),
@@ -521,8 +521,6 @@ int blocks_gate_up(const MoeGateUp& p, const MoeScratch* sc, const Launch& L) {
     run.dp4a = moe_dp4a_cfg(opts(L), W.blk.dtype, c.rows, c.fuse_act);
     if (q8 && tiles && !ops.rounds_only)
       run.mma = moe_mma_rows(L, pass_rows, c.rows, c.rows * c.top_k, W.n_experts, ops, c.K);
-    // (the prompt kernel and the dp4a one read a gate and an up of two matrices, the 16-row tensor-core ones do not)
-    if (separate && run.mma != kMoeMmqRows) run.mma = 0;
     int bm = 0;
     if (tiles && (c.rows > 1 || run.mma)) {
       bm = run.mma ? run.mma : 4;
@@ -734,24 +732,6 @@ bool moe_grouped_mxfp4_takes(const ExpertMat& W_meta, int rows, int top_k, int K
   if (W_meta.blk.bf16) return sc->bf16_a != nullptr;
   return prompt_pass(L, rows) && W_meta.blk.q8 && moe_mxfp4_q8_passes(L, sc) && sc->q8_a && sc->q8_d && !sc->down16 &&
          (K % 32 == 0);
-}
-
-bool moe_separate_mmq_takes(const ExpertMat& gate, const ExpertMat& up, int rows, int top_k, int K,
-                            const MoeScratch* sc, const Launch& L) {
-  if (rows <= 0 || !gate.packed() || !up.packed() || !gate.blk.q8 || !up.blk.q8) return false;
-  if (gate.blk.dtype != up.blk.dtype || gate.blk.dtype == FLYX_DT_GGML_MXFP4) return false;
-  if (gate.blk.mxfp8 || gate.blk.mxfp8_q8 || gate.blk.bf16 || up.blk.mxfp8 || up.blk.mxfp8_q8 || up.blk.bf16)
-    return false;
-  if (gate.N != up.N || gate.n_experts != up.n_experts) return false;
-  blocks_init();
-  const MoeBlockOps* ops = moe_block_ops(gate.blk.dtype);
-  if (!ops || !ops->mmq || ops->rounds_only) return false;
-  if (!tiles_fit(sc, gate, top_k) || !sc->q8_a) return false;
-  const int pass_rows = L.pass_rows ? L.pass_rows : rows;
-  const int chunk = moe_packed_chunk(sc, L, rows, pass_rows, gate.n_experts, top_k, size_t(K), true);
-  const int rc = std::min(chunk, rows);
-  if (sc->q8_capacity() < size_t(rc) * size_t(K)) return false;
-  return moe_mma_rows(L, pass_rows, rc, rc * top_k, gate.n_experts, *ops, K) == kMoeMmqRows;
 }
 
 }  // namespace flyx::cuda

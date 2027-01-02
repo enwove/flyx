@@ -52,10 +52,6 @@ bool moe_grouped_mxfp4_takes(const ExpertMat& W_meta, int rows, int top_k, int K
 // among their kernels; the gated activations' MXFP4 layers, gpt-oss's, keep their own paths, moe_grouped_mxfp4_takes).
 bool moe_grouped_blocks_takes(const ExpertMat& W_meta, int rows, int top_k, const MoeScratch* sc, bool mxfp4 = false);
 
-// Whether a gate and an up of two matrices of one block type take the fused 64-row prompt kernel (MoeGateUp::W_up).
-bool moe_separate_mmq_takes(const ExpertMat& gate, const ExpertMat& up, int rows, int top_k, int K,
-                            const MoeScratch* sc, const Launch& L);
-
 // Which of them multiplies a projection of the layer.  biased: the layer's experts have biases, which the dp4a, MXFP4
 // and bf16 kernels alone take.  mxfp4: MXFP4 blocks as the block kernels' (moe_grouped_blocks_takes: gateless
 // experts'), whose passes a gather and a shared expert's sum take, on moe_mxfp4_q8_pass too.  bf16: rows of bf16, which
