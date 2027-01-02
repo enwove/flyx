@@ -695,7 +695,7 @@ bool StepExecutor::host_range_valid_or_pending_wb(int object, size_t offset, siz
   if (rec.host_range_valid(offset, bytes)) return true;
   if (!rec.host_ptr()) return false;
   if (offset > rec.va_bytes || bytes > rec.va_bytes - offset) return false;
-  if (rec.host_span_ptr && offset + bytes > rec.host_span.bytes) return false;
+  if (rec.is_host_span_backed() && offset + bytes > rec.host_span.bytes) return false;
   if (evict_bridge_ && evict_bridge_->has_pending_eviction_for_object(object)) {
     const size_t lim = rec.logical_bytes > 0 ? rec.logical_bytes : rec.va_bytes;
     if (offset <= lim && bytes <= lim - offset) return true;
@@ -772,7 +772,7 @@ bool StepExecutor::dirty_covered_by_pending(int object, size_t offset, size_t by
 
 void StepExecutor::issue_allocate(const std::vector<StepPiece>& pieces) {
   if (pieces.empty()) return;
-  const size_t arena_mapped = table_.stream_arena_mapped_bytes();
+  const size_t arena_mapped = table_.arena().mapped_bytes();
   // Phase 1: validate all pieces.
   for (const auto& p : pieces) {
     if (p.object < 0) throw std::invalid_argument("paged StepExecutor::allocate: negative object id");
@@ -1013,7 +1013,7 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
 
 void StepExecutor::bind_workspace(const StepEntry& step) {
   const int ws_id = lists_->workspace_object;
-  const size_t arena_mapped = table_.stream_arena_mapped_bytes();
+  const size_t arena_mapped = table_.arena().mapped_bytes();
   if (step.workspace_arena_offset > arena_mapped ||
       step.workspace_bytes > arena_mapped - step.workspace_arena_offset) {
     throw std::out_of_range("paged StepExecutor::begin_step: workspace arena range [" +
@@ -1021,7 +1021,7 @@ void StepExecutor::bind_workspace(const StepEntry& step) {
                             std::to_string(step.workspace_arena_offset + step.workspace_bytes) +
                             ") exceeds mapped streaming arena (" + std::to_string(arena_mapped) + " B)");
   }
-  if (table_.get(ws_id).mapped_bytes > 0) {
+  if (table_.get(ws_id).mapped_bytes() > 0) {
     if (compute_stream_) CK(cudaStreamSynchronize(compute_stream_));
     table_.unmap_device(ws_id, &stats_.vmm);
   }

@@ -127,7 +127,7 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
 }
 
 void StepExecutor::Pull::check() const {
-  const size_t arena = table_.stream_arena_mapped_bytes();
+  const size_t arena = table_.arena().mapped_bytes();
   for (const StepPiece& p : pieces_) {
     if (p.object < 0) throw std::invalid_argument("paged StepExecutor::issue_pull: negative object id");
     const ObjectRecord& rec = table_.get(p.object);
@@ -200,7 +200,7 @@ StepExecutor::Pull::Source StepExecutor::Pull::source_of(const StepPiece& p) {
   const ObjectRecord& rec = table_.get(p.object);
   if (!rec.has_host_backing()) {
     if (const HighZoneSource* zone = ex_.find_high_zone_source(p.object))
-      return {&p, table_.stream_arena_ptr() + zone->offset + p.offset, From::device};
+      return {&p, table_.arena().ptr() + zone->offset + p.offset, From::device};
   }
   const uint8_t* staged = take_staged(p);
   if (!staged && stage_through(p)) staged = take_staged(p);
@@ -366,7 +366,7 @@ StepExecutor::Pull::Run StepExecutor::Pull::run_at(size_t i) const {
 }
 
 void StepExecutor::Pull::copy_run(const Source& first, const Run& run) {
-  uint8_t* const to = table_.stream_arena_ptr() + first.piece->arena_offset;
+  uint8_t* const to = table_.arena().ptr() + first.piece->arena_offset;
   const bool device = first.from == From::device;
   if (first.from == From::pageable) {
     copy_h2d_host_aware(*ex_.transfer_engine_, to, first.at, HostTier::pageable, run.bytes, ex_.copy_stream_);
