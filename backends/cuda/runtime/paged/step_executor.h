@@ -7,10 +7,11 @@
 
 #include "backends/cuda/runtime/paged/cuda_handles.h"
 #include "backends/cuda/runtime/paged/cuda_transfer_backend.h"
-#include "backends/cuda/runtime/paged/evict_bridge.h"
+#include "backends/cuda/runtime/paged/evictions.h"
 #include "backends/cuda/runtime/paged/host_transfer_engine.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 #include "backends/cuda/runtime/paged/pass_ranges.h"
+#include "backends/cuda/runtime/paged/pool_contents.h"
 #include "backends/cuda/runtime/paged/stage_ring.h"
 #include "backends/cuda/runtime/paged/step_copies.h"
 #include "backends/cuda/runtime/paged/step_fences.h"
@@ -58,9 +59,9 @@ class StepExecutor {
   // once the copies of it are over.
   void end_step(size_t step_index);
 
-  // Finishes the pass: waits for its streams, and settles its copies and times.  With `return_to_decode`, pieces
-  // pulled to their place in the decode pool (FLYX_RES_PIECE_PROMOTE) stay there.  Throws std::logic_error, the pass
-  // over, where its lists forgot to release a range or to pull a staged piece.
+  // Finishes the pass: waits for its streams, and settles its copies and times.  With `return_to_decode`, what may
+  // stay where the pass put it is kept for the decode plan (take_promoted, take_return_sources).  Throws
+  // std::logic_error, the pass over, where its lists forgot to release a range or to pull a staged piece.
   void finish_pass(bool return_to_decode = false);
 
   // Ends the pass from any state.
@@ -78,8 +79,10 @@ class StepExecutor {
 
   // Objects pulled whole into the arena that are still intact after the last step: the next switch may move them from
   // there.  A tail preload may overwrite one after that step, even if it is cancelled before it publishes.
-  std::vector<PromotedArenaSlot> take_return_sources() { return std::exchange(return_sources_, {}); }
+  std::vector<PoolSlot> take_return_sources() { return std::exchange(return_sources_, {}); }
   void tail_writes(size_t offset, size_t bytes);
+  // Objects the pass pulled whole into their slots of the decode pool (FLYX_RES_PIECE_PROMOTE).
+  std::vector<PoolSlot> take_promoted() { return std::exchange(promoted_, {}); }
 
   // Objects whose only copy lies in device memory above the pass's arena: pulls copy them from there.
   struct HighZoneSource {
@@ -114,9 +117,10 @@ class StepExecutor {
   }
   cudaStream_t copy_stream() const { return copy_stream_; }
 
-  void set_evict_fence_bridge(EvictFenceBridge* bridge) noexcept {
-    evict_bridge_ = bridge;
-    stage_.set_evict_bridge(bridge);
+  // What may still leave the pool, or be on its way to host memory, beside the passes; none by itself.
+  void set_evictions(Evictions* evictions) {
+    evictions_ = evictions;
+    stage_.set_evictions(evictions);
   }
 
  private:
@@ -146,7 +150,7 @@ class StepExecutor {
   HostTransferEngine& transfer_engine_;
   std::unique_ptr<TransferLanes> owned_lanes_;
   TransferLanes* lanes_ = nullptr;
-  EvictFenceBridge* evict_bridge_ = nullptr;
+  Evictions* evictions_ = nullptr;
   cudaStream_t copy_stream_ = nullptr;  // lanes_'s critical stream
 
   StepExecStats stats_;
@@ -166,8 +170,8 @@ class StepExecutor {
   std::vector<StepFences> fences_;
   std::vector<CudaEvent> compute_done_;  // by step, where its fences record it
   std::function<void(std::vector<StepFences>&)> fence_fault_;
-  std::vector<PromotedArenaSlot> promoted_;
-  std::vector<PromotedArenaSlot> return_sources_;  // never treated as resident, or as an object's only copy
+  std::vector<PoolSlot> promoted_;
+  std::vector<PoolSlot> return_sources_;  // never treated as resident, or as an object's only copy
   std::unordered_map<int, HighZoneSource> high_zone_sources_;
 };
 

@@ -58,7 +58,7 @@ void require_host_copy(const ObjectRecord& rec, const char* what) {
 }
 
 void move_host(WeightPublish& pub, int tid, HostTier to) {
-  pub.rt.wait_evict_for_object(tid, nullptr, /*host_cpu_read=*/true);
+  pub.rt.evictions().before_cpu_read(tid);
   pub.tbl.retier_host_backing(tid, to);
 }
 

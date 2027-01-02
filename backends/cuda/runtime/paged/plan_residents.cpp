@@ -12,7 +12,6 @@ namespace flyx::cuda::paged {
 
 namespace {
 
-using PoolSlot = PagedRuntime::PoolSlot;
 
 class ResidentReader {
  public:

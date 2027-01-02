@@ -298,7 +298,7 @@ PagedPassScope::~PagedPassScope() {
         m_->paged->executor().abort_pass();
       } else {
         try {
-          m_->paged->executor().finish_pass(return_to_decode_);
+          m_->paged->finish_pass(return_to_decode_);
         } catch (const std::exception& e) {
           // finish_pass refuses loudly when the lists left acquisitions unreleased (M-2); a scope-guard
           // destructor cannot propagate that, so surface it on stderr before aborting the remnants.

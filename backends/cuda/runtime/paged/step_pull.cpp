@@ -127,7 +127,7 @@ bool StepExecutor::Pull::host_copy_holds(const ObjectRecord& rec, const StepPiec
   if (rec.host_range_valid(p.offset, p.bytes)) return true;
   if (!rec.host_ptr()) return false;
   if (rec.is_host_span_backed() && p.offset + p.bytes > rec.host_span.bytes) return false;
-  if (ex_.evict_bridge_ && ex_.evict_bridge_->has_pending_eviction_for_object(p.object)) {
+  if (ex_.evictions_ && ex_.evictions_->leaving(p.object)) {
     const size_t bytes = rec.logical_bytes > 0 ? rec.logical_bytes : rec.va_bytes;
     if (p.offset <= bytes && p.bytes <= bytes - p.offset) return true;
   }
@@ -187,13 +187,11 @@ void StepExecutor::Pull::queue_copies() {
 
 // The copy stream follows the evictions that still read the arena's slots or write the host copies.
 void StepExecutor::Pull::wait_evictions() {
-  EvictFenceBridge* const bridge = ex_.evict_bridge_;
-  if (!bridge) return;
+  if (!ex_.evictions_) return;
   for (const Source& s : sources_) {
     const StepPiece& p = *s.piece;
-    bridge->wait_evict_fences_for_range(ex_.copy_stream_, p.arena_offset, p.arena_offset + p.bytes);
-    if (s.from == From::pinned || s.from == From::pageable)
-      bridge->wait_evict_for_object(p.object, ex_.copy_stream_, /*host_cpu_read=*/false);
+    ex_.evictions_->before_write(ex_.copy_stream_, p.arena_offset, p.arena_offset + p.bytes);
+    if (s.from == From::pinned || s.from == From::pageable) ex_.evictions_->before_read(ex_.copy_stream_, p.object);
   }
 }
 

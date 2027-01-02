@@ -41,7 +41,7 @@ std::string collect_entries(const ResourceManifest& m, const PoolLayoutRequest& 
     if (seen[size_t(id)]++) return "object id " + std::to_string(id) + " is requested twice";
     const ResourceObject& o = m.objects[size_t(id)];
     if (o.id != id) return "manifest object " + std::to_string(id) + " carries id " + std::to_string(o.id);
-    if (pool_layout_fixed_kind(o.kind) || (!req.fixed_va.empty() && req.fixed_va[size_t(id)] != 0)) {
+    if (is_kv_or_state_kind(o.kind) || (!req.fixed_va.empty() && req.fixed_va[size_t(id)] != 0)) {
       fixed_objects->push_back(id);
       continue;
     }
