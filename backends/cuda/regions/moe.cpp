@@ -1193,11 +1193,12 @@ bool MoeRun::stage_x_both() {
   const ExpertMat &gate = f.gate_up, &up = f.up;
   const Scratch* sc = L.scratch;
   const int I_sh = f.shared_inter, gu_n = gateless ? I_sh : 2 * I_sh;
+  const I8Rows sh_i8 = lin_i8_rows(f.shared_gu, H, R, L);
   if (!fused || ps.round || L.round_rows || R <= FLYX_MAX_ROWS || x_in.rows || !f.separate_gate_up || gateless ||
       slice_rows() < R || biased || !act16_pass(R) || s->m->opt.moe_a4_gu_terms != 1 || gate.N != I ||
       up.N != I || !moe_grouped_nvfp4_takes(gate, R, K, H, msc, L) || !moe_grouped_nvfp4_takes(up, R, K, H, msc, L) ||
-      !moe_nvfp4_gu_planes_whole(L, R, gate.n_experts, K, H, msc, 1) || !lin_i8_row_f32_takes(f.shared_gu, H, R, L) ||
-      !sc || !sc->q8 || !sc->row_scale || (reinterpret_cast<uintptr_t>(moe_in) & 15u))
+      !moe_nvfp4_gu_planes_whole(L, R, gate.n_experts, K, H, msc, 1) || !sh_i8 || sh_i8.blocks ||
+      (reinterpret_cast<uintptr_t>(moe_in) & 15u))
     return false;
   const auto apart = [](const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
     const uintptr_t pa = reinterpret_cast<uintptr_t>(a), pb = reinterpret_cast<uintptr_t>(b);
@@ -1275,13 +1276,13 @@ void MoeRun::gate_and_up(const Slice& x, Activations& a) {
 // The attention right after the layer where it takes its norm of the rows the experts' sum leaves, in 8 bits, from the
 // layer (moe_weighted_sum_norm for a pass: in the sum's launch).  Not in a layer-major pass's sub-pass, after which the
 // next node runs every other sub-pass first, nor where gemm takes that attention's float32 rows to per-row INT8
-// (lin_i8_row_f32_takes: 8-bit rows would reach it quantized twice).
+// (lin_i8_rows: 8-bit rows would reach it quantized twice).
 const AttnBlock* MoeRun::norm_after_sum(const Slice& x) const {
   const AttnBlock* na = ps.next_fused_attn;
   const bool layer_major = s->m->paged && s->m->paged->has_plan() && s->m->paged->executor().in_pass();
   return x.whole && fused && na && ps.res && !ps.round && ps.sub < 0 && R > FLYX_MAX_ROWS && !f.post_conv &&
                  !layer_major && down_out == rv.b.x && !f.body_only && !f.shared_inter && !na->body_only && !na->lora &&
-                 na->hidden == H && na->w_in.q8_inputs() && !residual16(ps) && !lin_i8_row_f32_takes(na->w_in, H, R, L)
+                 na->hidden == H && na->w_in.q8_inputs() && !residual16(ps) && !lin_i8_rows(na->w_in, H, R, L)
              ? na
              : nullptr;
 }
@@ -1407,9 +1408,9 @@ void MoeRun::latent_tail() {
   }
   // rmsnorm_split's staged rows as gemm stages them (norm_project): never for exact weights, which gemm_presplit does
   // not take, nor rows the staging's 8-bit groups or planes do not divide, nor where gemm takes the float32 rows to
-  // per-row INT8 (lin_i8_row_f32_takes: staged rows would reach that GEMM quantized twice, gemm_presplit's repack)
+  // per-row INT8 (lin_i8_rows: staged rows would reach that GEMM quantized twice, gemm_presplit's repack)
   const bool up_presplit = fused && !up.round.f32 && !up.round.b16 &&
-                           Lx % (up.packed() && up.q8_inputs() ? 32 : 64) == 0 && !lin_i8_row_f32_takes(up, Lx, R, L);
+                           Lx % (up.packed() && up.q8_inputs() ? 32 : 64) == 0 && !lin_i8_rows(up, Lx, R, L);
   if (up_presplit) {
     rmsnorm_split(rv.b.latent_out, Lx, f.latent_norm.w, f.latent_norm.offset, f.latent_norm.eps, R, Lx, L,
                   up.q8_inputs());

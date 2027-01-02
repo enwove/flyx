@@ -279,6 +279,9 @@ struct KernelOptions {
                                    // instead (sm_120a; by shape, at every width): 1, N and K from 2,048
                                    // (gemm_i8_row_takes) and a hyper-connection's of rank 256 (hc_layer); 2, every
                                    // layer the kernels take; 0, none
+  bool i8_block = true;            // GGML's k- and i-quants' prefill GEMMs on both operands in int8, a scale every 256
+                                   // values of K (sm_120a; gemm_i8_block_tma), else the block kernels, which keep the
+                                   // weights exact and take inputs of a scale every 32
 };
 // The launch's options (the defaults when it has none).
 const KernelOptions& opts(const Launch& L);

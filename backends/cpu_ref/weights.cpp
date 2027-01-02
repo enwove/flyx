@@ -101,6 +101,7 @@ class WeightReader {
     for (int i = 0; i < desc.n_blocks; ++i)
       if (!drafting[size_t(i)])
         for_each_target_stack(desc.blocks[i], [&](std::initializer_list<int> members) { note_stack(members); });
+    if (m->i8_block_passes) note_i8_blocks();
   }
 
   void read_all() {
@@ -163,6 +164,19 @@ class WeightReader {
       if (form == StackForm::dense || !kept(w)) holds_[w] = hold;
   }
 
+  // Option i8_block: the k- and i-quants whose prompt passes the CUDA backend's int8 GEMM takes, a stack whole or not.
+  void note_i8_blocks() {
+    for (int i = 0; i < desc_.n_weights; ++i)
+      if (const flyx_weight& w = desc_.weights[i]; is_matrix(i) && w.activations == FLYX_ACT_Q8 &&
+                                                   flyx_block_values(w.t->dtype) == 256 && w.t->shape[1] % 256 == 0)
+        i8_block_.insert(i);
+    for (int i = 0; i < desc_.n_blocks; ++i)
+      for_each_target_stack(desc_.blocks[i], [&](std::initializer_list<int> members) {
+        if (!std::all_of(members.begin(), members.end(), [&](int w) { return w < 0 || i8_block_.count(w); }))
+          for (const int w : members) i8_block_.erase(w);
+      });
+  }
+
   void read(int i) {
     const flyx_weight& w = desc_.weights[i];
     if (!w.t) throw std::runtime_error("weight " + std::to_string(i) + " has no tensor");
@@ -174,6 +188,9 @@ class WeightReader {
       m_.packed_lora.insert(i);
     } else if (is_float(dtype) || is_nvfp4(dtype) || flyx_block_values(dtype)) {
       keep(i, values_of(i, w));
+      if (i8_block_.count(i))
+        m_.i8_block[i] = own(i, ops::i8_block_weights(dtype, static_cast<const uint8_t*>(w.t->data),
+                                                      int(w.t->shape[0]), int(w.t->shape[1])));
     } else {
       m_.W[size_t(i)] = w.t;  // integers: read as they are
     }
@@ -212,21 +229,24 @@ class WeightReader {
   }
 
   // Weight i's tensor in the model: these values, in float64.
-  void keep(int i, Values values) {
+  void keep(int i, Values values) { m_.W[size_t(i)] = own(i, std::move(values)); }
+
+  // A tensor as weight i's, of these values.
+  const flyx_tensor_view* own(int i, Values values) {
     auto data = std::make_unique<Values>(std::move(values));
     auto view = std::make_unique<flyx_tensor_view>(*desc_.weights[i].t);
     view->dtype = FLYX_DT_F64;
     view->data = data->data();
     view->nbytes = data->size() * sizeof(double);
-    m_.W[size_t(i)] = view.get();
     m_.owned.push_back(std::move(data));
     m_.owned_views.push_back(std::move(view));
+    return m_.owned_views.back().get();
   }
 
   const flyx_model_desc& desc_;
   const flyx_open_options& options_;
   RefModel& m_;
-  std::unordered_set<int> lookup_tables_, kept_f32_;
+  std::unordered_set<int> lookup_tables_, kept_f32_, i8_block_;
   std::unordered_map<int, Hold> holds_;
 };
 

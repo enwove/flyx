@@ -31,13 +31,13 @@ void norm_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, co
   const int H = g.hidden, vd = g.v_width();
   const bool gdp_norm = gd.gate_first || gd.norm_per_head || ld_o != vd, q8 = g.w_out.q8_inputs();
   if (kZ16 && gdp_norm) throw std::logic_error("cuda: a gated delta product's norm on bf16 rows");
-  // Where gemm takes the gated norm's float32 rows to per-row INT8 (lin_i8_row_f32_takes), the fused path writes
+  // Where gemm takes the gated norm's float32 rows to per-row INT8 (lin_i8_rows), the fused path writes
   // them too: rows the norm staged in 8 bits would reach that GEMM quantized twice (gemm_presplit's per-row repack).
-  if (fused && !add16 && !x16 && lin_i8_row_f32_takes(g.w_out, vd, R, L)) {
+  if (const I8Rows out = lin_i8_rows(g.w_out, vd, R, L); fused && !add16 && !x16 && out) {
     if constexpr (kO16)  // straight to per-row INT8 in the scratch's q8 and row_scale, as gemm's i8_row_quant_f32 does
-      if (g.w_out.blk[0].rows == H && gdn_gated_norm_o16_row_i8_takes(gd, R, L)) {
+      if (!out.blocks && gdn_gated_norm_o16_row_i8_takes(gd, R, L)) {
         gdn_gated_norm_split_o16_row_i8(o, z, v.ld_proj, n.w, n.eps, R, gd, L);
-        return gemm_blocks_i8_row_staged(g.w_out.blk[0], vd, v.b.x, H, R, !g.body_only, L);
+        return gemm_i8_rows(g.w_out, vd, out, v.b.x, H, R, !g.body_only, L);
       }
     fused = false;
   }
@@ -115,10 +115,10 @@ struct Gdn {
   // rounded once (gemm_blocks_staged_q8_0_bf16) as the NVFP4 path holds them.  Fused, the kernel writes them so
   // (half the bytes, and half again for the convolution's and the gated norm's reads); fusion=0, and a fused pass
   // whose bf16 launch is refused, round the float32 rows in place (round_rows_bf16): the same bits either way.
-  // Not where fusion=0's gemm takes the norm's float32 rows to per-row INT8 (lin_i8_row_f32_takes): fused, the kernel
+  // Not where fusion=0's gemm takes the norm's float32 rows to per-row INT8 (lin_i8_rows): fused, the kernel
   // reads the norm's 8-bit rows.  A body_only block's rows are staged either way (blocks_stage).
   const bool q8_in16 =
-      wide && !x16 && gdn_q8_in16_takes(g, H, R, L) && (g.body_only || !lin_i8_row_f32_takes(g.w_in, H, R, L));
+      wide && !x16 && gdn_q8_in16_takes(g, H, R, L) && (g.body_only || !lin_i8_rows(g.w_in, H, R, L));
   // The pass's chunk boundary for checkpoint() (checkpoints.cpp): window and state there to the snapshot slot.
   const int snap_row = !ps.round && s->pass_snap >= 0 ? s->pass_snap - s->position : -1;
   const int snap_sel = snap_row >= 0 ? kSlotExplicit + s->snap_slot : -1;
@@ -159,7 +159,7 @@ struct Gdn {
     // more than 16 rows: staged by the HC MIX before, else here
     const bool staged_pass = g.w_in.q8_inputs() && staged_pass_q8(x_in, ps, fused, L);
     if (x_in.i8_row) {
-      gemm_blocks_i8_row_staged(g.w_in.blk[0], H, rv.b.proj, rv.ld_proj, R, false, L);
+      gemm_i8_rows(g.w_in, H, lin_i8_rows(g.w_in, H, R, L), rv.b.proj, rv.ld_proj, R, false, L);
       return false;
     }
     if (q8_in16) {

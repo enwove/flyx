@@ -29,15 +29,27 @@ struct I8RowRoom {
   uintptr_t lo = 0, hi = 0;
 };
 I8RowRoom i8_row_room(const Scratch& sc, bool past_q8_scale);
-// Whether gemm_blocks takes `rows` float32 rows of width K straight to per-row INT8 (i8_row_quant_f32) for W: the
-// weights gemm_blocks_i8_row_takes takes, past 16 rows, not a round's, where q8 holds K values a row of the scratch's
-// (Scratch::pass_rows) under the target-only scratch bounds.
-bool gemm_blocks_i8_row_f32_takes(const BlockMat& W, int K, int rows, const Launch& L);
-// That path's GEMM on rows already in L.scratch's q8 and row_scale as its i8_row_quant_f32 leaves them there (a kernel
-// that read x for something else wrote them): the same bits.  Throws where gemm_blocks_i8_row_f32_takes does not take
-// it.
-void gemm_blocks_i8_row_staged(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
-                               const Launch& L);
+// A pass's rows for a GEMM that takes them in int8: the codes [rows][K] and, blocks, a scale every 256 values
+// [rows][i8_block_scales(K)] (gemm_i8_block_tma.cuh; K a multiple of 256), else one a row [rows].  Empty: the GEMM does
+// not take them so.
+struct I8Rows {
+  int8_t* q = nullptr;
+  float* scale = nullptr;
+  bool blocks = false;
+  explicit operator bool() const { return q != nullptr; }
+};
+// Whether W's prompt passes run on the int8 block GEMM (gemm_i8_block_takes, option i8_block): by its type and K, the
+// options and the GPU alone, never a pass's rows, as gemm_blocks_i8_row_takes.
+bool i8_block_weights(const KernelOptions& o, const BlockMat& W, int K);
+// Whether gemm_blocks takes `rows` float32 rows of width K straight to INT8 for W, `runs` weights that lie one under
+// the other, and where in L.scratch: past 16 rows, not a round's, where q8 holds K values a row of the scratch's
+// (Scratch::pass_rows) under the target-only scratch bounds.  A scale a row for one run gemm_blocks_i8_row_takes takes;
+// a scale every 256 values for runs that are all i8_block_weights.
+I8Rows gemm_blocks_i8_rows(const BlockMat* W, int runs, int K, int rows, const Launch& L);
+// That path's GEMM on rows a (gemm_blocks_i8_rows' for these weights) that i8_quant wrote, or a kernel that read x for
+// something else: the same bits.
+void gemm_blocks_i8(const BlockMat* W, int runs, int K, const I8Rows& a, float* y, int ldy, int rows, bool accumulate,
+                    const Launch& L);
 // gemm_blocks_staged's: blocks_stage's rows in q8 and q8_scale to their per-row form (i8_row_repack_a_q8_0), then the
 // GEMM into y (= or +=) or, y16 given, rounded once to bf16 into y16.  false (nothing launched): no more than 16 rows,
 // a round's, or weights gemm_blocks_i8_row_takes(W, K, true, L) does not take.
@@ -64,13 +76,17 @@ bool i8_row_repack_a_q8_0(const int8_t* A, const float* a_scale, int M, int K, i
 // group a row.  K a multiple of 4, x 16-byte aligned, out 4-byte aligned; out must not overlap x.  32 to 256
 // threads a row by K.
 bool i8_row_quant_f32(const float* x, int M, int K, int8_t* out, float* row_scale, cudaStream_t st);
-// rmsnorm's rows, and swiglu's of a gated activation (no RELU2, not exact), straight to per-row INT8: the bytes of
-// i8_row_quant_f32 on the float32 rows those write, which these keep in registers.  out [rows][n], 4-byte aligned; x, w
-// and gu 16-byte aligned, n, I, ldx and ld multiples of 4, n <= 8,192, I <= 16,384.  false (nothing launched): a shape
-// or alignment not taken, or this build has no sm_120a kernels.
-bool rmsnorm_row_i8(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n, int8_t* out,
-                    float* row_scale, const Launch& L);
-bool swiglu_row_i8(const float* gu, int ld, int I, int rows, int act, int8_t* out, float* row_scale, const Launch& L);
+
+// ---- a pass's float32 rows in int8 (I8Rows) ----
+// The rows x [rows][ldx] so: i8_row_quant_f32's rounding on each row, or on each 256 values of one.
+void i8_quant(const float* x, int ldx, int rows, int K, const I8Rows& out, const Launch& L);
+// rmsnorm's rows, and swiglu's of a gated activation (no RELU2, not exact), straight to that form: i8_quant's bytes on
+// the float32 rows those write, which these keep in registers.  out.q 4-byte aligned; x, w and gu 16-byte aligned, n,
+// I, ldx and ld multiples of 4, n <= 8,192, I <= 32,768.  false (nothing launched): a shape or alignment not taken, or
+// this build has no sm_120a kernels.
+bool rmsnorm_i8(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n, const I8Rows& out,
+                const Launch& L);
+bool swiglu_i8(const float* gu, int ld, int I, int rows, int act, const I8Rows& out, const Launch& L);
 
 // ---- the GEMM ----
 // y [M][ldy] (= or +=) a_row_scale[m] w_row_scale[n] sum_k A[m][k] W[n][k]: the sum exact in int32 (K <= 131,008:

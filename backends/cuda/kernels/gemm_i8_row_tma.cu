@@ -45,6 +45,7 @@
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/common/mbarrier.cuh"
 #include "backends/cuda/kernels/common/sm120a_probe.h"
+#include "backends/cuda/kernels/gemm_i8_block_tma.cuh"
 #include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/norm.cuh"
@@ -819,38 +820,81 @@ __global__ void __launch_bounds__(256) k_i8_row_quant_f32(const float* x, int ro
   }
 }
 
-// A block's row to per-row INT8 from the registers that hold its values: thread t the values 4 t + 4 T u (u < C, T the
-// block's threads) below n, in v[u].  k_i8_row_quant_f32's scale and codes.
-template <int T, int C>
-__device__ __forceinline__ void put_row_i8(const float (&v)[C][4], int n, int8_t* q, float* row_scale) {
-  constexpr int kWarps = T / 32;
-  __shared__ float part[kWarps];
-  const int t = int(threadIdx.x);
-  float m = 0.f;
+// A CTA's row to int8 from the registers that hold its values: thread t the values 4 t + 4 T u (u < C, T the CTA's
+// threads) below n, in v[u]; one scale for the row, or (BLOCKS) one every 256 values, which are 64 threads' v[u].
+// k_i8_row_quant_f32's scale and codes over those values.
+template <int T, bool BLOCKS, int C>
+__device__ __forceinline__ void put_i8(const float (&v)[C][4], int n, int8_t* q, float* scale) {
+  constexpr int kWarps = T / 32, kGroups = BLOCKS ? C : 1, kShare = BLOCKS ? 2 : kWarps;  // warps that share a scale
+  static_assert(kWarps % kShare == 0);
+  __shared__ float part[kGroups][kWarps];
+  const int t = int(threadIdx.x), warp = t >> 5, first = warp / kShare * kShare;
+  float m[kGroups];
+#pragma unroll
+  for (int g = 0; g < kGroups; ++g) m[g] = 0.f;
 #pragma unroll
   for (int u = 0; u < C; ++u)
-    if (4 * (t + T * u) < n)
-      m = fmaxf(fmaxf(m, fmaxf(fabsf(v[u][0]), fabsf(v[u][1]))), fmaxf(fabsf(v[u][2]), fabsf(v[u][3])));
+    if (float& most = m[BLOCKS ? u : 0]; 4 * (t + T * u) < n)
+      most = fmaxf(fmaxf(most, fmaxf(fabsf(v[u][0]), fabsf(v[u][1]))), fmaxf(fabsf(v[u][2]), fabsf(v[u][3])));
 #pragma unroll
-  for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-  if ((t & 31) == 0) part[t >> 5] = m;
+  for (int g = 0; g < kGroups; ++g) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m[g] = fmaxf(m[g], __shfl_xor_sync(0xffffffffu, m[g], o));
+    if ((t & 31) == 0) part[g][warp] = m[g];
+  }
   __syncthreads();
 #pragma unroll
-  for (int w = 0; w < kWarps; ++w) m = fmaxf(m, part[w]);
-  const float dg = q8_scale_of(m), rcp = q8_rcp_of(dg);
-  if (t == 0) *row_scale = dg;
+  for (int g = 0; g < kGroups; ++g) {
 #pragma unroll
-  for (int u = 0; u < C; ++u)
-    if (const int i = 4 * (t + T * u); i < n) *reinterpret_cast<uint32_t*>(q + i) = q8_codes4(v[u], dg, rcp);
+    for (int w = 0; w < kShare; ++w) m[g] = fmaxf(m[g], part[g][first + w]);
+    const float dg = q8_scale_of(m[g]), rcp = q8_rcp_of(dg);
+    if (BLOCKS ? t % 64 == 0 && 4 * (t + T * g) < n : t == 0) scale[BLOCKS ? (t + T * g) / 64 : 0] = dg;
+#pragma unroll
+    for (int u = BLOCKS ? g : 0; u < (BLOCKS ? g + 1 : C); ++u)
+      if (const int i = 4 * (t + T * u); i < n) *reinterpret_cast<uint32_t*>(q + i) = q8_codes4(v[u], dg, rcp);
+  }
 }
 
-// rmsnorm's row (k_rmsnorm's sums and values) straight to per-row INT8: a row a block, C float4s a thread
-// (n <= 512 C).
+// float32 rows to int8 with a scale every 256 values: 4 of them a warpgroup's half and step, whose values stay in
+// registers.
+__global__ void __launch_bounds__(256) k_i8_block_quant_f32(const float* x, int ldx, int rows, int K, int8_t* out,
+                                                            float* scale) {
+  constexpr int C = 4;  // blocks a warp pair
+  __shared__ float part[C][8];
+  pdl_trigger();
+  pdl_wait();
+  const int t = int(threadIdx.x), warp = t >> 5, per = K / kI8Block;
+  const int64_t first = (int64_t(blockIdx.x) * 4 + (t >> 6)) * C, blocks = int64_t(rows) * per;
+  float v[C][4], m[C];
+#pragma unroll
+  for (int c = 0; c < C; ++c) {
+    m[c] = 0.f;
+    if (first + c < blocks) {
+      const int r = int((first + c) / per), j = int((first + c) % per);
+      const float4 f = *reinterpret_cast<const float4*>(x + size_t(r) * ldx + kI8Block * j + 4 * (t & 63));
+      v[c][0] = f.x, v[c][1] = f.y, v[c][2] = f.z, v[c][3] = f.w;
+      m[c] = fmaxf(fmaxf(0.f, fmaxf(fabsf(f.x), fabsf(f.y))), fmaxf(fabsf(f.z), fabsf(f.w)));
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m[c] = fmaxf(m[c], __shfl_xor_sync(0xffffffffu, m[c], o));
+    if ((t & 31) == 0) part[c][warp] = m[c];
+  }
+  __syncthreads();
+#pragma unroll
+  for (int c = 0; c < C; ++c)
+    if (first + c < blocks) {
+      const int r = int((first + c) / per), j = int((first + c) % per);
+      const float dg = q8_scale_of(fmaxf(m[c], part[c][warp ^ 1])), rcp = q8_rcp_of(dg);
+      if ((t & 63) == 0) scale[size_t(r) * i8_block_scales(K) + j] = dg;
+      *reinterpret_cast<uint32_t*>(out + size_t(r) * K + kI8Block * j + 4 * (t & 63)) = q8_codes4(v[c], dg, rcp);
+    }
+}
+
+// rmsnorm's row (k_rmsnorm's sums and values) straight to int8 (put_i8): a row a CTA, C float4s a thread (n <= 512 C).
 constexpr int kNormRowThreads = 128;
-template <int C>
+template <int C, bool BLOCKS>
 __global__ void __launch_bounds__(kNormRowThreads, 2)
-    k_rmsnorm_row_i8(const float* x, int ldx, const float* w, float offset, float eps, int n, int8_t* out,
-                     float* row_scale) {
+    k_rmsnorm_i8(const float* x, int ldx, const float* w, float offset, float eps, int n, int8_t* out, float* scale) {
   pdl_trigger();
   const int r = int(blockIdx.x), t = int(threadIdx.x);
   float gain[C][4], v[C][4];
@@ -882,15 +926,15 @@ __global__ void __launch_bounds__(kNormRowThreads, 2)
     if (4 * t + 512 * u < n)
 #pragma unroll
       for (int j = 0; j < 4; ++j) v[u][j] = rms_value_gain(v[u][j], inv, gain[u][j]);
-  put_row_i8<kNormRowThreads>(v, n, out + size_t(r) * n, row_scale + r);
+  put_i8<kNormRowThreads, BLOCKS>(v, n, out + size_t(r) * n, scale + size_t(r) * (BLOCKS ? i8_block_scales(n) : 1));
 }
 
-// swiglu's row (k_swiglu_vec4's values of a gated activation) straight to per-row INT8: a row a block, C float4s of
-// the gate and of up a thread (I <= 2,048 C).
+// swiglu's row (k_swiglu_vec4's values of a gated activation) straight to int8 (put_i8): a row a CTA, C float4s of the
+// gate and of up a thread (I <= 2,048 C).
 constexpr int kGluRowThreads = 512;
-template <int C>
+template <int C, bool BLOCKS>
 __global__ void __launch_bounds__(kGluRowThreads, 1)
-    k_swiglu_row_i8(const float* gu, int ld, int I, int act, int8_t* out, float* row_scale) {
+    k_swiglu_i8(const float* gu, int ld, int I, int act, int8_t* out, float* scale) {
   pdl_trigger();
   pdl_wait();
   const int r = int(blockIdx.x), t = int(threadIdx.x);
@@ -903,7 +947,7 @@ __global__ void __launch_bounds__(kGluRowThreads, 1)
       v[u][0] = eval_glu_act(act, false, a.x, b.x), v[u][1] = eval_glu_act(act, false, a.y, b.y);
       v[u][2] = eval_glu_act(act, false, a.z, b.z), v[u][3] = eval_glu_act(act, false, a.w, b.w);
     }
-  put_row_i8<kGluRowThreads>(v, I, out + size_t(r) * I, row_scale + r);
+  put_i8<kGluRowThreads, BLOCKS>(v, I, out + size_t(r) * I, scale + size_t(r) * (BLOCKS ? i8_block_scales(I) : 1));
 }
 
 // hc_down_split on a down/inject GEMM's rows (proj [M][ld]: rank values, then streams): act = silu(val / streams)
@@ -1142,28 +1186,45 @@ bool i8_row_quant_f32(const float* x, int M, int K, int8_t* out, float* row_scal
   return true;
 }
 
-bool rmsnorm_row_i8(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n, int8_t* out,
-                    float* row_scale, const Launch& L) {
-  if (!x || !w || !out || !row_scale || rows < 1 || n < 4 || n % 4 || n > 512 * 16 || ldx % 4 ||
-      !norm_aligned(x, 16) || !norm_aligned(w, 16) || !norm_aligned(out, 4))
+void i8_quant(const float* x, int ldx, int rows, int K, const I8Rows& out, const Launch& L) {
+  if (out.blocks && rows > 0 && K % kI8Block == 0 && norm_aligned(x, 16) && ldx % 4 == 0 && norm_aligned(out.q, 4)) {
+    const int blocks = ceil_div(int(int64_t(rows) * (K / kI8Block)), 16);
+    return launch_dependent(k_i8_block_quant_f32, dim3(blocks), dim3(256), L, x, ldx, rows, K, out.q, out.scale);
+  }
+  if (out.blocks || ldx != K || !i8_row_quant_f32(x, rows, K, out.q, out.scale, L.st))
+    throw std::logic_error("flyx-cuda: a pass's float32 rows to int8 at a shape or an address not taken");
+}
+
+namespace {
+// Whether a producer writes rows of n values as `out` has them, C float4s a thread of T.
+bool puts_i8(const I8Rows& out, int rows, int n, int T, int C) {
+  return out && out.scale && rows >= 1 && n >= 4 && n % (out.blocks ? kI8Block : 4) == 0 && n <= 4 * T * C &&
+         norm_aligned(out.q, 4);
+}
+}  // namespace
+
+bool rmsnorm_i8(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n, const I8Rows& out,
+                const Launch& L) {
+  if (!x || !w || !puts_i8(out, rows, n, kNormRowThreads, 16) || ldx % 4 || !norm_aligned(x, 16) ||
+      !norm_aligned(w, 16))
     return false;
   const auto go = [&](auto* k) {
-    launch_dependent(k, dim3(rows), dim3(kNormRowThreads), L, x, ldx, w, offset, eps, n, out, row_scale);
+    launch_dependent(k, dim3(rows), dim3(kNormRowThreads), L, x, ldx, w, offset, eps, n, out.q, out.scale);
   };
-  if (n <= 512 * 8) go(k_rmsnorm_row_i8<8>);
-  else go(k_rmsnorm_row_i8<16>);
+  if (n <= 512 * 8) go(out.blocks ? k_rmsnorm_i8<8, true> : k_rmsnorm_i8<8, false>);
+  else go(out.blocks ? k_rmsnorm_i8<16, true> : k_rmsnorm_i8<16, false>);
   return true;
 }
 
-bool swiglu_row_i8(const float* gu, int ld, int I, int rows, int act, int8_t* out, float* row_scale, const Launch& L) {
-  if (!gu || !out || !row_scale || rows < 1 || I < 4 || I % 4 || I > 2048 * 8 || ld % 4 || act == FLYX_MOE_RELU2 ||
-      !norm_aligned(gu, 16) || !norm_aligned(out, 4))
+bool swiglu_i8(const float* gu, int ld, int I, int rows, int act, const I8Rows& out, const Launch& L) {
+  if (!gu || !puts_i8(out, rows, I, kGluRowThreads, 16) || ld % 4 || act == FLYX_MOE_RELU2 || !norm_aligned(gu, 16))
     return false;
   const auto go = [&](auto* k) {
-    launch_dependent(k, dim3(rows), dim3(kGluRowThreads), L, gu, ld, I, act, out, row_scale);
+    launch_dependent(k, dim3(rows), dim3(kGluRowThreads), L, gu, ld, I, act, out.q, out.scale);
   };
-  if (I <= 2048 * 4) go(k_swiglu_row_i8<4>);
-  else go(k_swiglu_row_i8<8>);
+  if (I <= 2048 * 4) go(out.blocks ? k_swiglu_i8<4, true> : k_swiglu_i8<4, false>);
+  else if (I <= 2048 * 8) go(out.blocks ? k_swiglu_i8<8, true> : k_swiglu_i8<8, false>);
+  else go(out.blocks ? k_swiglu_i8<16, true> : k_swiglu_i8<16, false>);
   return true;
 }
 

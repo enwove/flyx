@@ -17,4 +17,10 @@ inline bool gdn_chunked_device(const flyx_backend_api* api) {
   return cc == 86 || cc == 89 || cc == 120 || cc == 121;
 }
 
+// Whether the CUDA backend's prompt passes run GGML's k- and i-quants on its int8 block GEMM here (option i8_block, on
+// by default; compute capability 12.0, a build with its kernels), as cpu_ref does under its option of that name.
+inline bool i8_block_device(const flyx_device_info& d) {
+  return d.sm_major == 12 && d.sm_minor == 0 && d.fp4_inputs;
+}
+
 }  // namespace flyx::test

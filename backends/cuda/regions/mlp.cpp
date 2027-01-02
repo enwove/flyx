@@ -30,7 +30,7 @@ bool can_fuse_next_sandwich(const Pass& ps, int R, const Launch& L, bool fused) 
 }  // namespace
 
 NormAhead staged_norm(const Norm& n, const Lin& w, int H, int R, int round_rows, const Launch& L) {
-  if (!n.w || lin_i8_row_f32_takes(w, H, R, L)) return {};  // (that GEMM reads the norm's float32 rows)
+  if (!n.w || lin_i8_rows(w, H, R, L)) return {};  // (that GEMM reads the norm's float32 rows)
   // Single-CTA norm_add_rmsnorm_split serializes put_q8 across ceil(H/512) chunks on 1 SM; for large-H Q8
   // (H > kSandwichQ8), kNormCache=16 norm_add + multi-CTA k_rmsnorm_q8 [R, ceil(H/512)] runs faster across SMs, but
   // for a one-row round up to the width the GPU's table names (sandwich_q8_takes).
@@ -159,7 +159,8 @@ bool MlpRun::round_in_one_gemm() {
 
 void MlpRun::project() {
   const int N = gateless ? I : 2 * I;
-  if (input == MlpRows::i8_row) gemm_blocks_i8_row_staged(w.gu.blk[0], H, rv.b.proj, rv.ld_proj, R, false, first);
+  if (input == MlpRows::i8_row) 
+    gemm_i8_rows(w.gu, H, lin_i8_rows(w.gu, H, R, first), rv.b.proj, rv.ld_proj, R, false, first);
   else if (input == MlpRows::staged) gemm_presplit(w.gu, N, H, rv.b.proj, rv.ld_proj, R, false, first);
   else if (norm) norm_project_adapted(rv, R, *norm, w.gu, N, H, fused, w.lora);
   else gemm(rv.b.x, H, w.gu, N, H, rv.b.proj, rv.ld_proj, R, false, first);
@@ -180,9 +181,9 @@ void MlpRun::activate_down() {
   }
   adapters_in();
   // (rows ld_act != I apart reach gemm's per-row INT8 through its 32-value groups, other bits than the direct ones)
-  if (down_row && !w.lora && !gateless && !w.exact && rv.ld_act == I && w.down.blk[0].rows == H &&
-      swiglu_row_i8(rv.b.proj, rv.ld_proj, I, R, w.act, L.scratch->q8, L.scratch->row_scale, L))
-    return gemm_blocks_i8_row_staged(w.down.blk[0], I, y, H, R, add, L);
+  if (down_row && !w.lora && !gateless && !w.exact && (down_row.blocks || rv.ld_act == I) &&
+      swiglu_i8(rv.b.proj, rv.ld_proj, I, R, w.act, down_row, L))
+    return gemm_i8_rows(w.down, I, down_row, y, H, R, add, L);
   activate();
   down(false, L);
 }

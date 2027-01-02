@@ -27,6 +27,7 @@
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/kernels/gemm_blocks_impl.cuh"
+#include "backends/cuda/kernels/gemm_i8_block_tma.cuh"
 #include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/kernels/launchers/gemm.cuh"
 #include "backends/cuda/kernels/launchers/gemm_blocks.cuh"
@@ -732,30 +733,36 @@ bool gemm_blocks_i8_row_q8(const BlockMat& W, int K, float* y, bf16* y16, int ld
   return true;
 }
 
-bool gemm_blocks_i8_row_f32_takes(const BlockMat& W, int K, int rows, const Launch& L) {
-  // (q8 holding K values a row of the scratch's, as staged_room_holds checks its room: by the shapes alone)
-  return rows > 16 && !L.round_rows && gemm_blocks_i8_row_takes(W, K, false, L) && L.scratch->row_scale &&
-         L.scratch->pass_rows > 16 && size_t(L.scratch->pass_rows) * size_t(K) <= L.scratch->dispatch_abuf_cap();
+bool i8_block_weights(const KernelOptions& o, const BlockMat& W, int K) {
+  return o.i8_block && W.q8 && !W.planes && W.rows >= 1 && gemm_i8_block_takes(W.dtype, K);
 }
 
-void gemm_blocks_i8_row_staged(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
-                               const Launch& L) {
-  if (ldy < W.rows || !y || !gemm_blocks_i8_row_f32_takes(W, K, rows, L))
-    throw std::logic_error("flyx-cuda: per-row INT8 rows for a GEMM that does not take them");
-  const Scratch& sc = scratch(L);
-  i8_row_gemm(sc.q8, sc.row_scale, W, K, y, nullptr, ldy, rows, accumulate, i8_row_room(sc, false), L);
+I8Rows gemm_blocks_i8_rows(const BlockMat* W, int runs, int K, int rows, const Launch& L) {
+  if (rows <= 16 || L.round_rows || !L.scratch || !L.scratch->q8) return {};
+  // (q8 holding K values a row of the scratch's, as staged_room_holds checks its room: by the shapes alone)
+  const Scratch& sc = *L.scratch;
+  if (sc.pass_rows <= 16 || size_t(sc.pass_rows) * size_t(K) > sc.dispatch_abuf_cap()) return {};
+  if (sc.q8_scale && std::all_of(W, W + runs, [&](const BlockMat& w) { return i8_block_weights(opts(L), w, K); }))
+    return {sc.q8, sc.q8_scale, true};
+  if (runs == 1 && sc.row_scale && gemm_blocks_i8_row_takes(W[0], K, false, L)) return {sc.q8, sc.row_scale, false};
+  return {};
+}
+
+void gemm_blocks_i8(const BlockMat* W, int runs, int K, const I8Rows& a, float* y, int ldy, int rows, bool accumulate,
+                    const Launch& L) {
+  if (!a.blocks)
+    return i8_row_gemm(a.q, a.scale, W[0], K, y, nullptr, ldy, rows, accumulate, i8_row_room(scratch(L), false), L);
+  for (const BlockMat* w = W; w != W + runs; y += w->rows, ++w)
+    gemm_i8_block_tma(a.q, a.scale, *w, K, y, ldy, rows, accumulate, L);
 }
 
 void gemm_blocks(const float* x, int ldx, const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
                  const Launch& L) {
-  // A layer the per-row INT8 GEMM takes: x's rows straight to a scale a row (i8_row_quant_f32, into q8 and
-  // row_scale), never through blocks_stage's groups.
-  if (ldx == K && ldy >= W.rows && (reinterpret_cast<uintptr_t>(x) & 15u) == 0 &&
-      gemm_blocks_i8_row_f32_takes(W, K, rows, L)) {
-    const Scratch& sc = scratch(L);
-    if (!i8_row_quant_f32(x, rows, K, sc.q8, sc.row_scale, L.st))
-      throw std::logic_error("flyx-cuda: the per-row INT8 GEMM refused a pass's float32 rows it takes");
-    return gemm_blocks_i8_row_staged(W, K, y, ldy, rows, accumulate, L);
+  // A layer whose GEMM takes x's rows in int8: straight to that form, never through blocks_stage's groups.
+  if (const I8Rows a = gemm_blocks_i8_rows(&W, 1, K, rows, L);
+      a && (a.blocks || ldx == K) && ldy >= W.rows && (reinterpret_cast<uintptr_t>(x) & 15u) == 0) {
+    i8_quant(x, ldx, rows, K, a, L);
+    return gemm_blocks_i8(&W, 1, K, a, y, ldy, rows, accumulate, L);
   }
   blocks_stage(x, ldx, K, rows, L, W.q8);
   gemm_blocks_staged(W, K, y, ldy, rows, accumulate, L);

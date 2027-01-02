@@ -38,7 +38,7 @@ bool hc_wide16_pass(const Pass& ps, int streams, int hidden) {
 // get there stages x itself).  Only in the same step (next_in_step): both nodes
 // carve the step's workspace alike (WorkspaceOpKind::generic, the same rows; never a compact MoE's carve, which only a
 // model with relative attentions has), so L.scratch is the same and nothing runs between them.  Refused whenever the
-// consumer's unstaged gemm() would take direct float32 -> per-row INT8 (lin_i8_row_f32_takes), so Gate 2 (fused vs
+// consumer's unstaged gemm() would take direct float32 -> per-row INT8 (lin_i8_rows), so Gate 2 (fused vs
 // unfused) and Gate 4 (tapped vs non-tapped layers under a drafter) keep identical single-quantized per-row INT8.
 bool next_reads_pass_q8(const Pass& ps, int H, int R, const Launch& L) {
   if (ps.capture) return false;
@@ -47,16 +47,16 @@ bool next_reads_pass_q8(const Pass& ps, int H, int R, const Launch& L) {
     return false;
   if (const auto* ng = std::get_if<GdnBlock>(ps.next_block)) {
     if (!ng->body_only || ng->lora || ng->hidden != H || !ng->w_in.q8_inputs()) return false;
-    return gdn_q8_in16_takes(*ng, H, R, L) || !lin_i8_row_f32_takes(ng->w_in, H, R, L);
+    return gdn_q8_in16_takes(*ng, H, R, L) || !lin_i8_rows(ng->w_in, H, R, L);
   }
   if (const auto* na = std::get_if<AttnBlock>(ps.next_block))
     return na->body_only && !na->lora && na->hidden == H && na->w_in.q8_inputs() &&
-           !lin_i8_row_f32_takes(na->w_in, H, R, L) &&
-           (na->index_state < 0 || !lin_i8_row_f32_takes(na->index_in, H, R, L));
+           !lin_i8_rows(na->w_in, H, R, L) &&
+           (na->index_state < 0 || !lin_i8_rows(na->index_in, H, R, L));
   if (const auto* nm = std::get_if<MoeBlock>(ps.next_block))
     return ps.s->m->need.rel_q <= 0 && nm->body_only && !nm->post_conv && !nm->res_query && !nm->lora &&
            nm->mlp < 0 && nm->loop_rank == 0 && !nm->router_in && !nm->expert_scale && nm->hidden == H &&
-           nm->shared_inter > 0 && nm->shared_gu.q8_inputs() && !lin_i8_row_f32_takes(nm->shared_gu, H, R, L) &&
+           nm->shared_inter > 0 && nm->shared_gu.q8_inputs() && !lin_i8_rows(nm->shared_gu, H, R, L) &&
            nm->in_groups() &&
            moe_route_pass256_takes(ps.v.b.x, H, nm->router.round, R, nm->n_experts, H, nm->top_k, L);
   return false;
@@ -105,13 +105,18 @@ bool hc_read_stages(const Pass& ps, int H, int R, const Launch& L, bool* q8) {
 }
 
 // A fused prefill READ can write per-row INT8 alone if the next body in this step consumes it before any
-// other use of L.scratch and overwrites x. Match gemm's single quantization from the float32 rows.
+// other use of L.scratch and overwrites x. Match gemm's single quantization from the float32 rows (lin_i8_rows, a scale
+// a row).
 bool hc_read_stages_i8_row(const Pass& ps, int H, int R, const Launch& L) {
   if (ps.capture || ps.round || !ps.res || !ps.res->next_in_step || !ps.next_block || !ps.next_fused ||
       residual16(ps) || !aligned(ps.v.b.x, 16))
     return false;
+  const auto takes = [&](const Lin& w) {
+    const I8Rows rows = lin_i8_rows(w, H, R, L);
+    return rows && !rows.blocks;
+  };
   if (const auto* g = std::get_if<GdnBlock>(ps.next_block))
-    return g->body_only && !g->lora && g->hidden == H && lin_i8_row_f32_takes(g->w_in, H, R, L);
+    return g->body_only && !g->lora && g->hidden == H && takes(g->w_in);
   const auto* f = std::get_if<MlpBlock>(ps.next_block);
   if (const auto* m = std::get_if<MoeBlock>(ps.next_block)) {
     // The MLP can run first only when both the router and latent_down read the separate side rows.
@@ -120,8 +125,7 @@ bool hc_read_stages_i8_row(const Pass& ps, int H, int R, const Launch& L) {
       return false;
     f = &block<MlpBlock>(ps.s->m, m->mlp);
   }
-  return f && f->body_only && f->act == FLYX_MOE_RELU2 && !f->lora && f->hidden == H &&
-         lin_i8_row_f32_takes(f->w_gu, H, R, L);
+  return f && f->body_only && f->act == FLYX_MOE_RELU2 && !f->lora && f->hidden == H && takes(f->w_gu);
 }
 
 // Whether a mixer's HC WRITE is left for its layer's FFN READ right after it (ResState::pending_hc_write), which
@@ -414,10 +418,10 @@ struct HcMix {
                        hc_scatter_rmsnorm_bf16_row_i8_takes(scattered, wide16_of(b), hc.norm.w, R, C, H, L,
                                                             scatter.wide_copy);
   // The norm stages its rows in 8 bits for a GEMM only where gemm would not take them to per-row INT8 in float32
-  // (lin_i8_row_f32_takes; down_i8 writes that GEMM's per-row rows itself): 8-bit rows would reach it quantized twice.
+  // (lin_i8_rows; down_i8 writes that GEMM's per-row rows itself): 8-bit rows would reach it quantized twice.
   // Else it writes hc_norm's float32 rows, which fusion=0's gemm reads.
-  const bool stage_rows = pass_stage && (down_i8 || !lin_i8_row_f32_takes(down_w, W, R, L));
-  const bool gates_staged = stage_rows && hc.inject.q8_inputs() && !lin_i8_row_f32_takes(hc.inject, W, R, L);
+  const bool stage_rows = pass_stage && (down_i8 || !lin_i8_rows(down_w, W, R, L));
+  const bool gates_staged = stage_rows && hc.inject.q8_inputs() && !lin_i8_rows(hc.inject, W, R, L);
   const bool pass_skips_norm = stage_rows && (!gates_apart || gates_staged);
   // The bf16-stream mix kernels' sigmoid, wherever pass_up's fused mix is theirs: every mix by hc_rows takes it too.
   const bool fast_mix = w16 && pass_skips_norm;
@@ -586,9 +590,9 @@ struct HcMix {
     };
     const int8_t* a_i8 = act_by_down ? act_i8() : nullptr;  // act's rows in their per-row INT8 form
     const float* a_rs = act_by_down ? act_i8_scales() : nullptr;
-    // Where gemm takes act's float32 rows to per-row INT8 (lin_i8_row_f32_takes) and the per-row INT8 up projection
+    // Where gemm takes act's float32 rows to per-row INT8 (lin_i8_rows) and the per-row INT8 up projection
     // does not, the Q8_0 mix kernels' 8-bit rows would give other bits: the generic GEMM and mix below, as fusion=0.
-    if (!a_i8 && (act_repacked || !lin_i8_row_f32_takes(hc.up, hc.rank, R, L))) {
+    if (!a_i8 && (act_repacked || !lin_i8_rows(hc.up, hc.rank, R, L))) {
       Scratch a_sc = *sc;
       Launch a_launch = L;
       if (stage_x) {

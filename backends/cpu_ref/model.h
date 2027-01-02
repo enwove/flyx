@@ -50,6 +50,9 @@ struct RefModel {
   std::vector<std::unique_ptr<std::vector<double>>> owned;
   std::vector<std::unique_ptr<flyx_tensor_view>> owned_views;
   std::vector<Inputs> inputs;           // per weight
+  // Under option i8_block, by weight: the k- and i-quants a prompt pass's int8 GEMM of the CUDA backend takes, as it
+  // rounds them (ops::i8_block_weights), their inputs then in 8 bits with a scale per 256 values.
+  std::unordered_map<int, const flyx_tensor_view*> i8_block;
   std::unordered_set<int> packed_lora;  // weight indices decoded from FLYX_DT_LORA_Q4_64 / FLYX_DT_LORA_Q8_64 (B^T)
   mutable std::unordered_map<int, Vec> cache;
   // A clustered head's token order (flyx_kv_shared_mtp_block token_order) as int32, by weight: checked at open.
@@ -67,6 +70,8 @@ struct RefModel {
   // Option vision_room=N (tests): the encoder holds N patches of one image, as a GPU short of memory would, so a test
   // caps an image without one (vision_room).  -1: no bound, its buffers being host memory.
   int vision_room = -1;
+  // Option i8_block=1 (tests): GGML k- and i-quants in prompt passes round as the CUDA backend's option of that name.
+  bool i8_block_passes = false;
   bool resource_plan_active = false;
   uint32_t resource_plan_phase = 0;
   uint32_t resource_plan_objects = 0;

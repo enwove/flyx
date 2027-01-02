@@ -65,19 +65,36 @@ inline void linear_amxfp8(const double* x, int rows, int K, const flyx_tensor_vi
   linear_rounded(x, rows, K, W, N, y, [](double* row, int n) { round_mxfp8(row, n); });
 }
 
-// Of inputs rounded to 8-bit integers with a scale per 32 values (round_q8): GGML block weights in every pass when the
-// weight says so (FLYX_ACT_Q8; since ABI 18 rounds too).  Rows whose K is not a multiple of 32 (e.g. quantized vision
-// MLPs with padded weights) are zero-padded to a multiple of 32 before rounding.
-inline void linear_a8(const double* x, int rows, int K, const flyx_tensor_view* W, int N, double* y) {
-  const int K_pad = (K + 31) / 32 * 32;
+// Of inputs rounded to 8-bit integers with a scale per `group` values (round_q8).  Rows whose K is not a multiple of it
+// (e.g. quantized vision MLPs with padded weights) are zero-padded to one before rounding.
+inline void linear_a8_groups(const double* x, int rows, int K, const flyx_tensor_view* W, int N, double* y, int group) {
+  const int K_pad = (K + group - 1) / group * group;
   std::vector<double> padded(static_cast<size_t>(K_pad), 0.0);
   std::vector<int8_t> p(static_cast<size_t>(K_pad));
-  std::vector<float> d(static_cast<size_t>(K_pad / 32));
+  std::vector<float> d(static_cast<size_t>(K_pad / group));
   linear_rounded(x, rows, K, W, N, y, [&](double* row, int n) {
     std::copy(row, row + n, padded.data());
-    round_q8(padded.data(), K_pad, p.data(), d.data());
-    for (int k = 0; k < n; ++k) row[k] = double(d[size_t(k / 32)]) * p[size_t(k)];
+    round_q8(padded.data(), K_pad, p.data(), d.data(), group);
+    for (int k = 0; k < n; ++k) row[k] = double(d[size_t(k / group)]) * p[size_t(k)];
   });
+}
+
+// By 32: GGML block weights in every pass when the weight says so (FLYX_ACT_Q8; since ABI 18 rounds too).
+inline void linear_a8(const double* x, int rows, int K, const flyx_tensor_view* W, int N, double* y) {
+  linear_a8_groups(x, rows, K, W, N, y, 32);
+}
+
+// GGML k- or i-quant weights [N, K] as a prompt pass's int8 GEMM rounds them (round_i8_block), in float64:
+// linear_a8_groups of them with a scale per 256 inputs is that GEMM.  K % 256 == 0.
+inline std::vector<double> i8_block_weights(int32_t dtype, const uint8_t* data, int N, int K) {
+  std::vector<double> w(size_t(N) * K);
+  for (size_t at = 0; at < w.size(); at += 256) {
+    int8_t p[256];
+    float d;
+    round_i8_block(dtype, data, at, p, d);
+    for (size_t k = 0; k < 256; ++k) w[at + k] = double(d) * p[k];
+  }
+  return w;
 }
 
 // A low-rank adapter beside a linear (backend_abi.h flyx_lora): y += scale (x a^T) b^T, a [rank, K], b [N, rank];

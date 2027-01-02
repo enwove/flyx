@@ -9,6 +9,7 @@
 #include <span>
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/runtime/side_stream.h"
 #include "ops/sampling/sampling.h"
 
@@ -64,8 +65,8 @@ struct SlicedLaunch {
   SlicedLaunch& operator=(const SlicedLaunch&) = delete;
 };
 bool can_stage_lin(const Lin& w, int K, int R, const Launch& L);
-// Whether gemm takes w's float32 rows to per-row INT8 (layer_parts.h).
-bool lin_i8_row_f32_takes(const Lin& w, int K, int R, const Launch& L);
+// The int8 rows gemm takes w's float32 ones to, if it does (layer_parts.h).
+I8Rows lin_i8_rows(const Lin& w, int K, int R, const Launch& L);
 inline const Adapters kNoAdapters{};
 // Whether a 1..16-row GEMM on w reads plane 0 (bf16 high part) alone (NVFP4 weights, gemm_fp4_presplit /
 // gemm_fp4_glu): producers can omit writing dead mid/lo planes with zero bit change on plane 0.
@@ -136,7 +137,7 @@ struct MlpWeights {
 // y (+)= down(act(gate(in)) up(in)), without a gate down(act(up(in))), in = the rows rv.b.x, by norm where there is
 // one: an MLP block, a MoE's shared expert and the drafters' MLPs, each in its rv's buffers (h: the normed rows; proj:
 // gate|up's; act: the activated ones).  Fused: the kernels that do two of the steps, and rows left as the next GEMM
-// reads them.  A GEMM that gemm takes from float32 rows to per-row INT8 (lin_i8_row_f32_takes) gets those rows, or
+// reads them.  A GEMM that gemm takes from float32 rows to per-row INT8 (lin_i8_rows) gets those rows, or
 // float32 ones, fused too: rows staged in 8 bits would reach it quantized twice.  The bits are the unfused calls'.
 struct MlpRun {
   const RowView& rv;
@@ -157,8 +158,8 @@ struct MlpRun {
 
   const int H = w.H, I = w.I;
   const bool gateless = w.act == FLYX_MOE_RELU2;
-  const bool gu_row = fused && lin_i8_row_f32_takes(w.gu, H, R, L);
-  const bool down_row = fused && lin_i8_row_f32_takes(w.down, I, R, L);
+  const bool gu_row = fused && lin_i8_rows(w.gu, H, R, L);
+  const I8Rows down_row = fused ? lin_i8_rows(w.down, I, R, L) : I8Rows{};
 
   void run();
   // Its steps

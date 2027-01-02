@@ -264,7 +264,7 @@ OutRows attn_round_out_rows(const AttnBlock& a, int R, const Launch& L, bool fus
   const int K = a.nh * a.hd;
   const bool stages = !reads_copy && can_stage_lin(a.w_out, K, R, L);
   if (!a.w_out.q8_inputs()) return {.staged = !a.lora || stages};
-  const bool q8 = stages && a.hd % 32 == 0 && !lin_i8_row_f32_takes(a.w_out, K, R, L);
+  const bool q8 = stages && a.hd % 32 == 0 && !lin_i8_rows(a.w_out, K, R, L);
   return {q8, q8};
 }
 
@@ -523,7 +523,7 @@ struct Attn {
       forms.q_bias = a.qkv_b;
       forms.ld_q = rv.ld_proj;
     }
-    forms.q8 = takes_forms && !a.lora && a.w_out.q8_inputs() && !lin_i8_row_f32_takes(a.w_out, q_dim, R, L);
+    forms.q8 = takes_forms && !a.lora && a.w_out.q8_inputs() && !lin_i8_rows(a.w_out, q_dim, R, L);
     if (copies) copy_out(*qsa, kv);
     else if (qsa && !ps.round) qsa_flush(*qsa, kv, s->P, R, 0, st);
     return forms;
@@ -697,11 +697,11 @@ struct Attn {
   // Whether the groups' attention writes the out projection's 8-bit rows: a round's where it runs in splits; a prompt
   // pass's on the tensor cores as the GEMM would stage them (k_stage_q8's bits), written by the BlockUnion kernel in
   // its epilogue, never the float32 rows.  Not where gemm takes the projection's float32 rows to per-row INT8
-  // (lin_i8_row_f32_takes), other bits than k_stage_q8's.
+  // (lin_i8_rows), other bits than k_stage_q8's.
   bool groups_stage_q8(const SparseIndex& ix, bool tensor_cores, int max_splits) const {
     if (!fused || a.lora || !a.w_out.q8_inputs() || hd % 32 != 0) return false;
     if (tensor_cores)
-      return (hd == 32 || hd == 64 || hd == 128 || hd == 256) && !lin_i8_row_f32_takes(a.w_out, q_dim, R, L) &&
+      return (hd == 32 || hd == 64 || hd == 128 || hd == 256) && !lin_i8_rows(a.w_out, q_dim, R, L) &&
              L.scratch && size_t(R) * q_dim <= L.scratch->dispatch_abuf_cap();
     const int splits = rv.b.part ? qsa_decode_splits(ix.keep, ix.group, max_splits) : 1;
     return ps.round && hd <= 256 && splits > 1 && can_stage_lin(a.w_out, q_dim, R, L);

@@ -37,6 +37,8 @@ Product product(const RefModel* M, int wi, int gemm_rows) {
 
 void lin(const RefModel* M, int wi, const double* x, int rows, int K, int N, double* y, int gemm_rows) {
   const flyx_tensor_view* w = M->w(wi);
+  if (const auto i8 = M->i8_block.find(wi); i8 != M->i8_block.end() && gemm_rows > FLYX_MAX_ROWS)
+    return ops::linear_a8_groups(x, rows, K, i8->second, N, y, 256);
   product(M, wi, gemm_rows)(x, rows, K, w, N, y);
 }
 

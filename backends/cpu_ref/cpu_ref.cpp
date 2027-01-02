@@ -53,7 +53,7 @@ int probe(flyx_device_info* out) {
   return 0;
 }
 
-// Backend options, "K=V,K=V": profile=0|1, vision_room=N
+// Backend options, "K=V,K=V": profile=0|1, vision_room=N, i8_block=0|1
 bool read_options(const char* options, RefModel* m) {
   const std::string all = options ? options : "";
   for (size_t at = 0; at < all.size();) {
@@ -63,6 +63,8 @@ bool read_options(const char* options, RefModel* m) {
     at = end + 1;
     if (kv == "profile=1" || kv == "profile=0") {
       m->profile = kv.back() == '1';
+    } else if (kv == "i8_block=1" || kv == "i8_block=0") {
+      m->i8_block_passes = kv.back() == '1';
     } else if (kv.rfind("vision_room=", 0) == 0) {
       const std::string n = kv.substr(12);
       if (!flyx::interfaces::read_number(n, &m->vision_room) || m->vision_room < 0) {
@@ -70,7 +72,7 @@ bool read_options(const char* options, RefModel* m) {
         return false;
       }
     } else if (!kv.empty()) {
-      fail("cpu_ref: unknown option \"" + kv + "\" (it takes profile=0|1, vision_room=N)");
+      fail("cpu_ref: unknown option \"" + kv + "\" (it takes profile=0|1, vision_room=N, i8_block=0|1)");
       return false;
     }
   }

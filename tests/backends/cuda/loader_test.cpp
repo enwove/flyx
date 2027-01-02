@@ -5073,6 +5073,7 @@ void decode_once_quote_dry_sizing() {
   require(min_gu == 385 && min_down == 513, "the 5070 Ti's IQ3_XXS crossovers: gate|up 385 rows, down 513");
   BackendOptions tuned, untuned;
   tuned.kernels.tuning = target;
+  tuned.kernels.i8_block = untuned.kernels.i8_block = false;
   untuned.kernels.tuning = -1;
   flyx_bmodel m(tuned), defaults(untuned);
   describe_decode_once_mlp(m);
@@ -5192,6 +5193,7 @@ void prefill_steps_state_their_carves() {
   {
     BackendOptions tuned;
     tuned.kernels.tuning = target;  // gate|up decoded once from 385 rows, down from 513
+    tuned.kernels.i8_block = false;
     flyx_bmodel m(tuned);
     describe_decode_once_mlp(m);
     EmbedBlock embed;
@@ -8075,6 +8077,7 @@ void decode_once_workspace_conditional() {
   // below any tuned crossover; exact staging bytes added only when a tuned decode-once matrix activates.
   BackendOptions bo;
   bo.kernels.tuning = -1;  // defaults: no decode-once entries
+  bo.kernels.i8_block = false;  // a GEMM that decodes as it goes needs no staging
   flyx_bmodel m_def(bo);
   m_def.hidden = 5120;
   MlpBlock mlp;

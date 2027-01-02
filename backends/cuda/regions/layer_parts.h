@@ -45,11 +45,12 @@ Launch norm_for(const TIn* x, const Norm& n, const Lin& w, int H, int R, const L
     rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, w.q8_inputs());
   return L;
 }
-// Whether Lin `w` takes the direct float32 -> per-row INT8 prefill GEMM in gemm_blocks
-// (gemm_blocks_i8_row_f32_takes).  A fused producer stages no 8-bit rows for such a GEMM, where they would reach it
-// quantized twice (gemm_presplit's per-row repack): it writes per-row INT8 itself (rmsnorm_row_i8, swiglu_row_i8), or
-// the float32 rows fusion=0's producer writes, and runs gemm (Gate 2).
-bool lin_i8_row_f32_takes(const Lin& w, int K, int R, const Launch& L);
+// The int8 rows gemm makes of a pass's float32 ones for Lin `w` (gemm_blocks_i8_rows), if it does.  A fused producer
+// stages no 8-bit rows of 32-value groups for such a GEMM, other bits than these: it writes these itself (rmsnorm_i8,
+// swiglu_i8), or the float32 rows fusion=0's producer writes, and runs gemm (Gate 2).
+I8Rows lin_i8_rows(const Lin& w, int K, int R, const Launch& L);
+// gemm on rows a producer wrote so.
+void gemm_i8_rows(const Lin& w, int K, const I8Rows& a, float* y, int ldy, int R, bool accumulate, const Launch& L);
 bool lin_present(const Lin& w);
 // A fused prefill pass's x left staged in 8 bits by the HC MIX right before this block (HcMix's pass_up with
 // next_reads_pass_q8): L.scratch's q8 [rows][hidden] and q8_scale [rows][hidden / 32] hold what blocks_stage(x, ...,

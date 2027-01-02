@@ -608,10 +608,10 @@ struct RelAttn {
   void stage_q8(const float* x, const Norm& n) { rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, true); }
 
   // Two projections of one input that both take a prompt pass's staged 8-bit rows: neither one's GEMM takes float32
-  // rows to per-row INT8 (lin_i8_row_f32_takes: staged rows would reach it quantized twice).
+  // rows to per-row INT8 (lin_i8_rows: staged rows would reach it quantized twice).
   bool pass_pair_q8(const Lin& w, const Lin& companion) const {
-    return w.q8_inputs() && companion.q8_inputs() && !lin_i8_row_f32_takes(w, H, R, L) &&
-           !lin_i8_row_f32_takes(companion, H, R, L);
+    return w.q8_inputs() && companion.q8_inputs() && !lin_i8_rows(w, H, R, L) &&
+           !lin_i8_rows(companion, H, R, L);
   }
 
   // A projection and where it goes: out [R][N], ld_out apart.
@@ -828,7 +828,7 @@ struct RelAttn {
   // where gemm takes that projection's float32 rows to per-row INT8 (8-bit rows would reach it quantized twice).
   bool flash_writes_q8(const KvRef& kv) const {
     return ko.attn_out_q8 && fused && !ps.round && !L.round_rows && R > FLYX_MAX_ROWS && a.w_o.q8_inputs() &&
-           !lin_i8_row_f32_takes(a.w_o, q_dim, R, L) && hd % 32 == 0 && dr <= 64 && ko.attention != kAttnSplit &&
+           !lin_i8_rows(a.w_o, q_dim, R, L) && hd % 32 == 0 && dr <= 64 && ko.attention != kAttnSplit &&
            kv.fp8();
   }
 

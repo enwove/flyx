@@ -443,6 +443,7 @@ const std::vector<OptionSpec>& option_specs() {
       pairs_opt("moe_pairs_f16"),
       flag_opt("q8_tma", &K::q8_tma),
       names_opt("i8_row", &K::i8_row, {{"0", 0}, {"1", 1}, {"2", 2}}),
+      flag_opt("i8_block", &K::i8_block),
       whole_opt("warm", &K::warm, {0, INT_MAX, warm_takes}),
       names_opt("expert_prefetch", &K::expert_prefetch, {{"0", 0}, {"1", 1}, {"2", 2}}),
       whole_opt("guess", &K::guess, {0, 15}),

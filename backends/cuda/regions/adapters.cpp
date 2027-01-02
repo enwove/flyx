@@ -227,7 +227,7 @@ void norm_project_adapted(const RowView& rv, int R, const Norm& n, const Lin& w,
     return;
   }
   const Launch& L = rv.L;
-  if (fused && lin_i8_row_f32_takes(w, H, R, L)) fused = false;  // the GEMM reads the norm's float32 rows
+  if (fused && lin_i8_rows(w, H, R, L)) fused = false;  // the GEMM reads the norm's float32 rows
   if (fused) rmsnorm_split(rv.b.x, H, n.w, n.offset, n.eps, R, H, L, w.q8_inputs(), rv.b.h, lin_hi_only(w));
   else rmsnorm(rv.b.x, H, n.w, n.offset, n.eps, rv.b.h, H, R, H, L.st);
   lora_begin(rv, l.down_in(), l.in_rank, rv.b.h, H, H, R, L);

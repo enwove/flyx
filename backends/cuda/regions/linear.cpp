@@ -3,6 +3,7 @@
 #include <mutex>
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 
 namespace flyx::cuda {
 
@@ -136,6 +137,12 @@ void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy
     if (W.blk.size() == 1 && !bias) {
       gemm_blocks(x, ldx, W.blk[0], K, y, ldy, rows, accumulate, L);
       return;
+    }
+    const int runs = int(W.blk.size());
+    if (const I8Rows a = gemm_blocks_i8_rows(W.blk.data(), runs, K, rows, L); a.blocks) {
+      i8_quant(x, ldx, rows, K, a, L);
+      gemm_blocks_i8(W.blk.data(), runs, K, a, y, ldy, rows, accumulate, L);
+      return add_b();
     }
     blocks_stage(x, ldx, K, rows, L, W.blk[0].q8);
     return gemm_packed(W, K, y, ldy, rows, accumulate, L, bias);

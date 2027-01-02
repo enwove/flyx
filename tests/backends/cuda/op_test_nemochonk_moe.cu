@@ -773,8 +773,7 @@ void test_mlp_relu2() {
   wide.scratch = &sc;
   if (gemm_i8_row_tma_supported())
     expect_true("mlp_relu2 rows 520: up and down take float32 rows to per-row INT8",
-                gemm_blocks_i8_row_f32_takes(w_up, H, kWide, wide) &&
-                    gemm_blocks_i8_row_f32_takes(w_dn, I, kWide, wide));
+                gemm_blocks_i8_rows(&w_up, 1, H, kWide, wide) && gemm_blocks_i8_rows(&w_dn, 1, I, kWide, wide));
   Vec xw = randv(size_t(kWide) * H, 1e4);
   for (double& a : xw) a = double(float(a));
   float* dxw = up(xw);

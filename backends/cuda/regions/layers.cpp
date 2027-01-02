@@ -11,15 +11,18 @@ bool norm_a4(const Lin& w, int H, int R, const Launch& L) {
          rmsnorm_nvfp4_takes(H);
 }
 
-bool lin_i8_row_f32_takes(const Lin& w, int K, int R, const Launch& L) {
-  return w.packed() && w.blk.size() == 1 && gemm_blocks_i8_row_f32_takes(w.blk[0], K, R, L);
+I8Rows lin_i8_rows(const Lin& w, int K, int R, const Launch& L) {
+  return w.packed() ? gemm_blocks_i8_rows(w.blk.data(), int(w.blk.size()), K, R, L) : I8Rows{};
+}
+
+void gemm_i8_rows(const Lin& w, int K, const I8Rows& a, float* y, int ldy, int R, bool accumulate, const Launch& L) {
+  gemm_blocks_i8(w.blk.data(), int(w.blk.size()), K, a, y, ldy, R, accumulate, L);
 }
 
 void norm_project(const float* x, float* h, float* out, int ld_out, int R, const Norm& n, const Lin& w, int N, int H,
                   const Launch& L, bool fused) {
-  if (fused && lin_i8_row_f32_takes(w, H, R, L)) {
-    if (w.blk[0].rows == N && rmsnorm_row_i8(x, H, n.w, n.offset, n.eps, R, H, L.scratch->q8, L.scratch->row_scale, L))
-      return gemm_blocks_i8_row_staged(w.blk[0], H, out, ld_out, R, false, L);
+  if (const I8Rows a = lin_i8_rows(w, H, R, L); fused && a) {
+    if (rmsnorm_i8(x, H, n.w, n.offset, n.eps, R, H, a, L)) return gemm_i8_rows(w, H, a, out, ld_out, R, false, L);
     fused = false;  // the GEMM reads the norm's float32 rows
   }
   if (fused) {

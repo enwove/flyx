@@ -2473,7 +2473,7 @@ struct StagedX {
   bool moe_q8 = false;    // in rv.b.moe_sc: the contiguous 8-bit expert layout (moe_mins: with its minima)
   bool moe_mins = false;
   // In L.scratch's q8 and row_scale, per-row INT8, for the GDN or squared-ReLU MLP right after an HC READ
-  // (gemm_blocks_i8_row_staged): x's float32 rows are then not written, and the body overwrites them unread.
+  // (gemm_blocks_i8): x's float32 rows are then not written, and the body overwrites them unread.
   bool i8_row = false;
 };
 

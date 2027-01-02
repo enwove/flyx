@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // What a model's rounds and prompt passes ask of their row buffers (RowNeeds), from its blocks and state table.
 #include "backends/cuda/block_weights.h"
+#include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 #include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/runtime/row_buffers.h"
@@ -58,9 +59,11 @@ void decode_once_stage_need(const flyx_bmodel* m, int rows, size_t* codes_bytes,
   *codes_bytes = 0;
   *scales_bytes = 0;
   if (!m || rows <= FLYX_MAX_ROWS) return;
-  const int tuning = m->opt.kernels.tuning;
+  const KernelOptions& kernels = m->opt.kernels;
   const auto take_mat = [&](const BlockMat& w, int K) {
-    if (!w.q8 || w.rows <= 0 || K <= 0 || rows < gemm_blocks_decode_once_min_rows(tuning, w.dtype, w.rows, K)) return;
+    if (!w.q8 || w.rows <= 0 || K <= 0 || i8_block_weights(kernels, w, K) ||  // that GEMM decodes as it goes
+        rows < gemm_blocks_decode_once_min_rows(kernels.tuning, w.dtype, w.rows, K))
+      return;
     *codes_bytes = std::max(*codes_bytes, gemm_blocks_decode_once_codes_bytes(w.dtype, w.rows, K));
     *scales_bytes = std::max(*scales_bytes, gemm_blocks_decode_once_scales_bytes(w.dtype, w.rows, K));
   };
