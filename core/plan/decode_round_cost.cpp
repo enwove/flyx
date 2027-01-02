@@ -10,6 +10,7 @@
 #include "core/interfaces/op_sizing.h"
 #include "core/plan/pageable_stage.h"
 #include "core/plan/prefill_pricing.h"
+#include "flyx/cold_split.h"
 
 namespace flyx::plan {
 
@@ -69,7 +70,7 @@ struct RoutedReads {
   double cpu = 0.0;             // bytes the CPU computes with
   double cpu_experts = 0.0;
   double cpu_share = 0.0, share = 0.0;  // the routes to those, and to all
-  int cpu_layer = -1;
+  int cpu_layer = -1, cpu_candidates = 0;
 
   // Group `o` in `calls` calls of `rows` rows, each row routing to top_k of its layer's experts (<= 0: unknown, and the
   // use states what a call reads of an average group). Only target steps can place whole groups on the CPU.
@@ -94,6 +95,7 @@ struct RoutedReads {
       cpu_experts += experts * touched;
       cpu_share += of_layer;
       cpu_layer = o.owner.index;
+      cpu_candidates += count;
     } else if (pageable(model, o)) {
       staged_ms += calls * group_touch_probability(of_layer, count, top_k, rows) *
                    (model.speeds->pcie_transfer_ms(o.bytes, /*host_to_device=*/true, /*pinned=*/false) +
@@ -106,6 +108,18 @@ struct RoutedReads {
 
   double pinned_ms(const HardwareSpeeds& speeds) const {
     return pinned > 0.0 ? speeds.price_cold_read_ms(/*hot_ms=*/0.0, pinned, pinned_experts) : 0.0;
+  }
+
+  flyx_cold_split cpu_split(const WalkPlan& walk) const {
+    const size_t layer = size_t(cpu_layer);
+    return layer < walk.cold_splits.size() ? walk.cold_splits[layer] : flyx_cold_split{};
+  }
+
+  // Only a forced split whose largest possible handoff fits assigns every cold read to the CPU.
+  bool fixed_cpu_reads(const DecodeRoundModel& model, int rows, int top_k) const {
+    if (!cpu_candidates) return true;
+    if (cpu_split(*model.walk).gpu_read_ns || !cold_split::can_publish(rows, top_k)) return false;
+    return std::min(cpu_candidates, rows * top_k) <= cold_split::kHybridMaxJobs;
   }
 
  private:
@@ -141,15 +155,26 @@ class RoundPrice {
 
   std::optional<ReadBytes> reads() const {
     if (hosted_fetch_bytes() > 0.0) return {};
+    const auto cached = [&](int layer) {
+      return cached_layer(model_, layer) || model_.cache_misses.contains(layer);
+    };
     ReadBytes sum;
     for (size_t s = 0; s < m_.steps.size(); ++s) {
-      if (!target_step(m_.steps[s])) continue;
+      const ResourceStep& st = m_.steps[s];
+      // The clock includes the drafter when it ran. Its expert banks have no target layer step.
+      if (st.kind == StepKind::drafter_round && model_.draft_steps.value_or(0.0) > 0.0) {
+        bool uses_cache = false;
+        each_use(m_, st, [&](const ResourceObject& o, const interfaces::StepUse&) {
+          if (routed_group(o) && cached(o.owner.index)) uses_cache = true;
+        });
+        if (uses_cache) return {};
+      }
+      if (!target_step(st)) continue;
       // Even initially resident experts can be evicted. Fitting predicted misses as GPU reads credits
       // the GPU with the CPU's work too and can price the CPU out of the next layout.
-      const int layer = m_.steps[s].physical_layer;
-      if (cached_layer(model_, layer) || model_.cache_misses.contains(layer)) return {};
+      if (cached(st.physical_layer)) return {};
       const StepPrice p = step(s);
-      if (p.off.layer >= 0 || p.stages || p.scans) return {};
+      if (!p.fixed_reads) return {};
       sum.device_bytes += p.reads.device_bytes;
       sum.host_bytes += p.reads.host_bytes;
       sum.cpu_bytes += p.reads.cpu_bytes;
@@ -168,7 +193,7 @@ class RoundPrice {
     OffDevice off;
     bool holds_link = false;  // it reads host memory in place over the link
     bool stages = false;      // it copies pageable experts to the device
-    bool scans = false;       // it reads K/V through a low-bit copy
+    bool fixed_reads = false;  // its placement and reads suffice for bandwidth calibration
     int launches = 1;
     ReadBytes reads;
   };
@@ -185,7 +210,7 @@ class RoundPrice {
     p.ms += p.off.cpu_ms + speeds_.price_step_compute_ms(w, rows_);
     p.holds_link = r.in_place + r.experts.pinned > 0.0;
     p.stages = r.experts.staged_ms > 0.0;
-    p.scans = r.scans;
+    p.fixed_reads = p.off.layer < 0 && !p.stages && !r.scans && r.experts.fixed_cpu_reads(model_, rows_, w.moe_top_k);
     p.reads = {.device_bytes = w.weight_read_bytes + w.kv_read_bytes,
                .host_bytes = r.in_place + r.experts.pinned + (kv - w.kv_read_bytes),
                .cpu_bytes = r.experts.cpu};
@@ -274,8 +299,7 @@ class RoundPrice {
     const double hot_ms = std::max(r.device / std::max(speeds_.gpu_hbm_bytes_per_ms, 1.0),
                                    hot_flops / std::max(speeds_.effective_flops_per_ms(rows_), 1.0));
     w->compute_flops = std::max(w->attn_flops, w->compute_flops - cold_routes * w->moe_flops_per_route);
-    const auto& splits = model_.walk->cold_splits;
-    flyx_cold_split costs = size_t(r.cpu_layer) < splits.size() ? splits[size_t(r.cpu_layer)] : flyx_cold_split{};
+    flyx_cold_split costs = r.cpu_split(*model_.walk);
     const bool take_all = !costs.gpu_read_ns;  // the plan states no costs: the user's choice
     if (take_all) costs = speeds_.cold_split_costs(r.cpu / r.cpu_experts, w->moe_flops_per_route, w->moe_hidden);
     const double both_ms =

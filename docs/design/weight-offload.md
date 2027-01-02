@@ -921,6 +921,8 @@ for a cache fill. Ties, absent counts and fixed shares use the first route in th
   mailbox only if a row missing all its experts could benefit. Missing rates or workers keep work on the GPU.
   Estimated cache misses help compare layouts. They cannot tell how many experts the GPU copied or the
   CPU computed, so rounds that use this estimate do not update the planner's bandwidth regression.
+  This also covers a running drafter's expert cache. A lookup runs no drafter. For uncached experts,
+  only a fixed CPU assignment that fits the mailbox can supply the CPU read count.
   The router prices prefixes of that order, including contention and handoff. For a prefix with one row
   per expert, the measured one-row rate already includes both projections and the activation. A prefix
   with a repeated expert also pays the arithmetic bound from the multi-row probe. The probes warm up

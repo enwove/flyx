@@ -414,6 +414,16 @@ void drafter_experts_apart() {
 
   WalkPlan wp = resident(x);
   const interfaces::ModuleNode* node = &tree;
+  const ExpertGroupShares routed(m, nullptr);
+  const std::vector<int> cached = {kOwn};
+  DecodeRoundModel round{.manifest = &m, .walk = &wp, .estimate = estimate(), .shares = &routed, .speeds = &sp,
+                         .cache_layers = &cached};
+  check(decode_round_reads(round, kRoundRows, 64).has_value(), "an idle drafter leaves the target's reads alone");
+  round.draft_steps = 3;
+  check(!decode_round_reads(round, kRoundRows, 64), "a drafter's own cache changes the measured round");
+  round.cache_layers = nullptr;
+  round.cache_misses = {{kOwn, 0.5}};
+  check(!decode_round_reads(round, kRoundRows, 64), "the drafter's predicted misses cannot measure bandwidth");
   const auto price = [&] {
     const ExpertGroupShares shares(m, nullptr);
     return price_drafter_reads({.manifest = &m, .walk = &wp, .shares = &shares, .speeds = &sp, .tree = node});
@@ -544,11 +554,22 @@ void reads_by_where_they_are() {
   to_cpu(&cpu, x.g1);
   dense.keep[size_t(x.dense)] = Keep::host_read;
   hosted.keep[size_t(x.kv)] = Keep::host_read;
-  const auto in_place = at(cold, 4), on_cpu = at(cpu, 4);
+  const auto in_place = at(cold, 4), on_cpu = at(cpu, 1);
   check(in_place && near(in_place->host_bytes, group * touch) && near(in_place->device_bytes, all - group * touch),
         "half the experts in host memory: half the experts' bytes over the link");
-  check(on_cpu && near(on_cpu->cpu_bytes, group * touch) && on_cpu->host_bytes == 0.0,
-        "computed by the CPU: its bytes, none over the link");
+  check(on_cpu && near(on_cpu->cpu_bytes, group * kTopK / kExperts) && on_cpu->host_bytes == 0.0,
+        "the forced CPU split fits, so none of its bytes cross the link");
+  check(!at(cpu, 4), "more routes than the mailbox holds can leave cold experts on the GPU");
+  Model few = x;
+  few.m.objects[size_t(x.g1)].expert_count = 8;
+  const ExpertGroupShares few_shares(few.m, nullptr);
+  DecodeRoundModel small{.manifest = &few.m, .walk = &cpu, .estimate = estimate(), .shares = &few_shares,
+                         .speeds = &sp};
+  check(decode_round_reads(small, 4, 64).has_value(), "all eight CPU candidates fit despite repeated routes");
+  check(!decode_round_reads(small, 32, 64), "a wide lookup can exceed the mailbox even with few CPU candidates");
+  cpu.cold_splits.resize(kLayer + 1);
+  cpu.cold_splits[kLayer].gpu_read_ns = 100;
+  check(!at(cpu, 1), "an automatic split decides how many CPU jobs to publish after routing");
   const std::vector<int> cached = {kLayer}, other = {kLayer + 1};
   check(!at(cold, 4, &cached), "a cache's estimated misses cannot measure the GPU's host read rate");
   check(!at(res, 4, &cached), "a shared cache can evict experts that start on the device");

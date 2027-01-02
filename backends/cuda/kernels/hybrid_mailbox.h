@@ -10,8 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "core/interfaces/hybrid_limits.h"
-#include "flyx/backend_types.h"
+#include "flyx/cold_split.h"
 
 #if defined(__CUDACC__)
 #define FLYX_HYBRID_HD __host__ __device__
@@ -21,11 +20,11 @@
 
 namespace flyx::cuda {
 
-constexpr int kHybridMaxRows = 16;  // a round's rows (FLYX_MAX_ROWS)
-using interfaces::kHybridMaxJobs;  // experts one layer visit hands the CPU at most (the planner prices the same)
+using cold_split::kHybridMaxJobs;
+using cold_split::kHybridMaxRows;
+using cold_split::kHybridPublishPairs;
 // A visit's CPU pairs: an expert takes a row at most once.
 constexpr int kHybridMaxPairs = kHybridMaxJobs * kHybridMaxRows;
-constexpr int kHybridPublishPairs = 256;  // a round's pairs a publish takes: its block's threads
 constexpr uint32_t kHybridRefused = 0x80000000u;  // ticket: the CPU did not compute this generation
 // The generation after `gen`: 31 bits, from 1, past 0x7fffffff back to 1 (0: a new mailbox, nothing rung), so a
 // refused ticket (gen | kHybridRefused) never equals an answered one however long a sequence decodes.  Unmasked, the

@@ -6,7 +6,6 @@
 #include <limits>
 #include <numeric>
 
-#include "core/interfaces/hybrid_limits.h"
 #include "flyx/backend_abi.h"
 #include "flyx/cold_split.h"
 
@@ -216,7 +215,7 @@ double HardwareSpeeds::expected_split_ms(const flyx_cold_split& p, int rows, int
     const int pairs = std::clamp(int(std::lround(n * routes / mean)), n, std::min(total, rows * n));
     const int hot_pairs = total - pairs;
     const int hot = std::min(hot_pairs, int(std::lround(hot_ms * 1e6 / std::max(1u, p.resident_ns))));
-    int jobs[interfaces::kHybridMaxJobs]{};
+    int jobs[cold_split::kHybridMaxJobs]{};
     const int cap = std::min(n, int(std::size(jobs)));
     for (int j = 0; j < cap; ++j) jobs[j] = pairs / n + (j >= n - pairs % n);
     const int k = take_all ? cap : cold_split::choose(p, rows, hot, hot_pairs, n, pairs, jobs, cap);

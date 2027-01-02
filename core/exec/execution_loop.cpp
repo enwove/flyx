@@ -626,7 +626,7 @@ bool UnifiedExecutionLoop::sample_decode_round(double round_ms) {
   return granted;
 }
 
-std::optional<plan::ReadBytes> UnifiedExecutionLoop::round_reads(int rows, int64_t ctx) const {
+std::optional<plan::ReadBytes> UnifiedExecutionLoop::round_reads(int rows, int64_t ctx, int draft_steps) const {
   const PlanAllocator* const a = ctx_.allocator;
   const plan::UnifiedPlan* const layout =
       bound() && a->active_phase() == 1 ? ctx_.planner->published_layout(a->active_layout_hash()) : nullptr;
@@ -640,6 +640,7 @@ std::optional<plan::ReadBytes> UnifiedExecutionLoop::round_reads(int rows, int64
   round.speeds = ctx_.speeds;
   round.dense_cpu = &ctx_.dense_cpu_fits;
   round.cache_layers = &a->expert_cache_live_layers();
+  if (draft_steps > 0) round.draft_steps = draft_steps;
   round.kv_geometry = layout->manifest_req.kv_geometry.get();
   return plan::decode_round_reads(round, rows, ctx);
 }

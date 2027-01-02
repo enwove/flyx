@@ -211,7 +211,7 @@ void hybrid_publish(HybridPublish a, cudaStream_t st) {
     sums = !f32 && (moe_q8_mins(a.gate_up) || (a.up.n_experts && moe_q8_mins(a.up)));
   }
   a.in = f32 ? HybridRows{a.in.x} : HybridRows{nullptr, a.in.q8_a, a.in.q8_d, sums ? a.in.q8_s : nullptr};
-  if (a.rows < 1 || a.rows > kHybridMaxRows || a.rows * a.top_k > kHybridPublishPairs ||
+  if (!cold_split::can_publish(a.rows, a.top_k) ||
       !(f32 ? a.in.x != nullptr : a.in.q8_a && a.in.q8_d && (a.in.q8_s || !sums)) ||
       (w.down_dtype && !w.gateless && !moe_act_base(a.act)) || !hybrid_work_fits(w, a.box->K_max, a.box->N_max))
     throw std::logic_error("hybrid_publish: a round the mailbox does not take");

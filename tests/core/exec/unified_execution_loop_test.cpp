@@ -5411,7 +5411,7 @@ void test_prompt_off_decode_layouts_a_pass_cannot_read() {
     flyx::test::check(c.holds(rig.allocator), what + ": the decode layout is of the case");
     flyx::test::check(rig.allocator.decode_ring() == c.ring,
                       what + (c.ring ? ": its rounds run through a ring" : ": no ring"));
-    const std::optional<ReadBytes> reads = loop.round_reads(1, 601);
+    const std::optional<ReadBytes> reads = loop.round_reads(1, 601, 0);
     constexpr double kEmbeddingRow = 4096.0;  // kept in host memory, read in place
     flyx::test::check(c.ring ? !reads : reads && reads->cpu_bytes > 0.0 && reads->host_bytes == kEmbeddingRow,
                       what + (c.ring ? ": a round's reads, copied beside its work, say nothing of its time"
@@ -5422,7 +5422,7 @@ void test_prompt_off_decode_layouts_a_pass_cannot_read() {
     flyx::test::check(loop.prepare_step(rig.work(0, 40, false)).ok && rig.allocator.active_phase() == 0 &&
                           rig.allocator.decode_ring() == c.ring,
                       what + ": the prompt's own layout leaves the decode layout's ring as it was");
-    flyx::test::check(!loop.round_reads(1, 601), what + ": no round's reads where a prompt's layout is published");
+    flyx::test::check(!loop.round_reads(1, 601, 0), what + ": no round's reads where a prompt's layout is published");
   }
 }
 
