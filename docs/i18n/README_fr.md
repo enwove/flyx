@@ -36,6 +36,7 @@
 
 ## À la une
 
+- **`v0.4.4`** — Décodage plus rapide quand un modèle ne tient pas sur la carte (un seul cache d'experts pour toutes les couches, dont les experts échangent leur place avec la RAM ; couches denses transférées régulièrement au fil du tour), planification selon la durée de la réponse (`--workload auto|chat|agent|batch`), prompts plus rapides pour Mistral 5 Nano à 256K, Gemma 4 NVFP4 et, sur les cartes RTX 50, les quantifications K et I au format GGUF, un budget de mémoire GPU qui suit les autres programmes, un correctif pour les images endommagées dans les PDF qui pouvaient arrêter le serveur, et de nouveaux [benchmarks 256K](../benchmarks.md) sur six modèles.
 - **`v0.4.3`** — Mistral 5 (NemoChonk Nano et Flash : texte, MTP et vision), une console de bureau native à la place du tableau de bord web, `--auto`, qui choisit le format K/V et les drafters selon ce qui tient en mémoire et ce qui a été mesuré, décodage spéculatif 1,8 à 2,5× plus rapide quand le modèle et son drafter ne tiennent pas sur la carte, Gemma 4 plus rapide, LoRA à rang par couche linéaire et en 4 bits, `logprobs` et `/v1/score`, et un `.exe` Windows plus petit (82.7 Mo).
 - **`v0.4.2`** — Nemotron-H MoE (`Nemotron-3-Nano-30B-A3B`, Cascade-3), Gemma 4 E2B/E4B sur CUDA, cache K/V `--kv nvfp4` 4 bits (par défaut sur Muse Glimmer 1.5, en option pour l'attention standard et QSA), arbres de brouillon DFlash2 best-first calibrés, sessions à préambule partagé, Muse Q4_K sur GPUs 8–16 Go, importantes accélérations des kernels Blackwell TMA / NVFP4 / flash-prefill / norm et tables d'optimisation mises à jour pour RTX 5070 Ti / 5090.
 - **`v0.4.1`** — Muse Glimmer 1.5 30B (vision, DFlash2 et StrataFlux 2 bits), assistant Gemma 4 et décodage par lots Gemma 4 / gpt-oss / MoE sur CUDA, cache K/V FP8 par défaut, mode hybride par panneaux CPU Q4_K pour le déchargement dense et MoE, importantes accélérations des kernels Qwen4 / Muse / Strata et tables d'optimisation vérifiées pour RTX 5070 Ti / 5090 / 4090 / H100 / A100.
@@ -90,7 +91,7 @@ Vitesse de décodage en tokens/s (`v0.4.1`, greedy, cache K/V FP8), vérifiée s
 
 Téléchargez la dernière version sur [GitHub Releases](https://github.com/enwove/flyx/releases) — seul un pilote NVIDIA (≥ 580) est requis :
 
-- **Windows :** Double-cliquez sur le fichier unique `.exe` (`flyx-0.4.3-windows-x86_64-cuda13.exe` — intègre directement les deux backends et la console native `flyx-ui` sans aucune extraction sur disque). Il démarre `flyx serve` et ouvre automatiquement la console native (en choisissant un autre port libre si `8080` est occupé). Vous pouvez aussi extraire l'archive ZIP (`flyx-0.4.3-windows-x86_64-cuda13.zip`, qui inclut aussi `bin\flyx.exe`, `bin\flyx-ui.exe` et les bindings C/Python) et lancer `.\bin\flyx.exe serve`.
+- **Windows :** Double-cliquez sur le fichier unique `.exe` (`flyx-0.4.4-windows-x86_64-cuda13.exe` — intègre directement les deux backends et la console native `flyx-ui` sans aucune extraction sur disque). Il démarre `flyx serve` et ouvre automatiquement la console native (en choisissant un autre port libre si `8080` est occupé). Vous pouvez aussi extraire l'archive ZIP (`flyx-0.4.4-windows-x86_64-cuda13.zip`, qui inclut aussi `bin\flyx.exe`, `bin\flyx-ui.exe` et les bindings C/Python) et lancer `.\bin\flyx.exe serve`.
 - **Linux / WSL2 :** Extrayez l'archive et lancez :
 
 ```sh
