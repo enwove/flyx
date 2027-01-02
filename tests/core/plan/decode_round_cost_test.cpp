@@ -424,6 +424,12 @@ void drafter_experts_apart() {
   round.cache_layers = nullptr;
   round.cache_misses = {{kOwn, 0.5}};
   check(!decode_round_reads(round, kRoundRows, 64), "the drafter's predicted misses cannot measure bandwidth");
+  round.cache_misses.clear();
+  to_cpu(&wp, e0);
+  check(!decode_round_reads(round, kRoundRows, 64), "a running drafter can hand routed experts to the CPU");
+  round.draft_steps.reset();
+  check(decode_round_reads(round, kRoundRows, 64).has_value(), "an idle drafter hands off no experts");
+  wp = resident(x);
   const auto price = [&] {
     const ExpertGroupShares shares(m, nullptr);
     return price_drafter_reads({.manifest = &m, .walk = &wp, .shares = &shares, .speeds = &sp, .tree = node});
@@ -531,7 +537,7 @@ void drafters_steps_of_a_round() {
 }
 
 void reads_by_where_they_are() {
-  const HardwareSpeeds sp = speeds();
+  HardwareSpeeds sp = speeds();
   const Model x = make();
   const auto at = [&](const WalkPlan& wp, int rows, const std::vector<int>* cached = nullptr) {
     const ExpertGroupShares shares(x.m, nullptr);
@@ -545,7 +551,7 @@ void reads_by_where_they_are() {
   const double kv = 64.0 * double(kKvPerToken), fixed = double(kDenseBytes) + 2.0 * 64.0 * double(kMiB) + kv;
   const double all = fixed + 2.0 * group * touch;
   const auto held = at(res, 4);
-  check(held && near(held->device_bytes, all) && held->host_bytes == 0.0 && held->cpu_bytes == 0.0,
+  check(held && near(held->device_bytes, all) && held->host_bytes == 0.0,
         "every weight and the K/V on the device: all of it read there (" + mib(all) + ")");
   check(at(res, 8)->device_bytes > held->device_bytes, "more rows read more experts");
 
@@ -554,19 +560,13 @@ void reads_by_where_they_are() {
   to_cpu(&cpu, x.g1);
   dense.keep[size_t(x.dense)] = Keep::host_read;
   hosted.keep[size_t(x.kv)] = Keep::host_read;
-  const auto in_place = at(cold, 4), on_cpu = at(cpu, 1);
+  const auto in_place = at(cold, 4);
   check(in_place && near(in_place->host_bytes, group * touch) && near(in_place->device_bytes, all - group * touch),
         "half the experts in host memory: half the experts' bytes over the link");
-  check(on_cpu && near(on_cpu->cpu_bytes, group * kTopK / kExperts) && on_cpu->host_bytes == 0.0,
-        "the forced CPU split fits, so none of its bytes cross the link");
-  check(!at(cpu, 4), "more routes than the mailbox holds can leave cold experts on the GPU");
-  Model few = x;
-  few.m.objects[size_t(x.g1)].expert_count = 8;
-  const ExpertGroupShares few_shares(few.m, nullptr);
-  DecodeRoundModel small{.manifest = &few.m, .walk = &cpu, .estimate = estimate(), .shares = &few_shares,
-                         .speeds = &sp};
-  check(decode_round_reads(small, 4, 64).has_value(), "all eight CPU candidates fit despite repeated routes");
-  check(!decode_round_reads(small, 32, 64), "a wide lookup can exceed the mailbox even with few CPU candidates");
+  sp.cold_layer_caps = {FLYX_COLD_CAP_CPU_GATE_UP};
+  check(!at(cpu, 1), "the CPU can run just gate and up, leaving down on the GPU");
+  sp.cold_layer_caps[0] |= FLYX_COLD_CAP_CPU_WHOLE;
+  check(!at(cpu, 1), "even one forced handoff can fall back to the GPU");
   cpu.cold_splits.resize(kLayer + 1);
   cpu.cold_splits[kLayer].gpu_read_ns = 100;
   check(!at(cpu, 1), "an automatic split decides how many CPU jobs to publish after routing");

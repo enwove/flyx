@@ -281,17 +281,15 @@ class SpeedSample {
   void blend(double* rate, double observed, SpeedParam p) {
     set_rate(rate, blend_rate(*rate, observed, kOnlineEwmaAlpha), p);
   }
-  // A rate the decode layout key reads live (host_read, cpu_cold) moves its estimate, which the live rate takes at the
-  // next version bump: no price moves now.
-  void blend_fitted(double* fitted, double live, double observed, SpeedParam p) {
-    const double next = blend_rate(*fitted > 0.0 ? *fitted : live, sane(observed, p), kOnlineEwmaAlpha);
-    if (next == *fitted) return;
-    *fitted = next;
-    fitted_moved_ = true;
-    s_.stamp_observed(p);
-  }
+  // The decode layout key reads the live rate. Hold its estimate until the next version bump.
   void blend_host_read(double observed) {
-    blend_fitted(&s_.fitted_host_read_bytes_per_ms, s_.host_read_bytes_per_ms, observed, SpeedParam::host_read);
+    double& fitted = s_.fitted_host_read_bytes_per_ms;
+    const double current = fitted > 0.0 ? fitted : s_.host_read_bytes_per_ms;
+    const double next = blend_rate(current, sane(observed, SpeedParam::host_read), kOnlineEwmaAlpha);
+    if (next == fitted) return;
+    fitted = next;
+    fitted_moved_ = true;
+    s_.stamp_observed(SpeedParam::host_read);
   }
 
   // An observed rate stays within [kObservedFloor, kObservedCeil] of the prior or probe it is anchored to.
@@ -318,16 +316,12 @@ class SpeedSample {
   void learn_round() {
     const ReadBytes& reads = *m_.round_reads;
     const auto fit = s_.decode_regression.observe(
-        {reads.device_bytes, reads.host_bytes, reads.cpu_bytes}, m_.compute_ms,
-        {s_.param_anchor(SpeedParam::hbm), s_.param_anchor(SpeedParam::host_read),
-         s_.param_anchor(SpeedParam::cpu_cold)});
+        {reads.device_bytes, reads.host_bytes}, m_.compute_ms,
+        {s_.param_anchor(SpeedParam::hbm), s_.param_anchor(SpeedParam::host_read)});
     ++s_.decode_regression_samples;
     if (fit.identified[0])
       blend(&s_.gpu_hbm_bytes_per_ms, sane(fit.rate_bytes_per_ms[0], SpeedParam::hbm), SpeedParam::hbm);
     if (fit.identified[1]) blend_host_read(fit.rate_bytes_per_ms[1]);
-    if (fit.identified[2])
-      blend_fitted(&s_.fitted_cpu_cold_bytes_per_ms, s_.cpu_cold_bytes_per_ms, fit.rate_bytes_per_ms[2],
-                   SpeedParam::cpu_cold);
   }
 
   bool timed_prompt_kernels() const {
@@ -446,21 +440,13 @@ bool HardwareSpeeds::ingest(const ExecutionMetrics& m, bool allow_version_bump) 
 }
 
 bool HardwareSpeeds::commit_version_if_drifted() {
-  // The estimates of the rates the decode layout key reads live, which those take now: with the bump that re-keys
-  // every plan.
-  const std::pair<double*, double> fitted[] = {{&host_read_bytes_per_ms, fitted_host_read_bytes_per_ms},
-                                               {&cpu_cold_bytes_per_ms, fitted_cpu_cold_bytes_per_ms}};
   bool drifted = anchors_drifted(gemm_anchors, version_anchor_gemm);
   for (const auto& v : kVersioned) drifted = drifted || rate_drifted(this->*v.rate, this->*v.anchor);
-  for (const auto& [live, estimate] : fitted) drifted = drifted || rate_drifted(estimate, *live);
-  if (!drifted) return false;
-  bool repriced = false;
-  for (const auto& [live, estimate] : fitted) {
-    if (!(estimate > 0.0) || estimate == *live) continue;
-    *live = estimate;
-    repriced = true;
+  if (!drifted && !rate_drifted(fitted_host_read_bytes_per_ms, host_read_bytes_per_ms)) return false;
+  if (fitted_host_read_bytes_per_ms > 0.0 && fitted_host_read_bytes_per_ms != host_read_bytes_per_ms) {
+    host_read_bytes_per_ms = fitted_host_read_bytes_per_ms;
+    ++price_revision;
   }
-  if (repriced) ++price_revision;
   anchor_version();
   ++version;
   return true;

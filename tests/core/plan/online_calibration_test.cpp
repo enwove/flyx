@@ -1,12 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Online speed calibration (core/plan/hardware_speeds.h), pure CPU on synthetic rounds:
 //   * provenance: a rate goes prior -> probe -> observed, anchored at its last prior or probe;
-//   * the decode round regression (DecodeRoundRegression): on rounds of several regimes (resident, offloaded,
-//     CPU-cold, wider rounds) it recovers the rates that made them; a rate whose feature never appears, stays
+//   * the decode round regression (DecodeRoundRegression): on resident and offloaded rounds at different widths
+//     it recovers the rates that made them; a rate whose feature never appears, stays
 //     constant, or moves only in step with another stays exactly at its prior or probe; an outlier moves a rate a
 //     bounded step, and no observation leaves [0.25x, 4x] of its anchor;
-//   * the rates the decode layout key reads live (host_read, cpu_cold) take a fit only at a version bump, and a drain
-//     with the bump held (steady decode) moves no version.
+//   * host_read takes its fit only at a version bump. A drain with the bump held (steady decode) moves no
+//     version. The CPU cold rate stays at the probe across version bumps.
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -33,28 +33,28 @@ struct Lcg {
 
 constexpr double kGb = 1.0e9;
 
-// The machine that makes the synthetic rounds: t = hbm / 800 MB/ms + host / 25 MB/ms + cpu / 40 MB/ms + 0.5 ms.
-constexpr double kTrueHbm = 800.0e6, kTrueHost = 25.0e6, kTrueCpu = 40.0e6, kTrueFloorMs = 0.5;
+// The machine that makes the synthetic rounds: t = hbm / 800 MB/ms + host / 25 MB/ms + 0.5 ms.
+constexpr double kTrueHbm = 800.0e6, kTrueHost = 25.0e6, kTrueFloorMs = 0.5;
 
-double round_ms(double hbm, double host, double cpu) {
-  return hbm / kTrueHbm + host / kTrueHost + cpu / kTrueCpu + kTrueFloorMs;
-}
+double round_ms(double hbm, double host) { return hbm / kTrueHbm + host / kTrueHost + kTrueFloorMs; }
 
-// Priors the rounds start from: the probe's rates (conservative_defaults' HBM 600 MB/ms, host read 50), CPU cold 25.
+constexpr std::array kPriors = {600.0e6, 50.0e6};
+constexpr double kCpuProbe = 40.0e6;
+
 HardwareSpeeds speeds_with_priors() {
   HardwareSpeeds sp = HardwareSpeeds::conservative_defaults();
-  sp.cpu_cold_bytes_per_ms = 25.0e6;
+  sp.cpu_cold_bytes_per_ms = kCpuProbe;
   sp.stamp_probe(SpeedParam::hbm);
   sp.stamp_probe(SpeedParam::host_read);
   sp.stamp_probe(SpeedParam::cpu_cold);
   return sp;
 }
 
-ExecutionMetrics decode_round(double hbm, double host, double cpu, double ms) {
+ExecutionMetrics decode_round(double hbm, double host, double ms) {
   ExecutionMetrics m;
   m.rows = 1;
   m.is_decode_round = true;
-  m.round_reads = ReadBytes{.device_bytes = hbm, .host_bytes = host, .cpu_bytes = cpu};
+  m.round_reads = ReadBytes{.device_bytes = hbm, .host_bytes = host};
   m.compute_ms = ms;
   return m;
 }
@@ -96,76 +96,66 @@ void test_provenance_prior_probe_observed() {
 }
 
 void test_regression_converges_on_many_regimes() {
-  // The regression alone: 600 rounds across resident (host 0), offloaded (host read), CPU-cold and wider rounds
-  // (more bytes everywhere), +/-1% noise.  It recovers every rate and the floor.
+  // The regression alone: 600 resident and offloaded rounds, narrow and wide, with +/-1% noise.
   DecodeRoundRegression reg;
-  const std::array<double, 3> priors = {600.0e6, 50.0e6, 25.0e6};
   Lcg rng{7};
   DecodeRoundRegression::Fit fit;
   for (int i = 0; i < 600; ++i) {
     const int regime = i % 4;
-    const double width = 1.0 + 3.0 * rng.next();
-    const double hbm = (2.0 + 6.0 * rng.next()) * kGb * (regime == 3 ? width : 1.0);
-    const double host = (regime == 1 || regime == 3) ? (0.05 + 0.3 * rng.next()) * kGb : 0.0;
-    const double cpu = (regime == 2 || regime == 3) ? (0.02 + 0.2 * rng.next()) * kGb : 0.0;
+    const double width = regime >= 2 ? 1.0 + 3.0 * rng.next() : 1.0;
+    const double hbm = (2.0 + 6.0 * rng.next()) * kGb * width;
+    const double host = (regime == 1 || regime == 3) ? (0.05 + 0.3 * rng.next()) * kGb * width : 0.0;
     const double noise = 1.0 + 0.02 * (rng.next() - 0.5);
-    fit = reg.observe({hbm, host, cpu}, round_ms(hbm, host, cpu) * noise, priors);
+    fit = reg.observe({hbm, host}, round_ms(hbm, host) * noise, kPriors);
   }
-  check(fit.identified[0] && fit.identified[1] && fit.identified[2], "every rate is identified across regimes");
+  check(fit.identified[0] && fit.identified[1], "both rates are identified across regimes");
   check(near(fit.rate_bytes_per_ms[0], kTrueHbm, 0.02), "the HBM rate is recovered within 2%");
   check(near(fit.rate_bytes_per_ms[1], kTrueHost, 0.02), "the host read rate is recovered within 2%");
-  check(near(fit.rate_bytes_per_ms[2], kTrueCpu, 0.03), "the CPU cold rate is recovered within 3%");
   check(std::fabs(fit.intercept_ms - kTrueFloorMs) < 0.25, "the round floor is recovered");
 
-  // Through HardwareSpeeds: HBM moves live; host read and CPU cold wait in their fitted values for a version bump,
-  // which a drain allowed to bump commits.
+  // Through HardwareSpeeds, HBM moves live and host read waits for a version bump.
   HardwareSpeeds sp = speeds_with_priors();
   const uint64_t v0 = sp.version;
-  const double host_live0 = sp.host_read_bytes_per_ms, cpu_live0 = sp.cpu_cold_bytes_per_ms;
+  const double host_live0 = sp.host_read_bytes_per_ms;
   SpeedFeedbackQueue q(4096);
   Lcg rng2{11};
   for (int i = 0; i < 600; ++i) {
-    const int regime = i % 4;
     const double hbm = (2.0 + 6.0 * rng2.next()) * kGb;
-    const double host = (regime == 1 || regime == 3) ? (0.05 + 0.3 * rng2.next()) * kGb : 0.0;
-    const double cpu = (regime == 2 || regime == 3) ? (0.02 + 0.2 * rng2.next()) * kGb : 0.0;
-    q.push(decode_round(hbm, host, cpu, round_ms(hbm, host, cpu)));
+    const double host = (i % 2) ? (0.05 + 0.3 * rng2.next()) * kGb : 0.0;
+    q.push(decode_round(hbm, host, round_ms(hbm, host)));
   }
   // Steady decode drains with the bump held: rates refine in place, the version and the live host rates do not move.
   while (q.pending() > 0) q.drain_into(&sp, 4, /*allow_version_bump=*/false);
   check(sp.version == v0, "a held drain bumps no version");
-  check(sp.host_read_bytes_per_ms == host_live0 && sp.cpu_cold_bytes_per_ms == cpu_live0,
+  check(sp.host_read_bytes_per_ms == host_live0 && sp.cpu_cold_bytes_per_ms == kCpuProbe,
         "a held drain leaves the live host read and CPU cold rates the decode key reads");
   check(near(sp.gpu_hbm_bytes_per_ms, kTrueHbm, 0.03), "HBM converges live to the round's rate");
   check(near(sp.fitted_host_read_bytes_per_ms, kTrueHost, 0.03), "the fitted host read rate converges");
-  check(near(sp.fitted_cpu_cold_bytes_per_ms, kTrueCpu, 0.04), "the fitted CPU cold rate converges");
   check(source_of(sp, SpeedParam::host_read) == ParamProvenance::kObserved, "a fitted host read is an observation");
   check(sp.decode_regression_samples == 600, "every round entered the regression");
 
-  // The next wide pass's drain (allowed) commits them with one version bump.
+  // The next wide pass's drain commits the host read fit with one version bump.
   check(q.drain_into(&sp) == 0, "nothing left to drain");
   check(sp.version == v0 + 1, "the deferred drift commits one version bump");
-  check(sp.host_read_bytes_per_ms == sp.fitted_host_read_bytes_per_ms &&
-            sp.cpu_cold_bytes_per_ms == sp.fitted_cpu_cold_bytes_per_ms,
-        "the commit hands the fitted rates to the live ones");
+  check(sp.host_read_bytes_per_ms == sp.fitted_host_read_bytes_per_ms, "the commit applies the fitted host read rate");
+  check(sp.cpu_cold_bytes_per_ms == kCpuProbe && source_of(sp, SpeedParam::cpu_cold) == ParamProvenance::kProbe,
+        "the CPU cold rate retains its probe value and provenance across the version bump");
   check(sp.version_anchor_hbm == sp.gpu_hbm_bytes_per_ms, "the commit re-anchors the versioned rates");
   check(!sp.commit_version_if_drifted() && sp.version == v0 + 1, "with no drift left, nothing more commits");
 }
 
 void test_unidentified_rates_stay_anchored() {
   Lcg rng{3};
-  // 1. Resident only: host read and CPU cold never appear.  HBM varies with context (K/V growth): identified.
+  // 1. Resident only: host reads never appear. HBM varies with context (K/V growth): identified.
   {
     HardwareSpeeds sp = speeds_with_priors();
     const HardwareSpeeds before = sp;
     for (int i = 0; i < 300; ++i) {
       const double hbm = (3.0 + 2.0 * rng.next()) * kGb;
-      sp.ingest(decode_round(hbm, 0.0, 0.0, round_ms(hbm, 0.0, 0.0)));
+      sp.ingest(decode_round(hbm, 0.0, round_ms(hbm, 0.0)));
     }
     check(sp.fitted_host_read_bytes_per_ms == 0.0 && sp.host_read_bytes_per_ms == before.host_read_bytes_per_ms,
           "a host read never seen stays at its probe");
-    check(sp.fitted_cpu_cold_bytes_per_ms == 0.0 && sp.cpu_cold_bytes_per_ms == before.cpu_cold_bytes_per_ms,
-          "a CPU cold rate never seen stays at its probe");
     check(source_of(sp, SpeedParam::host_read) == ParamProvenance::kProbe,
           "an unidentified rate keeps its probe provenance");
     check(near(sp.gpu_hbm_bytes_per_ms, kTrueHbm, 0.05), "HBM is identified where it varies");
@@ -177,9 +167,9 @@ void test_unidentified_rates_stay_anchored() {
     for (int i = 0; i < 300; ++i) {
       const double hbm = (3.0 + 2.0 * rng.next()) * kGb;
       const double host = 0.2 * kGb;
-      sp.ingest(decode_round(hbm, host, 0.0, round_ms(hbm, host, 0.0)));
+      sp.ingest(decode_round(hbm, host, round_ms(hbm, host)));
     }
-    const auto fit = sp.decode_regression.fit({600.0e6, 50.0e6, 25.0e6});
+    const auto fit = sp.decode_regression.fit(kPriors);
     check(!fit.identified[1] && fit.partial_cv[1] < 1.0e-3, "a constant host read is not identified");
     check(sp.fitted_host_read_bytes_per_ms == 0.0 && sp.host_read_bytes_per_ms == before.host_read_bytes_per_ms,
           "a constant host read stays at its probe");
@@ -189,9 +179,8 @@ void test_unidentified_rates_stay_anchored() {
   {
     HardwareSpeeds sp = speeds_with_priors();
     const HardwareSpeeds before = sp;
-    for (int i = 0; i < 300; ++i) sp.ingest(decode_round(4.0 * kGb, 0.1 * kGb, 0.05 * kGb, 9.0));
-    check(sp.gpu_hbm_bytes_per_ms == before.gpu_hbm_bytes_per_ms &&
-              sp.fitted_host_read_bytes_per_ms == 0.0 && sp.fitted_cpu_cold_bytes_per_ms == 0.0,
+    for (int i = 0; i < 300; ++i) sp.ingest(decode_round(4.0 * kGb, 0.1 * kGb, 9.0));
+    check(sp.gpu_hbm_bytes_per_ms == before.gpu_hbm_bytes_per_ms && sp.fitted_host_read_bytes_per_ms == 0.0,
           "one regime identifies no rate");
     check(sp.version == before.version && sp.price_revision == before.price_revision, "and revises no price");
   }
@@ -202,7 +191,7 @@ void test_unidentified_rates_stay_anchored() {
     for (int i = 0; i < 300; ++i) {
       const double hbm = (2.0 + 6.0 * rng.next()) * kGb;
       const double host = 0.05 * hbm;
-      fit = reg.observe({hbm, host, 0.0}, round_ms(hbm, host, 0.0), {600.0e6, 50.0e6, 25.0e6});
+      fit = reg.observe({hbm, host}, round_ms(hbm, host), kPriors);
     }
     check(!fit.identified[0] && !fit.identified[1], "collinear features identify neither rate");
   }
@@ -213,7 +202,7 @@ void test_unidentified_rates_stay_anchored() {
     for (int i = 0; i < 7; ++i) {
       const double hbm = (1.0 + 8.0 * rng.next()) * kGb;
       const double host = (0.4 * rng.next()) * kGb;
-      sp.ingest(decode_round(hbm, host, 0.0, round_ms(hbm, host, 0.0)));
+      sp.ingest(decode_round(hbm, host, round_ms(hbm, host)));
     }
     check(sp.gpu_hbm_bytes_per_ms == hbm0 && sp.fitted_host_read_bytes_per_ms == 0.0,
           "no rate moves before kMinSamples rounds");
@@ -226,18 +215,18 @@ void test_outliers_and_bounds() {
   for (int i = 0; i < 400; ++i) {
     const double hbm = (2.0 + 6.0 * rng.next()) * kGb;
     const double host = (i % 2) ? (0.05 + 0.3 * rng.next()) * kGb : 0.0;
-    sp.ingest(decode_round(hbm, host, 0.0, round_ms(hbm, host, 0.0)));
+    sp.ingest(decode_round(hbm, host, round_ms(hbm, host)));
   }
   const double hbm = sp.gpu_hbm_bytes_per_ms, host = sp.fitted_host_read_bytes_per_ms;
   // One round 10x slow (a preemption): each rate moves a bounded step.
-  sp.ingest(decode_round(5.0 * kGb, 0.2 * kGb, 0.0, 10.0 * round_ms(5.0 * kGb, 0.2 * kGb, 0.0)));
+  sp.ingest(decode_round(5.0 * kGb, 0.2 * kGb, 10.0 * round_ms(5.0 * kGb, 0.2 * kGb)));
   check(std::fabs(sp.gpu_hbm_bytes_per_ms / hbm - 1.0) < 0.05, "a 10x outlier moves HBM less than 5%");
   check(std::fabs(sp.fitted_host_read_bytes_per_ms / host - 1.0) < 0.05, "and the host read rate less than 5%");
   // Then the noise goes back to normal: the rates come back.
   for (int i = 0; i < 200; ++i) {
     const double h = (2.0 + 6.0 * rng.next()) * kGb;
     const double r = (i % 2) ? (0.05 + 0.3 * rng.next()) * kGb : 0.0;
-    sp.ingest(decode_round(h, r, 0.0, round_ms(h, r, 0.0) * (1.0 + 0.1 * (rng.next() - 0.5))));
+    sp.ingest(decode_round(h, r, round_ms(h, r) * (1.0 + 0.1 * (rng.next() - 0.5))));
   }
   check(near(sp.gpu_hbm_bytes_per_ms, kTrueHbm, 0.05) && near(sp.fitted_host_read_bytes_per_ms, kTrueHost, 0.05),
         "with +/-5% noise the rates stay within 5% of the truth");
@@ -247,7 +236,7 @@ void test_outliers_and_bounds() {
   const double anchor = fast.param_anchor(SpeedParam::hbm);
   for (int i = 0; i < 400; ++i) {
     const double h = (2.0 + 6.0 * rng.next()) * kGb;
-    fast.ingest(decode_round(h, 0.0, 0.0, h / (10.0 * anchor) + 0.1));
+    fast.ingest(decode_round(h, 0.0, h / (10.0 * anchor) + 0.1));
   }
   check(fast.gpu_hbm_bytes_per_ms <= 4.0 * anchor * (1.0 + 1e-12), "an observed rate is held at 4x its anchor");
   check(fast.gpu_hbm_bytes_per_ms > 3.5 * anchor, "and reaches that bound");
@@ -255,15 +244,15 @@ void test_outliers_and_bounds() {
   HardwareSpeeds slow = speeds_with_priors();
   for (int i = 0; i < 400; ++i) {
     const double h = (2.0 + 6.0 * rng.next()) * kGb;
-    slow.ingest(decode_round(h, 0.0, 0.0, h / (0.1 * anchor) + 0.1));
+    slow.ingest(decode_round(h, 0.0, h / (0.1 * anchor) + 0.1));
   }
   check(slow.gpu_hbm_bytes_per_ms >= 0.25 * anchor * (1.0 - 1e-12), "an observed rate is held at 0.25x its anchor");
 
   // Malformed rounds are refused: the regression does not count them.
   HardwareSpeeds bad = speeds_with_priors();
-  bad.ingest(decode_round(-1.0, 0.0, 0.0, 5.0));
-  bad.ingest(decode_round(1.0 * kGb, 0.0, 0.0, std::nan("")));
-  bad.ingest(decode_round(1.0 * kGb, 0.0, 0.0, 0.0));
+  bad.ingest(decode_round(-1.0, 0.0, 5.0));
+  bad.ingest(decode_round(1.0 * kGb, 0.0, std::nan("")));
+  bad.ingest(decode_round(1.0 * kGb, 0.0, 0.0));
   check(bad.decode_regression.n_eff() == 0.0, "a negative, NaN or zero-time round adds nothing");
 }
 
