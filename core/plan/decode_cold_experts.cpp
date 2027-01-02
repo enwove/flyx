@@ -63,8 +63,7 @@ class ColdSplits {
       if (is_cold(t_.object(id))) d_->place(id, to);
   }
 
-  flyx_cold_split costs_of(int layer) const {
-    const StepWorkEstimate& w = t_.facts.layer_work.at(layer);
+  flyx_cold_split costs_of(int layer, const StepWorkEstimate& w) const {
     const ResourceObject& group = t_.object(t_.facts.experts.at(layer).front());
     return speeds_.cold_split_costs(double(group.bytes) / double(std::max<uint32_t>(group.expert_count, 1)),
                                     w.moe_flops_per_route, w.moe_hidden);
@@ -85,7 +84,7 @@ class ColdSplits {
     const int rows = t_.problem.rows;
     const double gpu_one = price(1), gpu_round = rows > 1 ? price(rows) : gpu_one;
     const std::vector<flyx_cold_split> stated = d_->walk.cold_splits;
-    state_split(layer, costs_of(layer));
+    state_split(layer, costs_of(layer, t_.facts.layer_work.at(layer)));
     move(layer, ObjectLocation::host_compute);
     if (price(1) < gpu_one && (rows == 1 || price(rows) <= gpu_round * 1.02)) return;
     move(layer, ObjectLocation::host_read);
@@ -98,11 +97,15 @@ class ColdSplits {
     constexpr uint32_t need = FLYX_COLD_CAP_GPU_MAPPED | FLYX_COLD_CAP_CPU_WHOLE | FLYX_COLD_CAP_CPU_EXACT;
     if (size_t(layer) >= speeds_.cold_layer_caps.size()) return;
     if ((speeds_.cold_layer_caps[size_t(layer)] & (need | FLYX_COLD_CAP_CPU_GATE_UP)) != need) return;
-    const auto work = t_.facts.layer_work.find(layer);
-    if (work == t_.facts.layer_work.end() || work->second.moe_flops_per_route <= 0.0) return;
-    if (t_.object(t_.facts.experts.at(layer).front()).expert_count != 1) return;
-    const flyx_cold_split costs = costs_of(layer);
-    if (cold_split::choose_cache(costs, 1, top_k, top_k, nullptr, std::min(top_k, interfaces::kHybridMaxJobs)).priced)
+    // Price the step that actually reads this bank. A drafter's experts have no target layer step.
+    const int id = t_.facts.experts.at(layer).front();
+    const int step = t_.facts.index->timeline()[size_t(id)].first_use();
+    if (step < 0 || !t_.runs_step(size_t(step)) || t_.object(id).expert_count != 1) return;
+    const auto& work = t_.facts.step_work[size_t(step)];
+    if (work.moe_flops_per_route <= 0.0) return;
+    const flyx_cold_split costs = costs_of(layer, work);
+    const int jobs = std::min(top_k, interfaces::kHybridMaxJobs);
+    if (cold_split::choose_cache(costs, 1, top_k, top_k, nullptr, jobs).priced)
       state_split(layer, costs);
   }
 

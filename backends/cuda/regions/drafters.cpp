@@ -546,8 +546,8 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
     // side_norm of the layer's input, written before the attention adds to it; else from its own norm of the row after
     // the attention.
     mp.v.b.x = own.mx;
-    // The drafter's side read can start expert transfers before attention, just as a target layer's can.
-    if (b.has_side && f_moe && !f_moe->post_conv && !ps.batch) mp.res = &mres;
+    // Both routes need the cache's pending moves to split misses. Only a side read can start before attention.
+    if (f_moe && !f_moe->post_conv && !ps.batch) mp.res = &mres;
     draft_chain(s, start, width, K, head.vocab, st, [&](int i) {
       gather(i, 1);
       gemm(own.mcat, 2 * H, b.fc, H, 2 * H, own.mx, H, 1, false, L);

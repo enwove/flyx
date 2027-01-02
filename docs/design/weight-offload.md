@@ -902,9 +902,13 @@ memory. A prompt pass moves no expert: it reads those in host memory there, or i
 another on the GPU while a cache is live.
 **The CPU's part.** Single-session decode can hand up to 8 whole misses per layer visit to CPU workers
 for latent MXFP4 experts with 8-bit inputs. Both projections must use `dp4a`. The limit is 16 rows and
-256 (row, expert) pairs per visit. Prompt passes, batched rounds, MTP's own experts and `expert_overlap=0`
-skip the split. `expert_cache_plan_split` ranks misses by increasing row count. For equal work, automatic
-splits give the CPU the expert with fewer recorded decode routes first, leaving the more popular one eligible
+256 (row, expert) pairs per visit. An active MTP step can split its own experts under the same rules.
+The planner uses the drafter's route dimensions and the latent width of the transferred rows. A drafter
+with a side input can start the split before attention. Otherwise it waits for the attention result.
+Prompt passes, batched rounds and `expert_overlap=0` skip the split.
+
+`expert_cache_plan_split` ranks misses by increasing row count. For equal work, automatic splits
+give the CPU the expert with fewer recorded decode routes first, leaving the more popular one eligible
 for a cache fill. Ties, absent counts and fixed shares use the first route in the round.
 
 - **Automatic.** The target's routed layers must share a supported shape. The planner uses measured CPU

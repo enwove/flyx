@@ -37,6 +37,13 @@ class Reader {
   ModelStepGeometry read(const std::vector<int32_t>& blocks) {
     for (size_t at = 0; at < blocks.size(); ++at)
       add(blocks[at], at + 1 < blocks.size() ? d_.blocks[blocks[at + 1]].kind : -1);
+    for (int i = 0; i < d_.n_blocks; ++i) {
+      const auto& b = d_.blocks[i];
+      if (b.kind != FLYX_BLOCK_MTP || !b.mtp.expert_layer) continue;
+      const int ff = b.mtp.mlp;
+      if (ff >= 0 && ff < d_.n_blocks && d_.blocks[ff].kind == FLYX_BLOCK_MOE)
+        moe(out_.drafter_moe, d_.blocks[ff].moe);
+    }
     return std::move(out_);
   }
 
@@ -183,12 +190,12 @@ class Reader {
     // Latent experts read and write their latent width, and are RELU2's: up and down, two products a route.
     const bool latent = f.latent > 0, shared = f.has_shared && f.shared_inter > 0;
     v.has_moe = true;
-    v.moe_hidden = f.hidden;
+    v.moe_hidden = latent ? f.latent : f.hidden;
     v.moe_inter = f.inter;
     v.moe_n_experts = std::max(f.n_experts, 1);
     v.moe_top_k = std::max(f.top_k, 1);
     v.moe_total_weight_bytes = double(interfaces::op_sizing::expert_bank_bytes(d_, f));
-    v.moe_flops_per_route = 2.0 * (latent ? 2.0 : 3.0) * double(latent ? f.latent : f.hidden) * double(f.inter);
+    v.moe_flops_per_route = 2.0 * (latent ? 2.0 : 3.0) * double(v.moe_hidden) * double(f.inter);
     add_every_row(v, bytes({f.router, f.norm.w}), 2.0 * double(f.hidden) * double(v.moe_n_experts), 4);
     if (shared)
       add_every_row(v, bytes({f.shared_gate, f.shared_up, f.shared_down}),
