@@ -150,7 +150,7 @@ class HostTransferEngine {
 
   // The CPU stripes a staging copy may take while the GPU's DMA reads host memory: the model's DDR envelope's
   // threads_beside_gpu_reads, set where its plan is placed or entered; 0 until it is measured.  kContendedStripes or
-  // fewer: the DDR contends with the DMA, and a stage beside it backs off (StepExecutor::submit_stage_copy).
+  // fewer: the DDR contends with the DMA, and a stage beside it backs off (StageRing::copy_threads).
   static constexpr size_t kContendedStripes = 2;
   void set_stripes_beside_dma(size_t stripes) noexcept {
     stripes_beside_dma_.store(stripes, std::memory_order_relaxed);
