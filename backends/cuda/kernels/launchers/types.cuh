@@ -146,11 +146,13 @@ int compiled_arch();
 // that lead or trail it, so its fields are aligned) and those scales as bits
 // in a plane of their own; Q4_K's and Q5_K's fields are aligned in the file's
 // block, which is their payload, its scales in it and no plane beside it.
-// blocks_pack lays the file's blocks out that way.
+// blocks_pack lays the file's blocks out that way. Dense MXFP4 uses bf16
+// scales. For an ExpertMat, expert_blocks_pack keeps MXFP4 exponents in
+// file order, one byte per block without row padding.
 struct BlockMat {
   const uint8_t* data = nullptr;    // [rows * K / values] payloads
-  const uint16_t* scales = nullptr; // their binary16 scales (null where the payloads have them, blocks_layout's scales
-                                    // 0, and on MXFP4 experts with MXFP8 inputs alone: e8)
+  const uint16_t* scales = nullptr; // scale bits (read as bytes for MXFP4 experts), null for inline scales
+                                    // and on MXFP4 experts with MXFP8 inputs alone (e8)
   int dtype = 0;
   int rows = 0;
   bool q8 = false;                  // every pass takes its inputs in 8 bits (FLYX_ACT_Q8)

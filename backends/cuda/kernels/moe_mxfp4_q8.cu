@@ -42,18 +42,18 @@ namespace {
 // A stage: the task's rows (int8, a row 16 bytes past its units' 32 each: ldmatrix's 8 rows in distinct banks), their
 // scales [unit][row] (a lane's four of a pair of n8 tiles together: xs_pos), the weight rows' units (SU = 2: a row's
 // two swizzled by bit 2 of its index, ldmatrix's rows i and i + 4 apart in banks; else a row 16 bytes past them) and
-// their scales (bf16 bits, 4-byte pairs).  ACT8's activations (moe_act8_store's layout) take the stages' memory after
+// their E8M0 exponents.  ACT8's activations (moe_act8_store's layout) take the stages' memory after
 // the last one.
 template <int BM, int BN, int NS, int SU, int RED, int ACTB>
 struct Q8PassSmem {
   static constexpr int kXrow = SU * 32 + 16;                 // bytes a row a stage
   static constexpr int kWrow = SU == 2 ? 32 : SU * 16 + 16;  // bytes a weight row a stage
-  static constexpr int kSrow = SU + 2;                       // a weight row's scales a stage (u16)
+  static constexpr int kSrow = kMxfp4ScaleRow<SU>;           // E8M0 bytes a weight row a stage
   struct Stage {
     alignas(16) int8_t x[BN * kXrow];
     alignas(16) float xs[SU * BN];
     alignas(16) uint8_t w[BM * kWrow];
-    alignas(16) uint16_t s[BM * kSrow];
+    alignas(16) uint8_t s[BM * kSrow];
   };
   union {
     Stage st[NS];
@@ -71,7 +71,7 @@ __device__ __forceinline__ int xs_pos(int r) {
 template <PassAct ACT, bool IS_DOWN, int MT, int NT, int WM, int NS, int SU, int MINB, bool ACT8>
 __global__ void __launch_bounds__(32 * WM, MINB)
     k_moe_mxfp4_q8_pass(const int8_t* xa, const float* xsc, const uint8_t* __restrict__ W,
-                        const uint16_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int I_or_H, int K,
+                        const uint8_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int I_or_H, int K,
                         const MoeTask* tasks, const int* n_tasks, const int* pairs, int top_k, MoeAct mact,
                         float* __restrict__ out, int ld_out, int8_t* __restrict__ oq, float* __restrict__ os,
                         ExpertGroupTable gt) {
@@ -83,7 +83,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   static_assert(ACT8 ? ACT != PassAct::none : ACT != PassAct::relu2);
   static_assert(!ACT8 || (CT <= 4 && WM % (4 / CT) == 0),
                 "ACT8: a block of 32 columns (4 / CT warps' columns) within one CTA");
-  static_assert(SU % 2 == 0 && NT % 4 == 0, "pairs of units (ldmatrix, 4-byte scales), chunks of NT / 4 n8 tiles");
+  static_assert(SU % 2 == 0 && NT % 4 == 0, "pairs of units (ldmatrix), chunks of NT / 4 n8 tiles");
   using S_t = Q8PassSmem<BM, BN, NS, SU, RED, ACTB>;
   constexpr int XR = S_t::kXrow, WR = S_t::kWrow, SR = S_t::kSrow;
   pdl_trigger();
@@ -92,7 +92,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   if (tid_y >= *n_tasks) return;
   const MoeTask tk = tasks[tid_y];
   const int e_global = tk.expert, nb = tk.nb;
-  const ExpertPlanes<uint16_t> expert = expert_planes(gt, e_global, W, D, RS);
+  const ExpertPlanes<uint8_t> expert = expert_planes(gt, e_global, W, D, RS);
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<S_t*>(smem_raw);
   const int tid = threadIdx.x, lane = tid & 31, wm = tid >> 5, g = lane >> 2, t4 = lane & 3;
@@ -103,8 +103,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   __syncthreads();
   auto rid = [&](int pid) { return IS_DOWN ? pid : pid / top_k; };
   // a thread's copies, the same every stage (past nb: zeros): chunk xc (16 bytes) of rows xr + q XRP; row scales
-  // tid + q NTH (unit, row); chunks (weight row, unit) tid + q NTH; scale pairs tid + q NTH (4 bytes, where a row's
-  // units are even, else one by one)
+  // tid + q NTH (unit, row); chunks (weight row, unit) tid + q NTH; words of exponents tid + q NTH
   constexpr int XC = 2 * SU, XRP = NTH / XC, XQ = BN / XRP;
   static_assert(NTH % XC == 0 && BN % XRP == 0, "row copies");
   const int xc = tid % XC, xr = tid / XC;
@@ -181,9 +180,9 @@ __global__ void __launch_bounds__(32 * WM, MINB)
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
         ldmatrix_x4(q[mt], S.w + wlm + 16 * mt * WR + (SU == 2 ? 0 : 16 * u2));
-        const uint16_t* sp = S.s + sl + 16 * mt * SR + u2;
-        pa[mt] = *reinterpret_cast<const uint32_t*>(sp);
-        pb[mt] = *reinterpret_cast<const uint32_t*>(sp + 8 * SR);
+        const uint8_t* sp = weights.exponents(S, j) + sl + 16 * mt * SR + u2;
+        pa[mt] = *reinterpret_cast<const uint16_t*>(sp);
+        pb[mt] = *reinterpret_cast<const uint16_t*>(sp + 8 * SR);
       }
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
@@ -196,8 +195,8 @@ __global__ void __launch_bounds__(32 * WM, MINB)
         for (int mt = 0; mt < MT; ++mt) {
           mxfp4_s8_pair(q[mt][2 * h], a[mt][0], a[mt][2]);
           mxfp4_s8_pair(q[mt][2 * h + 1], a[mt][1], a[mt][3]);
-          wa[mt] = __uint_as_float(h ? pa[mt] & 0xFFFF0000u : pa[mt] << 16);
-          wb[mt] = __uint_as_float(h ? pb[mt] & 0xFFFF0000u : pb[mt] << 16);
+          wa[mt] = __uint_as_float(uint32_t(mxfp4_scale_bits(uint8_t(pa[mt] >> (8 * h)))) << 16);
+          wb[mt] = __uint_as_float(uint32_t(mxfp4_scale_bits(uint8_t(pb[mt] >> (8 * h)))) << 16);
         }
         // pairs of n8 tiles: rows 8 t + g's values 4 t4 .. + 3 and 16 + 4 t4 .. + 3 (ldmatrix), the scales of C's rows
         // 2 t4 and 2 t4 + 1; a lone last tile on its own
@@ -336,8 +335,8 @@ void launch_q8_pass_cfg(const int8_t* xa, const float* xs, const ExpertMat& W, i
   static const bool ready = set_dynamic_smem(kernel, sizeof(S_t));
   if (!ready) throw std::runtime_error("moe_mxfp4_q8_pass: the device refused its shared memory");
   launch_dependent_smem(kernel, dim3(ceil_div(N_work, COLS), max_tiles), dim3(NTH), sizeof(S_t), L, xa, xs,
-                        W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc.tasks, sc.n_tasks, sc.pairs, top_k, mact,
-                        out, ld_out, oq, os, W.table);
+                        W.blk.data, mxfp4_exponents(W), W.rs, W.N, I_or_H, K, sc.tasks, sc.n_tasks, sc.pairs, top_k,
+                        mact, out, ld_out, oq, os, W.table);
 }
 
 // The shapes by the rows a task, the fastest of a sweep on an RTX PRO 6000 at gpt-oss-20b's experts: 128 rows, gate|up

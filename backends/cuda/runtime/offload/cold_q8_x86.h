@@ -111,8 +111,18 @@ FLYX_SIMD_INLINE __m128i scale_bytes(const uint8_t* scales, int u, int units) {
   std::memcpy(tail, scales + 2 * size_t(u), size_t(units - u) * 2);
   return _mm_load_si128(reinterpret_cast<const __m128i*>(tail));
 }
-FLYX_SIMD_INLINE __m256 bf16_scales(__m128i b) {
-  return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b), 16));
+
+// mxfp4_scale_bits in float32 lanes. The subnormal encoding wins the signed maximum only for e = 0, 1.
+FLYX_SIMD_INLINE __m256 mxfp4_scales(const uint8_t* scales, int remaining) {
+  uint8_t tail[8]{};
+  if (remaining < 8) {
+    std::memcpy(tail, scales, size_t(remaining));
+    scales = tail;
+  }
+  const __m256i e = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(scales)));
+  const __m256i normal = _mm256_slli_epi32(_mm256_sub_epi32(e, _mm256_set1_epi32(1)), 23);
+  const __m256i low = _mm256_slli_epi32(_mm256_add_epi32(e, _mm256_set1_epi32(1)), 21);
+  return _mm256_castsi256_ps(_mm256_max_epi32(normal, low));
 }
 
 // One step of NVFP4 split planes: groups u..u+7 (four 64-weight blocks) into streams 8A..8A+7 of every row.  The codes
@@ -189,7 +199,7 @@ struct Q8_0Split {
 };
 
 // One step of MXFP4 split planes: groups u..u+7 (16 code bytes each: the low nibbles its first 16 weights, the high
-// ones its last 16) into streams 8A..8A+7, codes read as code + 12, one bfloat16 scale a group.
+// ones its last 16) into streams 8A..8A+7, codes read as code + 12, one E8M0 scale a group.
 struct Mxfp4Split {
   template <int M, class Dot, int A>
   static FLYX_SIMD_INLINE void step(const uint8_t* codes, const uint8_t* scales, const Packed& in, int u, int units,
@@ -206,7 +216,7 @@ struct Mxfp4Split {
           _mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + 16 * size_t(u + i))));
       w[i] = _mm256_shuffle_epi8(table, _mm256_and_si256(_mm256_srlv_epi64(q, high), nibble));
     }
-    const __m256 dw = bf16_scales(scale_bytes(scales, u, units));
+    const __m256 dw = mxfp4_scales(scales + u, units - u);
     for (int r = 0; r < M; ++r) {
       const int8_t* y = in.q[r] + 32 * size_t(u);
       __m256i p[8];
@@ -330,8 +340,7 @@ void mxfp4_single(const uint8_t* codes, size_t code_stride, const uint8_t* scale
                        : mxfp4_pair_sums<Dot, false, false>(w, q, bits, table);
       }
       // Only skip the integer dot. Even a zero sum needs the original scale multiplication and FMA (0 * inf).
-      const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(scale + size_t(u) * 2));
-      const __m256 dw = bf16_scales(b);
+      const __m256 dw = mxfp4_scales(scale + u, 8);
       a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_mul_ps(_mm256_loadu_ps(d + u), dw), a);
     };
     // Keep the warp's four independent vectors in registers, as in split_planes.

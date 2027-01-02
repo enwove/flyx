@@ -183,7 +183,7 @@ void launch(const uint8_t* xa, const uint8_t* xs, const ExpertMat& W, int N_work
 // pass's rows do not depend on the pass's length: numerics.md K) and the shape follows the rows an expert has
 // (moe_mxfp4_mxfp8_pass_rows).  Rounds take the K-split kernels above (their own bits, these within float32 sums of
 // them, as the dense GEMMs').  The experts' exponents come from the plane of them (BlockMat::e8), or, for experts whose
-// rounds take 8-bit inputs and keep no such plane, from their blocks' bf16 scales (EXPS), a paged layer's experts by
+// rounds take 8-bit inputs and keep no such plane, from their packed E8M0 bytes (EXPS), a paged layer's experts by
 // their groups' addresses (ExpertGroupTable): the same operands, the same bits.
 // A block: 16 MT WMW weight rows (fused gate|up: an m16 tile 8 columns' gate rows then their up rows, the activation's
 // pair in one thread) x 8 NT WT rows of one expert; warps WMW x WT, warp w the weight rows of w % WMW and the rows of
@@ -200,19 +200,17 @@ void launch(const uint8_t* xa, const uint8_t* xs, const ExpertMat& W, int N_work
 // k_moe_stage_mxfp8 makes of them (moe_act8_store; red: a block of 32 columns' largest magnitudes where its columns
 // span warps).  A gateless expert's up pass has twice a gate|up one's columns a warp: past 32 of them it stores them a
 // block of 32 at a time, each through the shared memory one block's activations take.
-enum class PassExps { e8m0, scales };
+enum class PassExps { padded, packed };
 
-template <int WROWS, int TOK, int SU, int RED, PassExps EXPS>
+template <int WROWS, int TOK, int SU, int RED>
 struct PassSmem {
   static constexpr int XP = SU * 32 + 16, WP = SU * 16 + 16;  // row pitches: ldmatrix's 8 rows on distinct banks
   static constexpr int XW = SU / 4 + 1;                       // the words holding a row's span of scales
-  // a weight row's exponents of the span: 4 units a word, or 2 (their bf16 scales; a word more a row, apart in banks)
-  static constexpr int EW = EXPS == PassExps::e8m0 ? SU / 4 : SU / 2, EP = EXPS == PassExps::e8m0 ? EW : EW + 1;
   struct Stage {
     alignas(16) uint8_t x[TOK][XP];          // rows
     alignas(16) uint8_t w[WROWS * WP];       // codes
     alignas(16) uint32_t xs[TOK][XW];        // a row's scales of the span, from the word holding its first
-    alignas(16) uint16_t s[WROWS * EP * 2];  // a weight row's exponents
+    alignas(16) uint8_t s[WROWS][SU];       // a weight row's exponents
   };
   Stage st[2];
   int pids[TOK];
@@ -244,12 +242,6 @@ __device__ __forceinline__ void mma_e2m1_e4m3(float* acc, const uint32_t* a, con
         "h"(uint16_t(BBYTE)), "h"(uint16_t(0)));
 }
 
-// Two blocks' bf16 scales, powers of two 2^(e - 128) (gemm_blocks.cu: GGML's values are twice the e2m1 codes), as
-// their E8M0 exponents e in bytes 1 and 3: the exponent field and 1, less 1 for 2^-128 (e = 0, a subnormal's bit 5)
-__device__ __forceinline__ uint32_t e8m0_of_scales(uint32_t s) {
-  return (s << 1) + 0x01000100u - ((s & 0x00200020u) << 3);
-}
-
 // f(integral_constant<int, u>) for u = 0 .. n - 1 of U..., in order (n at least 1)
 template <class F, int... U>
 __device__ __forceinline__ void for_units(F&& f, int n, std::integer_sequence<int, U...>) {
@@ -259,18 +251,18 @@ __device__ __forceinline__ void for_units(F&& f, int n, std::integer_sequence<in
 template <PassAct ACT, bool IS_DOWN, int MT, int NT, int WMW, int WT, int SU, bool ACT8, PassExps EXPS>
 __global__ void __launch_bounds__(32 * WMW * WT)
     k_moe_mxfp4_mxfp8_pass(const uint8_t* xa, const uint8_t* xsc, const uint8_t* __restrict__ W,
-                           const uint8_t* __restrict__ E8, int e8_pitch, const uint16_t* __restrict__ D,
+                           const uint8_t* __restrict__ E8, int e8_pitch,
                            const float* __restrict__ RS, int N_exp, int I_or_H, int K, const MoeTask* tasks,
                            const int* n_tasks, const int* pairs, int top_k, MoeAct mact, float* __restrict__ out,
                            int ld_out, uint8_t* __restrict__ oq, uint8_t* __restrict__ os, ExpertGroupTable gt) {
   constexpr int WROWS = 16 * MT * WMW, TOK = 8 * NT * WT, NTH = 32 * WMW * WT, SW = SU / 4;
-  constexpr bool GLU = ACT == PassAct::glu, SCALES = EXPS == PassExps::scales;
+  constexpr bool GLU = ACT == PassAct::glu, PACKED = EXPS == PassExps::packed;
   constexpr int COLS = GLU ? WROWS / 2 : WROWS;  // output columns a block
   constexpr int CT = GLU ? MT : 2 * MT;          // a warp's output columns, in eights
   constexpr int RED = kAct8Red<ACT8, CT, WMW, TOK>;
-  using S_t = PassSmem<WROWS, TOK, SU, RED, EXPS>;
+  using S_t = PassSmem<WROWS, TOK, SU, RED>;
   using Stage = typename S_t::Stage;
-  constexpr int XP = S_t::XP, WP = S_t::WP, XW = S_t::XW, EW = S_t::EW, EP = S_t::EP;
+  constexpr int XP = S_t::XP, WP = S_t::WP, XW = S_t::XW;
   constexpr int XCH = TOK * SU * 2, WCH = WROWS * SU;  // 16-byte chunks of a span: the rows', the weights'
   constexpr int XPT = (XCH + NTH - 1) / NTH, WPT = WCH / NTH;
   static_assert(ACT8 ? ACT != PassAct::none : ACT != PassAct::relu2);
@@ -283,9 +275,9 @@ __global__ void __launch_bounds__(32 * WMW * WT)
   const MoeTask tk = tasks[tid_y];
   const int nb = tk.nb;
   const auto expert_of = [&](int e) {
-    return SCALES ? expert_planes(gt, e, W, D, RS) : ExpertPlanes<uint16_t>{W, nullptr, RS, e};
+    return PACKED ? expert_planes(gt, e, W, E8, RS) : ExpertPlanes<uint8_t>{W, E8, RS, e};
   };
-  const ExpertPlanes<uint16_t> expert = expert_of(tk.expert);
+  const ExpertPlanes<uint8_t> expert = expert_of(tk.expert);
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<S_t*>(smem_raw);
   const int tid = threadIdx.x;
@@ -320,18 +312,7 @@ __global__ void __launch_bounds__(32 * WMW * WT)
   for (int q = 0; q < WPT; ++q)
     wsrc[q] = (e_row + uint32_t(wrow((tid + q * NTH) / SU))) * uint32_t(units * 16) + 16u * uint32_t(tid % SU);
   // the scales: weight row tid's exponents (tid < WROWS); a row's words (threads WROWS .., or 0 .. where too few)
-  // (bf16 scales: pairs of units (tid + q NTH) % EW of weight row (tid + q NTH) / EW)
-  constexpr int EC = SCALES ? WROWS * EW : 0, EPT = SCALES ? (EC + NTH - 1) / NTH : 1;
-  uint32_t esrc[EPT];
-  if constexpr (SCALES) {
-#pragma unroll
-    for (int q = 0; q < EPT; ++q) {
-      const int i = min(tid + q * NTH, EC - 1);
-      esrc[q] = (e_row + uint32_t(wrow(i / EW))) * uint32_t(units) + 2u * uint32_t(i % EW);
-    }
-  } else {
-    esrc[0] = tid < WROWS ? (e_row + uint32_t(wrow(tid))) * uint32_t(e8_pitch) : 0u;
-  }
+  const uint32_t esrc = tid < WROWS ? (e_row + uint32_t(wrow(tid))) * uint32_t(e8_pitch) : 0u;
   constexpr int XS0 = NTH >= WROWS + TOK ? WROWS : 0;  // the first thread staging a row's scale words
   const bool xs_mine = tid >= XS0 && tid - XS0 < nb;
   const uint32_t ssrc = xs_mine ? (uint32_t(sm.rids[tid - XS0]) * uint32_t(units)) & ~3u : 0u;
@@ -378,18 +359,15 @@ __global__ void __launch_bounds__(32 * WMW * WT)
           cp_async16_s(so + uint32_t(offsetof(Stage, w) + s * WP + 16 * wu),
                        expert.codes + (ok ? wsrc[q] + uint32_t(j) * (SU * 16) : wsrc[q] - 16u * uint32_t(wu)), ok);
         }
-        if constexpr (SCALES) {
-          if (part == 2)
+        if (part == 2 && tid < WROWS) {
+          if constexpr (PACKED) {
 #pragma unroll
-            for (int q = 0; q < EPT; ++q) {
-              const int i = tid + q * NTH, r = i / EW, w = i % EW;
-              if (i < EC && 2 * w < n_s)
-                cp_async_s<4>(so + uint32_t(offsetof(Stage, s) + (r * EP + w) * 4),
-                              expert.scales + esrc[q] + uint32_t(j) * SU);
-            }
-        } else if (part == 2 && tid < WROWS) {
-          // a span's exponents lie inside the row's 16-byte stride, past its last unit too
-          cp_async_s<SU>(so + uint32_t(offsetof(Stage, s) + tid * SU), E8 + esrc[0] + uint32_t(j) * SU);
+            for (int w = 0; w < SW; ++w)
+              mxfp4_stage_exponents(sm.st[j & 1].s[tid] + 4 * w, expert.scales + esrc, units, j * SU + 4 * w);
+          } else {
+            // A span inside the padded plane's 16-byte stride, even past its last unit.
+            cp_async_s<SU>(so + uint32_t(offsetof(Stage, s) + tid * SU), E8 + esrc + uint32_t(j) * SU);
+          }
         }
         // XW words from the one holding the span's first scale: up to SU + 3 bytes past the last row's last scale,
         // inside the scratch's scales (4 bytes a unit) or the 20 bytes moe_gate_up's act8 holds past its (moe.cuh)
@@ -426,12 +404,12 @@ __global__ void __launch_bounds__(32 * WMW * WT)
     const Stage& S = sm.st[j & 1];
     const uint32_t so = uint32_t((j & 1) * sizeof(Stage));
     const int n_s = min(SU, units - SU * j);
-    uint32_t sfa[MT][EW], sfb[NT][SW];
+    uint32_t sfa[MT][SW], sfb[NT][SW];
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
-      const auto* ew = reinterpret_cast<const uint32_t*>(S.s) + (16 * (MT * ww + mt) + g + 8 * (t4 & 1)) * EP;
+      const auto* ew = reinterpret_cast<const uint32_t*>(S.s[16 * (MT * ww + mt) + g + 8 * (t4 & 1)]);
 #pragma unroll
-      for (int w = 0; w < EW; ++w) sfa[mt][w] = SCALES ? e8m0_of_scales(ew[w]) : ew[w];
+      for (int w = 0; w < SW; ++w) sfa[mt][w] = ew[w];
     }
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
@@ -467,8 +445,7 @@ __global__ void __launch_bounds__(32 * WMW * WT)
         if (nt >= nt_live) break;
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt)
-          mma_e2m1_e4m3<SCALES ? 2 * (ul % 2) + 1 : ul % 4, ul % 4>(acc[mt][nt], a[mt], b[nt],
-                                                                    sfa[mt][SCALES ? ul / 2 : ul / 4], sfb[nt][ul / 4]);
+          mma_e2m1_e4m3<ul % 4, ul % 4>(acc[mt][nt], a[mt], b[nt], sfa[mt][ul / 4], sfb[nt][ul / 4]);
       }
     };
     for_units(unit, n_s, std::make_integer_sequence<int, SU>{});
@@ -563,7 +540,7 @@ template <PassAct ACT, bool IS_DOWN, int TOK, bool ACT8, PassExps EXPS>
 void launch_pass(const uint8_t* xa, const uint8_t* xs, const ExpertMat& W, int N_work, int I_or_H, int K,
                  const MoeScratch& sc, int max_tiles, int top_k, MoeAct mact, float* out, int ld_out, const Launch& L,
                  uint8_t* oq, uint8_t* os) {
-  constexpr bool W288 = TOK == 128 && ACT == PassAct::none && EXPS == PassExps::e8m0;
+  constexpr bool W288 = TOK == 128 && ACT == PassAct::none && EXPS == PassExps::padded;
   constexpr int MT = TOK == 16 ? 1 : TOK == 64 ? 2 : W288 ? 6 : 4, NT = TOK == 16 ? 2 : 4;
   constexpr int WMW = TOK == 16 ? 8 : W288 ? 3 : 4, WT = TOK / (8 * NT);
   constexpr int SU = TOK == 16 ? 16 : TOK == 64 ? 8 : 4;
@@ -571,12 +548,14 @@ void launch_pass(const uint8_t* xa, const uint8_t* xs, const ExpertMat& W, int N
   constexpr int CT = ACT == PassAct::glu ? MT : 2 * MT;  // a warp's output columns, in eights
   constexpr int RED = kAct8Red<ACT8, CT, WMW, TOK>, GW = CT < 4 ? 4 / CT : 1;  // GW: warps a block of 32 columns
   static_assert(8 * NT * WT == TOK && (!ACT8 || (CT % (4 / GW) == 0 && WMW % GW == 0)));
-  using S_t = PassSmem<WROWS, TOK, SU, RED, EXPS>;
+  using S_t = PassSmem<WROWS, TOK, SU, RED>;
   auto* kernel = k_moe_mxfp4_mxfp8_pass<ACT, IS_DOWN, MT, NT, WMW, WT, SU, ACT8, EXPS>;
   static const bool ready = set_dynamic_smem(kernel, sizeof(S_t));
   if (!ready) throw std::runtime_error("moe_mxfp4_mxfp8_pass: the device refused its shared memory");
+  constexpr bool padded = EXPS == PassExps::padded;
+  const uint8_t* e8 = padded ? W.blk.e8 : mxfp4_exponents(W);
   launch_dependent_smem(kernel, dim3(ceil_div(N_work, COLS), max_tiles), dim3(32 * WMW * WT), sizeof(S_t), L, xa, xs,
-                        W.blk.data, W.blk.e8, mxfp4_e8_pitch(K), W.blk.scales, W.rs, W.N, I_or_H, K, sc.tasks,
+                        W.blk.data, e8, padded ? mxfp4_e8_pitch(K) : K / 32, W.rs, W.N, I_or_H, K, sc.tasks,
                         sc.n_tasks, sc.pairs, top_k, mact, out, ld_out, oq, os, W.table);
 }
 
@@ -655,16 +634,16 @@ void moe_mxfp4_mxfp8_pass(bool fuse_act, bool is_down, int tok, const uint8_t* x
     constexpr std::true_type yes{};
     constexpr std::false_type no{};
     if (plane) {
-      constexpr std::integral_constant<PassExps, PassExps::e8m0> e8m0{};
-      if (is_down) run(no_act, yes, no, e8m0);
-      else if (!fuse_act) run(no_act, no, no, e8m0);
-      else if (oq) run(glu, no, yes, e8m0);  // the epilogue's own kernel
-      else run(glu, no, no, e8m0);
+      constexpr std::integral_constant<PassExps, PassExps::padded> padded{};
+      if (is_down) run(no_act, yes, no, padded);
+      else if (!fuse_act) run(no_act, no, no, padded);
+      else if (oq) run(glu, no, yes, padded);  // the epilogue's own kernel
+      else run(glu, no, no, padded);
     } else {
-      constexpr std::integral_constant<PassExps, PassExps::scales> scales{};
-      if (is_down) run(no_act, yes, no, scales);
-      else if (gateless) run(relu2, no, yes, scales);
-      else run(no_act, no, no, scales);
+      constexpr std::integral_constant<PassExps, PassExps::packed> packed{};
+      if (is_down) run(no_act, yes, no, packed);
+      else if (gateless) run(relu2, no, yes, packed);
+      else run(no_act, no, no, packed);
     }
   };
   if (tok == 128) go(std::integral_constant<int, 128>{});

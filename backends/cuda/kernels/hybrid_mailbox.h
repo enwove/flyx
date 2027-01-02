@@ -171,8 +171,8 @@ FLYX_HYBRID_HD inline size_t cold_row_scale_bytes(int dtype, int K) {
     case FLYX_DT_GGML_IQ2_XS:
     case FLYX_DT_GGML_IQ2_S:
     case FLYX_DT_GGML_IQ3_XXS: return size_t(K / 256) * 2;
-    case FLYX_DT_GGML_Q8_0:
-    case FLYX_DT_GGML_MXFP4: return size_t(K / 32) * 2;
+    case FLYX_DT_GGML_Q8_0: return size_t(K / 32) * 2;
+    case FLYX_DT_GGML_MXFP4: return size_t(K / 32);
     case FLYX_DT_GGML_NVFP4: return size_t(K) / 16;
     default: return 0;
   }

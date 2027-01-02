@@ -1,4 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "backends/cuda/runtime/offload/cold_rates.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/row_pool.h"
 
@@ -96,7 +97,7 @@ int cold_dot_bench(int argc, char** argv) {
     const size_t banks = std::max<size_t>(1, (256u << 20) / (p_expert + s_expert));
     std::vector<uint8_t> payload(banks * p_expert), scales(banks * s_expert);
     for (size_t j = 0; j < p_expert; ++j) payload[j] = bf16 && j % 2 ? uint8_t(0x3c) : uint8_t(rng());
-    std::fill_n(scales.data(), s_expert, uint8_t(0x38));
+    std::fill_n(scales.data(), s_expert, cold_probe_scale_byte(type.dtype));
     for (size_t n = 1; n < banks; ++n) {
       std::copy_n(payload.data(), p_expert, payload.data() + n * p_expert);
       std::copy_n(scales.data(), s_expert, scales.data() + n * s_expert);

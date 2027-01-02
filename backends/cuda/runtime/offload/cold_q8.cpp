@@ -5,11 +5,13 @@
 // set: cold_simd.h) compute the same operations in the same order, for any number of input rows sharing a weight row's
 // decode.  This file is built for baseline x86-64 (or any other CPU) and picks a set only where cold_cpu() found it.
 #include "backends/cuda/runtime/offload/cold_simd.h"
+#include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/common/situ_exact.h"
 #include "ops/dtype/ref.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -86,18 +88,14 @@ float q8_0_split_scalar(const uint8_t* codes, const uint8_t* scales, const ColdQ
 }
 
 // Mapped/paged MXFP4 split planes against staged Q8 inputs: the GPU's FMXFP4 order (0 ULP).  A group of 32 weights is
-// 16 code bytes, value j in byte j's low nibble and value 16 + j in its high one, and one bfloat16 scale (half the
-// block's 2^(e - 127), the codes being doubled: positive and finite for every e), one exact integer sum, one FMA.
+// 16 code bytes, value j in byte j's low nibble and value 16 + j in its high one, and one E8M0 byte. Halve the scale
+// for the doubled integer codes, with one exact integer sum and one FMA per group.
 float mxfp4_split_scalar(const uint8_t* codes, const uint8_t* scales, const ColdQ8* x, int cols) {
   float lane[32] = {};
   const int units = cols / 32;
   for (int u = 0; u < units; ++u) {
     const uint8_t* c_ptr = codes + size_t(u) * 16;
-    uint16_t bits;
-    std::memcpy(&bits, scales + size_t(u) * 2, 2);
-    const uint32_t wide = uint32_t(bits) << 16;
-    float scale;
-    std::memcpy(&scale, &wide, 4);
+    const float scale = std::bit_cast<float>(uint32_t(mxfp4_scale_bits(scales[u])) << 16);
     const ColdQ8& in = x[u];
     int s = 0;
     for (int j = 0; j < 16; ++j)

@@ -40,7 +40,7 @@ void separate_case(int dtype, int R, int I) {
     ExpertMat w{};
     w.n_experts = E;
     w.N = n;
-    w.blk = up_blocks(dtype, file, E * n);
+    w.blk = up_expert_blocks(dtype, file, E * n);
     w.blk.q8 = true;
     return w;
   };
@@ -383,10 +383,10 @@ void copied_bank_after_its_copies_case(int dtype) {
   ExpertMat whole{};
   whole.n_experts = E;
   whole.N = N;
-  whole.blk = up_blocks(dtype, random_blocks(block_type(dtype), size_t(E) * N * (K / bl.values)), E * N);
+  whole.blk = up_expert_blocks(dtype, random_blocks(block_type(dtype), size_t(E) * N * (K / bl.values)), E * N);
   whole.blk.q8 = true;
   const size_t data = size_t(N) * (K / bl.values) * bl.stride;
-  const size_t scales = size_t(N) * (K / bl.values) * bl.scales * sizeof(uint16_t);
+  const size_t scales = bl.expert_scale_bytes(dtype, size_t(N) * (K / bl.values));
   // One group of all the experts, in mapped host memory.
   const size_t scales_at = checkpoint_align(E * data);
   uint8_t* host = nullptr;
@@ -523,7 +523,7 @@ void separate_paged_gather_case(int gate_dtype, int up_dtype, int down_dtype, bo
     ExpertMat w{};
     w.n_experts = E;
     w.N = N;
-    w.blk = up_blocks(dtype, random_blocks(bt, size_t(E) * N * (K / bl.values)), E * N);
+    w.blk = up_expert_blocks(dtype, random_blocks(bt, size_t(E) * N * (K / bl.values)), E * N);
     w.blk.q8 = true;
     if (gains) w.rs = up(randv(size_t(E), 0.5));
     return w;
@@ -533,7 +533,7 @@ void separate_paged_gather_case(int gate_dtype, int up_dtype, int down_dtype, bo
     const BlockLayout bl = blocks_layout(dtype);
     PagedProjectionPlanes p;
     p.data_stride = size_t(N) * (K / bl.values) * bl.stride;
-    p.scales_stride = size_t(N) * (K / bl.values) * bl.scales * sizeof(uint16_t);
+    p.scales_stride = bl.expert_scale_bytes(dtype, size_t(N) * (K / bl.values));
     return p;
   };
   PagedProjectionPlanes gp = planes_of(I, H, gate_dtype), upp = planes_of(I, H, up_dtype),
@@ -1236,7 +1236,7 @@ void separate_mmq_grouped_case(int dtype, int R, int I, bool gains) {
     ExpertMat w{};
     w.n_experts = E;
     w.N = n;
-    w.blk = up_blocks(dtype, file, E * n);
+    w.blk = up_expert_blocks(dtype, file, E * n);
     w.blk.q8 = true;
     if (gains) {
       auto* drs = dev<float>(E);
@@ -1247,7 +1247,7 @@ void separate_mmq_grouped_case(int dtype, int R, int I, bool gains) {
   };
   const ExpertMat gate = make_mat(gate_file, rsg, I), upm = make_mat(up_file, rsu, I);
   const size_t d_exp = size_t(I) * row_blocks * l.stride;
-  const size_t s_exp = size_t(I) * row_blocks * l.scales * sizeof(uint16_t);
+  const size_t s_exp = l.expert_scale_bytes(dtype, size_t(I) * row_blocks);
   std::vector<uint8_t> hgd(size_t(E) * d_exp), hud(size_t(E) * d_exp);
   std::vector<uint8_t> hgs(size_t(E) * s_exp), hus(size_t(E) * s_exp);
   CK(cuda_copy(hgd.data(), gate.blk.data, hgd.size(), cudaMemcpyDeviceToHost));

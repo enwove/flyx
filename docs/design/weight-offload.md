@@ -514,6 +514,11 @@ The CPU can handle individual [decode cache misses](#decode-expert-cache) only f
 with packed MXFP4 weights and 8-bit inputs. For other latent experts, requesting hybrid execution fails at load
 and names the block. Use a prefill plan to control placement. See [backend options](../server.md).
 
+MXFP4 experts with 8-bit inputs use the same layout on the host, in device memory and in the
+decode cache. Every 32 weights take 16 bytes of codes and one E8M0 exponent byte in separate planes.
+A cache fill copies both planes directly. For example, an up and a down projection between 768 and
+4,096 channels together take 3,342,336 bytes before any alignment between planes.
+
 **Paged CPU work.** The model owns one `CpuExecution` and shares its workers across sessions.
 Each session owns its mapped mailbox for inputs, jobs, results and completion tickets. Its host
 budget includes the mailbox before the first CPU plan. KV pages hold token history independently.
@@ -1022,7 +1027,7 @@ where last use alone held 5.9% and took 1,211; 2,000 slots held 62.3% against 60
 same.
 
 `cuda_bench expert_cache` times the launches. On that RTX 5070 Ti a layer's plan and its empty copies take 3.5 us where
-every routed expert is on the device. Experts of 3.54 MB come in at 48 to 53 GB/s from 8 blocks to 256 alike (4 blocks:
+every routed expert is on the device. With the former 16-bit scale layout, experts of 3.54 MB come in at 48 to 53 GB/s from 8 blocks to 256 alike (4 blocks:
 35 to 38) and leave at 47 to 52 from 4 blocks up, where the copy engine moves 53 to 56 either way.
 
 The copies' blocks are the fewest that run at the link's rate or near it, for the rest of the device is the GEMMs': 16 in

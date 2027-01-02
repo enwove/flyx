@@ -129,7 +129,8 @@ int main() {
                       cuda::cold_split_block_align(FLYX_DT_GGML_MXFP4) == 32 &&
                       cuda::cold_hybrid_down_type(FLYX_DT_GGML_MXFP4) &&
                       cuda::cold_row_payload_bytes(FLYX_DT_GGML_MXFP4, 256) == 128 &&
-                      cuda::cold_row_scale_bytes(FLYX_DT_GGML_MXFP4, 256) == 16 &&
+                      cuda::cold_row_scale_bytes(FLYX_DT_GGML_MXFP4, 256) == 8 &&
+                      cuda::cold_row_scale_bytes(FLYX_DT_GGML_MXFP4, 96) == 3 &&
                       !cuda::cold_split_f32_input(FLYX_DT_GGML_MXFP4) &&
                       !cuda::cold_split_dot_type(FLYX_DT_NVFP4) && cuda::kColdSplitMaxK == 32768,
                   "fast path: all 9 hybrid block types, split-plane bytes, non-hybrid refused, 32K bound");

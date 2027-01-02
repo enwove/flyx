@@ -98,7 +98,7 @@ inline ExpertLayout expert_layout(const flyx_weight& w, bool packed) {
     const bool mxfp4 = v.dtype == FLYX_DT_GGML_MXFP4;
     const bool e8 = mxfp4 && (w.activations == FLYX_ACT_MXFP8 || w.activations == FLYX_ACT_MXFP8_Q8);
     const bool scales = !mxfp4 || w.activations != FLYX_ACT_MXFP8;
-    const size_t scales_row = scales ? blocks * lo.scales * sizeof(uint16_t) : 0;
+    const size_t scales_row = scales ? lo.expert_scale_bytes(v.dtype, blocks) : 0;
     const size_t e8_row = e8 ? size_t(mxfp4_e8_pitch(int(k))) : 0;
     // a row's planes in the load's staging slot, each from a 16-byte boundary (WeightLoader::expert_mat)
     if (size_add(size_mul(blocks, lo.stride), size_add(scales_row, e8_row)) > kLoadSlotBytes - (e8 ? 32 : 16))

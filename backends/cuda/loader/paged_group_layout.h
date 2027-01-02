@@ -21,8 +21,8 @@
 namespace flyx::cuda {
 
 // The planes expert_mat gives a matrix of `layout`: NVFP4 payload, scales and per-expert scales (expert_mat uploads
-// them for every NVFP4 matrix, 1 where the file has none); packed blocks' payload, their binary16 scales where a row
-// has some, E8M0 exponents where they take MXFP8 inputs, per-expert scales where the file has them; bf16 rows and
+// them for every NVFP4 matrix, 1 where the file has none); packed blocks' payload, their scale bytes where a row
+// has some, padded E8M0 exponents for MXFP8 inputs, per-expert scales where the file has them; bf16 rows and
 // per-expert scales where the file has them.
 inline ExpertMatPlanes expert_mat_planes(const ExpertLayout& layout) {
   ExpertMatPlanes p;

@@ -815,9 +815,8 @@ WeightLoader::ExpertCopy WeightLoader::expert_copy(const std::vector<int>& ws, i
     const BlockLayout l = blocks_layout(v->dtype);
     if (!l.values) throw std::runtime_error(std::string(v->name) + ": an expert block type the kernels do not take");
     c.file_row = c.K / size_t(l.values) * size_t(l.bytes);
-    const size_t scale_bytes = layout.scales_row / sizeof(uint16_t) * sizeof(uint16_t);
     c.chunk = std::max<size_t>(1, (LoadStaging::kBytes - (layout.e8_row ? 32 : 16)) /
-                                      (layout.payload_row + scale_bytes + layout.e8_row));
+                                      (layout.payload_row + layout.scales_row + layout.e8_row));
   } else {  // rows of bf16 (or made so): a chunk's fit the slot, and its bytes of the file the core's longest read
     c.file_row = v->nbytes / (c.all * size_t(v->shape[1]));
     c.chunk = std::max<size_t>(1, std::min((LoadStaging::kBytes - 16) / layout.payload_row,
@@ -915,7 +914,7 @@ void WeightLoader::expert_parts(const std::vector<int>& ws, bool first_scales, s
   }
 }
 
-// The rows of `copy` packed a chunk at a time (pack_expert_nvfp4, blocks_pack and blocks_e8m0, pack_expert_bf16) from
+// The rows of `copy` packed a chunk at a time (pack_expert_nvfp4, expert_blocks_pack, pack_expert_bf16) from
 // the core's reads (or the mapping) into the runs `plan` supplies for each chunk: host runs are packed directly
 // into their destination slabs inside the worker pool (zero staging copy, parallel first-touch); device runs pack
 // into double-buffered LoadStaging slots and copy asynchronously on staging_->st. Single shared path for both
@@ -933,13 +932,11 @@ void WeightLoader::pack_expert_chunks(const std::vector<int>& ws, const ExpertCo
   const flyx_tensor_view* v = part_views.front();
   const int dtype = v->dtype;
   size_t per_row = 0;
-  size_t row_scales = 0;
   if (is_nvfp4) {
     per_row = K / 64;
   } else if (!is_bf16) {
     const BlockLayout bl = blocks_layout(dtype);
     per_row = K / size_t(bl.values);
-    row_scales = s_row / sizeof(uint16_t);
   }
 
   // A chunk's rows r0 .. r0 + nr - 1 where the loops read them: in the file's order from the core's reads of them
@@ -1042,20 +1039,19 @@ void WeightLoader::pack_expert_chunks(const std::vector<int>& ws, const ExpertCo
               pack_expert_bf16(*v, file_at(src, r0 + lo + r), K, dq + r * q_row);
           }
         } else {
-          auto* ds16 = reinterpret_cast<uint16_t*>(ds);
           if (flat_in) {
-            blocks_pack(dtype, flat_in + lo * file_row, n_sub * per_row, dq, ds16);
+            expert_blocks_pack(dtype, flat_in + lo * file_row, n_sub * per_row, dq, ds);
           } else if (ws.size() == 1) {
             for (size_t r = 0; r < n_sub;) {
               const size_t take = std::min(n_sub - r, N - (r0 + lo + r) % N);
-              blocks_pack(dtype, file_at(src, r0 + lo + r), take * per_row, dq + r * q_row,
-                          ds16 ? ds16 + r * row_scales : nullptr);
+              expert_blocks_pack(dtype, file_at(src, r0 + lo + r), take * per_row, dq + r * q_row,
+                                 ds ? ds + r * s_row : nullptr);
               r += take;
             }
           } else {
             for (size_t r = 0; r < n_sub; ++r)
-              blocks_pack(dtype, file_at(src, r0 + lo + r), per_row, dq + r * q_row,
-                          ds16 ? ds16 + r * row_scales : nullptr);
+              expert_blocks_pack(dtype, file_at(src, r0 + lo + r), per_row, dq + r * q_row,
+                                 ds ? ds + r * s_row : nullptr);
           }
           if (e8_row) {
             for (size_t r = 0; r < n_sub; ++r) {

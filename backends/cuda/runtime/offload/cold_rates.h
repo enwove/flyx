@@ -15,6 +15,10 @@
 
 namespace flyx::cuda {
 
+// A finite scale for the startup and microbenchmark matrices. MXFP4 stores the exponent of a
+// 32-weight group directly (113 gives 2^-15 after halving). Other planes use 0x38 or 0x3838.
+constexpr uint8_t cold_probe_scale_byte(int dtype) { return dtype == FLYX_DT_GGML_MXFP4 ? 113 : 0x38; }
+
 // The best of three timed runs of fn after one that warms up, in seconds.
 template <class Fn>
 double best_of_3(Fn&& fn) {
