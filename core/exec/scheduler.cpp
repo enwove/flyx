@@ -190,6 +190,19 @@ bool Scheduler::load(std::string* err) {
     telemetry_->unloaded();
     return false;
   }
+  if (wanted > 1 && e->api()->kv_pool_usage) {
+    e->set_running_kv_check([this] {
+      // A full context beside today's pages need not cover two requests still growing. Repeat the
+      // last admission with its actual session and the surviving peers, without adding another session.
+      if (running_.size() < 2) return true;
+      const auto& last = *running_.back();
+      auto peers = running_forecasts();
+      peers.pop_back();
+      Engine::KvForecast next;
+      return engine_->fits_shared_kv(request_kv_end(*engine_, last.prepared.gen), last.session, peers, &next,
+                                     &last.session->plan());
+    });
+  }
   int full_context = std::min(wanted, e->sessions_that_fit());
   if (e->api()->kv_pool_usage && full_context > 1) {
     // A capacity estimate for telemetry, not a reservation. No pages are mapped by these walks.

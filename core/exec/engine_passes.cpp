@@ -54,8 +54,8 @@ bool Engine::capture_prefill_budget_snapshot(PrefillBudgetSnapshot* out, int fal
       std::string why;
       (void)probe_session_bills(sl, &bills, &why);  // refused: nothing pending, as a refused seq_size was before
     }
-    pending = exec::pending_sessions(bills, counts.committed, exec::sessions_in_live_free(counts),
-                                     counts.paged_owners > 0);
+    out->live_sessions = exec::sessions_in_live_free(counts);
+    pending = exec::pending_sessions(bills, counts.committed, out->live_sessions, counts.paged_owners > 0);
   }
   plan::PrefillBudgetInputs& in = out->base_inputs;
   flyx_memory_info mi{};

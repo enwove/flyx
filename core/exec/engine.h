@@ -475,6 +475,8 @@ class Engine {
   // Whether the decode layout bound was solved on a budget that has moved since (true until decode_home_solved()).
   bool follow_device_memory();
   void take_device_memory();  // that reading and what follows from it, now
+  // Installed by the scheduler at load. Only its worker checks a proposed move against the running requests.
+  void set_running_kv_check(std::function<bool()> check) { running_kv_fits_ = std::move(check); }
   bool device_budget_moved() const { return device_budget_moved_.load(std::memory_order_acquire); }
   void decode_home_solved() { device_budget_moved_.store(false, std::memory_order_release); }
   // The phase of the resource plan just published (0 prefill, 1 decode); set at every publish through the loop.
@@ -536,6 +538,7 @@ class Engine {
   // shapes only queries shape-dependent prefill_carried_workspace(sh) and pure arithmetic.
   struct PrefillBudgetSnapshot {
     plan::PrefillBudgetInputs base_inputs{};
+    int live_sessions = 0;  // arenas already included in this reading
     uint64_t kept_reserve_bytes = 0;
     bool device_wddm = false;
     uint64_t decode_pool_fragment_bytes = 0;
@@ -975,6 +978,7 @@ class Engine {
   // follow_device_memory: when to read the device's memory next (os::now_ms), never without a budget to follow it.
   std::atomic<double> follow_at_ms_{HUGE_VAL};
   bool shrink_refused_ = false;  // retry the full-context check at the next poll, not every prompt
+  std::function<bool()> running_kv_fits_;
   std::atomic<bool> device_budget_moved_{false};
   void forget_decode_budgets();  // steady_decode_budgets_ and what follows it: a load begins, or a model closes
   std::optional<uint64_t> decode_pool_fragment_room_override_;

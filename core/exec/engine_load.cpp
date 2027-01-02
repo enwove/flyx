@@ -1317,7 +1317,7 @@ bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* pro
   // The sessions opened past those the load committed to are in the live figure, and off the budget at each solve.
   const plan::PrefillBudgets held = *steady_decode_budgets_;
   plan::PrefillBudgets solved = held, live;
-  debit_extra_arenas(solved, full_session_.size, ledger_.reservations("session"), sessions_.committed());
+  debit_extra_arenas(solved, full_session_.size, now.live_sessions, sessions_.committed());
   if (read) {
     now.quiet = true;
     prefill_budgets_from_snapshot(now, {0, interfaces::ManifestOrder::pass_by_pass, 0, 0}, &live);
@@ -1331,11 +1331,19 @@ bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* pro
   if (move) {
     // What leaves the device goes to host memory, so both budgets are taken as they are now.
     plan::PrefillBudgets& budget = *steady_decode_budgets_;
-    budget.device_bytes = move < 0 && uint64_t(-move) >= held.device_bytes ? 1 : held.device_bytes + uint64_t(move);
-    budget.pinned_bytes = live.pinned_bytes;
-    budget.ram_bytes = live.ram_bytes;
+    // The steady limits are before the extra arenas, the reading already after them. Restore the debit
+    // on every tier so the next solve takes it off once. Zero remains an unlimited tier.
+    const auto before_arenas = [](uint64_t room, uint64_t base, uint64_t net) {
+      return room ? room + std::min(UINT64_MAX - room, base - net) : 0;
+    };
+    budget.device_bytes = before_arenas(live.device_bytes, held.device_bytes, solved.device_bytes);
+    budget.pinned_bytes = plan::pinned_budget_limit(
+        before_arenas(live.pinned_bytes, held.pinned_bytes, solved.pinned_bytes), now.explicit_pinned_mb);
+    budget.ram_bytes = before_arenas(live.ram_bytes, held.ram_bytes, solved.ram_bytes);
     bump_decode_state_epoch();
-    const plan::ContextFit fit = context_fits_after_weights();
+    auto fit = context_fits_after_weights();
+    if (fit.fits() && running_kv_fits_ && !running_kv_fits_())
+      fit = plan::ContextFit::unsized("cannot fit the running requests' K/V");
     if (opt_.verbose)
       log::info("flyx: %s memory reading (free %.1f MiB, pool %.1f MiB): decode budget %.1f MiB -> %.1f MiB%s%s",
                 prompt ? "prompt" : "poll", double(now.base_inputs.device_free_bytes) / double(1ull << 20),
@@ -1377,6 +1385,7 @@ bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* pro
 
 void Engine::forget_decode_budgets() {
   steady_decode_budgets_.reset();
+  running_kv_fits_ = {};
   shrink_refused_ = false;
   device_budget_moved_.store(false, std::memory_order_release);
   follow_at_ms_.store(HUGE_VAL, std::memory_order_relaxed);

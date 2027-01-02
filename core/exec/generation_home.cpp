@@ -46,7 +46,6 @@ interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, 
 }
 
 void Generation::unified_bind_session(int pos_begin) {
-  memory_moved_ = e_->follow_device_memory();  // before any layout is solved for the reply
   unified_loop_.bind(e_->make_unified_loop_context(s_->plan_session_id(), n_),
                      unified_session_binding(*e_, *s_, pos_begin));
   unified_active_ = true;
