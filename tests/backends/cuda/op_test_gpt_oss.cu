@@ -4,11 +4,10 @@
 // at its shapes and the tiny model's,
 // and its attention (a learned sink a head; a sliding window over a ring of slots; 8 query heads of 64 dims a KV head;
 // YaRN rotary factors in attn_prep).
-#include <stdexcept>
-
 #include "tests/backends/cuda/op_test.cuh"
 #include "tests/backends/cuda/moe_calls.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <stdexcept>
@@ -57,15 +56,15 @@ void round_in(In in, double* row, int K) {
 ExpertMat expert_mat(int E, int N, int K, const std::vector<uint8_t>& raw, In in) {
   const bool e8 = in == In::mxfp8 || in == In::mxfp8_q8, scales = in != In::mxfp8;
   const size_t rows = size_t(E) * N, units = size_t(K / 32), pitch = size_t(mxfp4_e8_pitch(K));
-  const size_t file_row = units * size_t(flyx_block_bytes(FLYX_DT_GGML_MXFP4));
   std::vector<uint8_t> payload(rows * units * 16), ex(e8 ? rows * pitch : 0, 0);
-  std::vector<uint8_t> sc(scales ? rows * units : 0);
-  expert_blocks_pack(FLYX_DT_GGML_MXFP4, raw.data(), rows * units, payload.data(), scales ? sc.data() : nullptr);
-  for (size_t r = 0; e8 && r < rows; ++r) blocks_e8m0(raw.data() + r * file_row, units, ex.data() + r * pitch);
+  std::vector<uint8_t> sc(rows * units);
+  expert_blocks_pack(FLYX_DT_GGML_MXFP4, raw.data(), rows * units, payload.data(), sc.data());
+  for (size_t r = 0; e8 && r < rows; ++r) std::copy_n(sc.data() + r * units, units, ex.data() + r * pitch);
   ExpertMat W{};
   W.n_experts = E;
   W.N = N;
-  W.blk = BlockMat{up_plane(payload), reinterpret_cast<const uint16_t*>(up_plane(sc)), FLYX_DT_GGML_MXFP4, int(rows)};
+  W.blk = BlockMat{up_plane(payload), scales ? reinterpret_cast<const uint16_t*>(up_plane(sc)) : nullptr,
+                   FLYX_DT_GGML_MXFP4, int(rows)};
   W.blk.e8 = up_plane(ex);
   W.blk.q8 = in == In::q8 || in == In::mxfp8_q8;
   W.blk.bf16 = in == In::bf16;
@@ -1402,8 +1401,7 @@ void yarn_case() {
     CK(cudaFree(p));
 }
 
-// The MXFP8 kernels refuse experts without their blocks' E8M0 exponents (BlockMat::e8, as a load that kept them
-// apart would leave them) before they launch anything: none of the pointers here is read.
+// The MXFP8 kernels reject missing exponents before reading weights or launching any work.
 void mxfp8_without_e8_case() {
   const auto* fake = reinterpret_cast<const uint8_t*>(uintptr_t(256));
   ExpertMat W{};

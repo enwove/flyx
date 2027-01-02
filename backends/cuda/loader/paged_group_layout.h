@@ -98,7 +98,7 @@ inline void check_group_projection(const PagedExpertProjection& p, const char* w
   auto refuse = [which](const char* why) {
     throw std::runtime_error(std::string("paged expert group ") + which + ": " + why);
   };
-  if (p.layout.e8_row) refuse("cannot carry E8M0 exponent planes (MXFP4 with MXFP8 inputs)");
+  if (p.layout.e8_row) refuse("cannot carry padded E8M0 rows for MXFP8 inputs");
   const ExpertMatPlanes planes = expert_mat_planes(p.layout);
   // the planes the geometry lays out are the ones the template's binding sets
   if (planes.data() != p.shape.data || planes.scales() != p.shape.scale_plane || planes.rs != p.shape.rs ||
@@ -111,7 +111,7 @@ inline void check_group_projection(const PagedExpertProjection& p, const char* w
 // How `group_experts` of a layer's experts lie in an expert_group object, from its description alone:
 // paged_group_geometry's strides and offsets (layer.group) and expert_mat's matrices (expert_mat_at) on no address.
 // The groups' biases are the layer's (MoeBlock's act.bias and down_b, beside its experts, not in their objects).
-// Refused, as WeightLoader::expert_into refuses to pack them: E8M0 exponent planes, a group of no experts or of more
+// Refused, as WeightLoader::expert_into refuses to pack them: padded E8M0 rows, a group of no experts or of more
 // than the layer has.
 inline PagedGroupLayout paged_group_layout(const PagedExpertLayer& layer, int group_experts) {
   if (group_experts <= 0 || group_experts > layer.gate_up.experts)

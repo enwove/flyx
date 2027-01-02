@@ -3836,6 +3836,18 @@ void row_sources() {
 // last, up's alone), every byte of both read once, every range begun before the copy and taken by it (waited for and
 // given back), and the same planes from the core's bytes alone: the mapping's are inverted while the copy runs.
 void expert_staging() {
+  // A single padded exponent plane needs one alignment gap. Size it without allocating or reading the row.
+  {
+    constexpr int64_t blocks = (kLoadSlotBytes - 16) / 17;
+    const uint8_t byte = 0;
+    flyx_tensor_view v{"limit", FLYX_DT_GGML_MXFP4, 3, {1, 1, blocks * 32}, &byte, size_t(blocks) * 17};
+    const flyx_weight w{&v, nullptr, nullptr, FLYX_ACT_MXFP8};
+    const auto format = expert_rows(v, expert_layout(w, true));
+    size_t bytes = 0;
+    const auto dry = RowPlanes::in(nullptr, format.row, 1, &bytes);
+    require(format.slot_rows() == 1 && bytes == kLoadSlotBytes - 16 && !dry.at[2],
+            "a padded-only row fits the slot without a second gap or a pointer into an absent buffer");
+  }
   constexpr size_t E = 3, N = 15000, K = 2880, units = K / 32, pitch = 96, file_row = units * 17, rows = E * 2 * N;
   require(mxfp4_e8_pitch(int(K)) == int(pitch), "E8M0 rows of 90 units on 96 bytes");
   std::vector<uint8_t> gate(E * N * file_row), up(gate.size());
@@ -3849,8 +3861,7 @@ void expert_staging() {
     const size_t e = r / (2 * N), j = r % (2 * N);
     const uint8_t* src = (j < N ? gate : up).data() + (e * N + j % N) * file_row;
     blocks_pack(FLYX_DT_GGML_MXFP4, src, units, codes.data() + r * units * 16, nullptr);
-    blocks_e8m0(src, units, scales.data() + r * units);
-    blocks_e8m0(src, units, e8.data() + r * pitch);
+    for (size_t u = 0; u < units; ++u) scales[r * units + u] = e8[r * pitch + u] = src[u * 17];
   }
   for (int act : {FLYX_ACT_MXFP8, FLYX_ACT_MXFP8_Q8, FLYX_ACT_Q8}) {
     const int64_t shape[3] = {int64_t(E), int64_t(N), int64_t(K)};

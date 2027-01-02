@@ -161,7 +161,7 @@ struct BlockMat {
   bool mxfp8_q8 = false;              // MXFP8 in passes of more than FLYX_MAX_ROWS rows, 8 bits in the others
                                     // (FLYX_ACT_MXFP8_Q8)
   const uint8_t* e8 = nullptr;      // mxfp8, mxfp8_q8: the blocks' E8M0 exponents, rows of mxfp4_e8_pitch(K) bytes
-                                    // (blocks_e8m0), which the MXFP8 kernels read (moe_mxfp4_mxfp8.cu)
+                                    // read by the MXFP8 kernels (moe_mxfp4_mxfp8.cu)
   bool planes = false;              // a Q8_0 head's payloads as high and low planes (head_planes.cuh): its kernels
                                     // alone read them
 };

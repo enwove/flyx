@@ -42,7 +42,7 @@ struct RowPlanes {
     for (size_t i = 0; i < kRowPlanes; ++i) {
       if (!row[i]) continue;
       used = (used + 15) / 16 * 16;
-      p.at[i] = buffer + used;
+      if (buffer) p.at[i] = buffer + used;
       used += rows * row[i];
     }
     if (end) *end = used;

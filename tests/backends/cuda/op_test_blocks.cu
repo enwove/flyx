@@ -1133,9 +1133,7 @@ void test_blocks() {
     CK(cudaFree(const_cast<uint16_t*>(W.scales)));
   }
   {  // MXFP4's E8M0 exponents, all 256 (e < 2: a subnormal scale): blocks_pack's codes with the scales or without them;
-     // its scales exact (2^(e - 128): GGML's values are twice the e2m1 codes); blocks_e8m0's bytes e, the E8M0 exponent
-     // of that scale too (its bf16 exponent field plus one, the two subnormals' from the mantissa).  The planes of
-     // experts with MXFP8 inputs (BlockMat::e8, the scales beside them where rounds take 8 bits) say the same.
+     // dense scales are exact (2^(e - 128): GGML's values are twice the e2m1 codes). Experts keep the original byte.
     const BlockType& bt = block_type(FLYX_DT_GGML_MXFP4);
     const size_t bytes = size_t(flyx_block_bytes(bt.dtype));
     std::vector<uint8_t> file = random_blocks(bt, 256);
@@ -1144,10 +1142,9 @@ void test_blocks() {
     std::vector<uint16_t> scales(256);
     blocks_pack(bt.dtype, file.data(), 256, codes.data(), scales.data());
     blocks_pack(bt.dtype, file.data(), 256, bare.data(), nullptr);
-    blocks_e8m0(file.data(), 256, e8.data());
-    std::vector<uint8_t> expert_codes(codes.size()), exponents(256);
-    expert_blocks_pack(bt.dtype, file.data(), 256, expert_codes.data(), exponents.data());
-    bool ok = codes == bare && codes == expert_codes && exponents == e8;
+    std::vector<uint8_t> expert_codes(codes.size());
+    expert_blocks_pack(bt.dtype, file.data(), 256, expert_codes.data(), e8.data());
+    bool ok = codes == bare && codes == expert_codes;
     for (int e = 0; e < 256; ++e) {
       const uint32_t s = scales[size_t(e)], field = (s >> 7) & 0xFFu;
       const uint32_t of_scale = field ? field + 1 : (s & 0x40u) ? 1u : 0u;

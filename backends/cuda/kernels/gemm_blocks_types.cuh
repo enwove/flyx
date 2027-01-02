@@ -124,8 +124,7 @@ constexpr uint32_t kHalf16 = 0x4C00u, kHalfMinus16 = 0xCC00u, kOnes = 0x3C003C00
 
 __device__ __forceinline__ float half_of(uint32_t bits) { return __half2float(__ushort_as_half(uint16_t(bits))); }
 __device__ __forceinline__ float scale_at(const uint16_t* plane, size_t i) { return half_of(plane[i]); }
-// Types whose scales plane stores the high 16 bits of float32 (bfloat16, exact for MXFP4 E8M0 powers of two)
-// instead of binary16.
+// Types that interpret a 16-bit scale word as bfloat16 (including an expanded MXFP4 exponent).
 template <class F, class = void>
 constexpr bool kScaleBf16 = false;
 template <class F>
@@ -596,8 +595,8 @@ __device__ __forceinline__ void mxfp4_s8_pair(uint32_t x, uint32_t& lo, uint32_t
   hi = __byte_perm(t0, t1, 0x7531u);
 }
 
-// MXFP4 (32 weights): E8M0 scale stored as exact bfloat16 in the scales plane (blocks_pack),
-// 16 bytes of E2M1 nibble pairs (kvalues_mxfp4 = 2 * e2m1, scale = 0.5 * 2^(e - 127)).
+// MXFP4 (32 weights): dense weights store the exact bfloat16 scale, experts expand the E8M0 byte on read.
+// Each block has 16 bytes of E2M1 nibble pairs (kvalues_mxfp4 = 2 * e2m1, scale = 0.5 * 2^(e - 127)).
 struct FMXFP4 {
   static constexpr int kDtype = FLYX_DT_GGML_MXFP4, kValues = 32, kBytes = 17, kSkip = 1, kStride = 16;
   static constexpr int kScales = 1, kS0 = -1, kS1 = -1, kPlanes = 1;

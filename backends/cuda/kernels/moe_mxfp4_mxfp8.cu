@@ -617,11 +617,11 @@ void moe_mxfp4_mxfp8_pass(bool fuse_act, bool is_down, int tok, const uint8_t* x
                              "its up rows without biases");
   const bool plane = W.blk.e8 != nullptr;
   if (!plane && !W.blk.scales)
-    throw std::runtime_error("moe_mxfp4_mxfp8_pass: the experts' E8M0 exponents (BlockMat::e8) missing");
+    throw std::runtime_error("moe_mxfp4_mxfp8_pass: missing E8M0 exponents in both BlockMat::e8 and BlockMat::scales");
   if (plane ? W.in_groups() || gateless
             : (fuse_act && !gateless) || !moe_mxfp4_mxfp8_scales_fit(W.experts_a_base(), W.N, K))
-    throw std::runtime_error("moe_mxfp4_mxfp8_pass: a plane of exponents gives gated experts in one matrix alone, their "
-                             "blocks' scales gateless ones alone, of shapes moe_mxfp4_mxfp8_scales_fit takes");
+    throw std::runtime_error("moe_mxfp4_mxfp8_pass: padded E8M0 needs a single matrix without gateless fusion, "
+                             "packed E8M0 needs a supported shape without gated fusion");
   auto go = [&](auto tc) {
     const auto run = [&](auto act, auto down, auto act8, auto exps) {
       launch_pass<decltype(act)::value, decltype(down)::value, decltype(tc)::value, decltype(act8)::value,
