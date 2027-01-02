@@ -7,6 +7,7 @@
 
 #include "core/exec/bound_weights.h"
 #include "core/plan/manifest_objects.h"
+#include "core/plan/prefill_layout.h"
 
 namespace flyx::exec {
 namespace {
@@ -201,6 +202,9 @@ PlanAllocator::BindAsk PlanAllocator::ask_for(const AllocateRequest& req, const 
   ask.key = make_key(req, p, ask.mr, ask.carried_bytes);
   ask.room = p.phase == 1 ? decode_pool_fragment_bytes_ + p.lent_graph_bytes : 0;
   ask.limit = device_limit(req, budgets ? budgets->device_bytes : 0, ask.room);
+  // Price and place the same holes (HomePool::repack_ms). Only padding spends this spare room:
+  // the compact pass and the budget published to the backend still have the full live allowance.
+  if (p.phase == 0) ask.limit = plan::min_device_budget(ask.limit, req.decode_budgets);
   return ask;
 }
 

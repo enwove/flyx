@@ -1601,7 +1601,7 @@ void test_prefill_weights_stay_across_widths() {
 void test_pool_padding_obeys_live_budget() {
   const UnifiedPlan pf = make_plan(0, 512, {0, 1, 2, 3}, true, 0xF002);
   constexpr uint64_t weights = 44 * kMiB;
-  for (const bool cached : {false, true}) {
+  const auto check_padding = [&](bool cached, uint64_t live, uint64_t steady) {
     Fixture f;
     PoolLayout old;
     old.slots.push_back({tiny_ids().embed, 48 * kMiB, 4 * kMiB, true});
@@ -1618,15 +1618,20 @@ void test_pool_padding_obeys_live_budget() {
       const UnifiedPlan other = make_plan(0, 256, {0, 1}, true, 0xF003);
       CHECK(f.alloc.prepare(f.req(&other)).ok);
     }
-    // 4 MiB of rows + 44 MiB of weights + 8 MiB of fixed KV. A partial granule buys no extra slot.
-    const uint64_t need = need_device(pf.walk_result);
-    CHECK(need == 56 * kMiB);
-    probe.answer = device_budget(need + kMiB);
+    probe.answer = device_budget(live);
+    r.decode_budgets = device_budget(steady);
     const auto tight = f.alloc.prepare(r);
     CHECK(tight.ok && !tight.already_active && !tight.cache_hit);
     CHECK(f.mock.pool_end == weights + 4 * kMiB);
+    CHECK(f.mock.last_device_budget_bytes == live);
     CHECK(f.alloc.prepare(r).already_active);
     CHECK(probe.queries == 4);
+  };
+  const uint64_t need = need_device(pf.walk_result);
+  CHECK(need == 56 * kMiB);  // 4 MiB of rows + 44 MiB of weights + 8 MiB of fixed KV
+  for (const bool cached : {false, true}) {
+    check_padding(cached, need + kMiB, 100 * kMiB);  // a partial granule buys no extra slot
+    check_padding(cached, 100 * kMiB, need - kMiB);  // only the compact pass may exceed the steady budget
   }
 
   // Decode must also give up holes left by a larger layout, without a new live query per token.

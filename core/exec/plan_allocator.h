@@ -87,8 +87,8 @@ struct AllocateRequest {
   // Optional extra ceiling on the published plan's device_budget_bytes (0 = unset; e.g. steady decode device budget
   // at load time so speculative high-zone retention never overshoots committed session VRAM).
   uint64_t device_budget_ceiling_bytes = 0;
-  // A decode bind's steady budgets (its pinned and RAM bytes; unset: unchecked), which bound the pinned bytes it keeps
-  // past its own peak (plan::kept_pinned_bytes).  A prefill bind's own come from budget_for_shape.
+  // The steady decode budgets bound a decode bind's extra pinned bytes (plan::kept_pinned_bytes) and a prefill
+  // bind's optional device padding. A prefill bind's own budgets come from budget_for_shape.
   std::optional<plan::PrefillBudgets> decode_budgets;
   // Only the bound shape changes between passes. All decisions belong to the original immutable solve.
   std::optional<plan::HandPlanShape> pass_shape;
@@ -388,7 +388,7 @@ class PlanAllocator {
     // that stay, is still a layout that fits, and is neither refused nor repacked; and the sessions' graph room the
     // planner lent a layout whose rounds capture no graphs of it.  0 for a prefill pass.
     uint64_t room = 0;
-    uint64_t limit = 0;  // what the layout's pool may take in all, `room` in it; 0: no budget supplied
+    uint64_t limit = 0;  // device bytes within which the pool may retain holes, including `room`; 0: no limit
   };
   // `budgets`: a prefill pass's live ones, where it has them.
   BindAsk ask_for(const AllocateRequest& req, const plan::PrefillBudgets* budgets, bool shared) const;
