@@ -54,8 +54,8 @@ bool Engine::capture_prefill_budget_snapshot(PrefillBudgetSnapshot* out, int fal
       std::string why;
       (void)probe_session_bills(sl, &bills, &why);  // refused: nothing pending, as a refused seq_size was before
     }
-    pending = exec::pending_sessions(bills, counts.committed, exec::sessions_in_live_free(counts),
-                                     counts.paged_owners > 0);
+    out->live_sessions = exec::sessions_in_live_free(counts);
+    pending = exec::pending_sessions(bills, counts.committed, out->live_sessions, counts.paged_owners > 0);
   }
   plan::PrefillBudgetInputs& in = out->base_inputs;
   flyx_memory_info mi{};
@@ -334,7 +334,6 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
   // out of that credit, including while a prefill is split into independently priced passes.
   struct SolveBudgetScope {
     bool active = false;
-    bool snap_captured = false;
     bool snap_ok = false;
     PrefillBudgetSnapshot snap{};
     struct KvEntry {
@@ -344,12 +343,6 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     };
     std::array<KvEntry, 4> kv_cache{};
     size_t kv_count = 0;
-    void reset(bool on) {
-      active = on;
-      snap_captured = false;
-      snap_ok = false;
-      kv_count = 0;
-    }
   };
   auto solve_scope = std::make_shared<SolveBudgetScope>();
   const auto available = [this, session_id, solve_scope](plan::PrefillBudgets b, int64_t end) {
@@ -389,10 +382,6 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
   };
   const auto budget_for = [this, solve_scope](const plan::HandPlanShape& sh, plan::PrefillBudgets* out) -> bool {
     if (solve_scope->active) {
-      if (!solve_scope->snap_captured) {
-        solve_scope->snap_ok = capture_prefill_budget_snapshot(&solve_scope->snap, sh.rows, nullptr);
-        solve_scope->snap_captured = true;
-      }
       if (!solve_scope->snap_ok) return false;
       return prefill_budgets_from_snapshot(solve_scope->snap, sh, out, nullptr);
     }
@@ -400,7 +389,15 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
   };
   const bool pageable_weights_only = (placement_.pinned_host_mb == 0);
   ctx.decode_state_epoch = [this]() -> uint64_t { return decode_state_epoch(); };
-  ctx.set_prefill_budget_scope = [solve_scope](bool active) { solve_scope->reset(active); };
+  ctx.prefill_budget_scope = [this, solve_scope, session_id](plan::WorkBatch* prompt, bool preview) {
+    solve_scope->active = false;
+    if (!prompt) return;
+    solve_scope->kv_count = 0;
+    auto& snap = solve_scope->snap;
+    solve_scope->snap_ok = preview || !session_id ? capture_prefill_budget_snapshot(&snap, prompt->rows)
+                                                 : read_device_budget(snap, prompt);
+    solve_scope->active = true;
+  };
   ctx.snapshot_state = [this, snapshot_max_prefill_rows, pageable_weights_only, available,
                         budget_for](const plan::WorkBatch& work) -> plan::RuntimeStateSnapshot {
     plan::RuntimeStateSnapshot st;
@@ -419,8 +416,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     st.stage_ring_floor_bytes = plan_allocator_.stage_ring_bytes();
     st.held_granule_bytes = pool_granule_bytes();
     if (steady_decode_budgets_) {
-      // Always provide the load-time steady decode budget for decode layout so wide prefill solves decode layout against the exact
-      // decode budget (instant decode_layout_cache hit + exact transition cost) and steady decode never flaps on WDDM jitter.
+      // The prompt prices its return on the same steady budget the round will use, with the round's own KV demand.
       st.decode_budgets = available(*steady_decode_budgets_, work.decode_demand_end(work.post_ctx()));
       if (api_->kv_pool_usage)
         debit_extra_arenas(*st.decode_budgets, full_session_.size, ledger_.reservations("session"),

@@ -1306,28 +1306,48 @@ bool Engine::follow_device_memory() {
 void Engine::take_device_memory() {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (!steady_decode_budgets_) return;
+  PrefillBudgetSnapshot now;
+  read_device_budget(now, nullptr);
+}
+
+bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* prompt) {
   const double began = os::now_ms();
+  const bool read = capture_prefill_budget_snapshot(&now, prompt ? prompt->rows : 0);
+  if (prompt && (!read || !steady_decode_budgets_ || shrink_refused_)) return read;
   // The sessions opened past those the load committed to are in the live figure, and off the budget at each solve.
   const plan::PrefillBudgets held = *steady_decode_budgets_;
   plan::PrefillBudgets solved = held, live;
-  debit_extra_arenas(solved, full_session_.size, ledger_.reservations("session"), sessions_.committed());
-  PrefillBudgetSnapshot now;
-  if (capture_prefill_budget_snapshot(&now)) {
+  debit_extra_arenas(solved, full_session_.size, now.live_sessions, sessions_.committed());
+  if (read) {
     now.quiet = true;
     prefill_budgets_from_snapshot(now, {0, interfaces::ManifestOrder::pass_by_pass, 0, 0}, &live);
   }
+  const int64_t move = plan::device_budget_move(solved.device_bytes, live.device_bytes);
+  // Returning to the old decode budget would remap pages the prompt just released. Growth still waits
+  // for the regular poll, even if the next prompt sees more room.
+  if (prompt && move >= 0) return read;
+  shrink_refused_ = false;
   double ended = os::now_ms();
-  if (const int64_t move = plan::device_budget_move(solved.device_bytes, live.device_bytes)) {
+  if (move) {
     // What leaves the device goes to host memory, so both budgets are taken as they are now.
     plan::PrefillBudgets& budget = *steady_decode_budgets_;
-    budget.device_bytes = move < 0 && uint64_t(-move) >= held.device_bytes ? 1 : held.device_bytes + uint64_t(move);
-    budget.pinned_bytes = live.pinned_bytes;
-    budget.ram_bytes = live.ram_bytes;
+    // The steady limits are before the extra arenas, the reading already after them. Restore the debit
+    // on every tier so the next solve takes it off once. Zero remains an unlimited tier.
+    const auto before_arenas = [](uint64_t room, uint64_t base, uint64_t net) {
+      return room ? room + std::min(UINT64_MAX - room, base - net) : 0;
+    };
+    budget.device_bytes = before_arenas(live.device_bytes, held.device_bytes, solved.device_bytes);
+    budget.pinned_bytes = plan::pinned_budget_limit(
+        before_arenas(live.pinned_bytes, held.pinned_bytes, solved.pinned_bytes), now.explicit_pinned_mb);
+    budget.ram_bytes = before_arenas(live.ram_bytes, held.ram_bytes, solved.ram_bytes);
     bump_decode_state_epoch();
-    const plan::ContextFit fit = context_fits_after_weights();
+    auto fit = context_fits_after_weights();
+    if (fit.fits() && running_kv_fits_ && !running_kv_fits_())
+      fit = plan::ContextFit::unsized("cannot fit the running requests' K/V");
     if (opt_.verbose)
-      log::info("flyx: other programs %s %.1f MiB of the GPU's memory: decode budget %.1f MiB -> %.1f MiB%s%s",
-                move < 0 ? "took" : "gave back", std::abs(double(move)) / double(1ull << 20),
+      log::info("flyx: %s memory reading (free %.1f MiB, pool %.1f MiB): decode budget %.1f MiB -> %.1f MiB%s%s",
+                prompt ? "prompt" : "poll", double(now.base_inputs.device_free_bytes) / double(1ull << 20),
+                double(now.base_inputs.live_paged_pool_device_bytes) / double(1ull << 20),
                 double(held.device_bytes) / double(1ull << 20), double(budget.device_bytes) / double(1ull << 20),
                 fit.fits() ? "" : ", kept as it was: ", fit.why.c_str());
     if (fit.fits()) {
@@ -1342,19 +1362,31 @@ void Engine::take_device_memory() {
         return req;
       };
       weigh_decode_layouts(std::move(home));
+      if (prompt) {
+        // This reading was already part of the prompt. Keep the poll deadline, including any wait
+        // for an earlier move back, and price the prompt against the newly chosen round.
+        unified_planner_.decode_round().stamp(prompt);
+        return true;
+      }
     } else {
       budget = held;
+      shrink_refused_ = move < 0;
       bump_decode_state_epoch();
     }
     // More taken is followed at the next reading; after a move back, or one refused, the next waits for its cost too,
     // so memory that comes and goes moves the layouts no more often than their share.
     if (move > 0 || !fit.fits()) ended = os::now_ms();
   }
-  follow_at_ms_.store(ended + (ended - began) / kFollowShare, std::memory_order_relaxed);
+  const double next = ended + (ended - began) / kFollowShare;
+  follow_at_ms_.store(prompt ? std::max(next, follow_at_ms_.load(std::memory_order_relaxed)) : next,
+                      std::memory_order_relaxed);
+  return read;
 }
 
 void Engine::forget_decode_budgets() {
   steady_decode_budgets_.reset();
+  running_kv_fits_ = {};
+  shrink_refused_ = false;
   device_budget_moved_.store(false, std::memory_order_release);
   follow_at_ms_.store(HUGE_VAL, std::memory_order_relaxed);
   bump_decode_state_epoch();

@@ -46,7 +46,6 @@ interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, 
 }
 
 void Generation::unified_bind_session(int pos_begin) {
-  memory_moved_ = e_->follow_device_memory();  // before any layout is solved for the reply
   unified_loop_.bind(e_->make_unified_loop_context(s_->plan_session_id(), n_),
                      unified_session_binding(*e_, *s_, pos_begin));
   unified_active_ = true;
@@ -131,6 +130,7 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom, std::optional<p
     return false;
   }
   e_->note_resource_phase(prep.allocated.phase);
+  memory_moved_ = memory_moved_ || e_->device_budget_moved();
   e_->decode_home_solved();
   unified_decode_bucket_pos_ = live_pos;
   unified_decode_replan_at_ = dec_work.decode_replan_at();
