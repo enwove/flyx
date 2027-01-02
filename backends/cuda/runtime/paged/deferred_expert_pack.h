@@ -34,8 +34,7 @@ struct DeferredLayerDestinations {
   ExpertDestination gate_up, up, down;
 };
 
-// Refuses a layer the packer cannot write into groups: a projection with E8M0 exponent planes (which a group does not
-// carry).
+// Groups hold compact MXFP4 scales. MXFP8 inputs require a separate plane of padded rows.
 inline void check_deferred_layer_packs(const PagedExpertLayer& layer, const std::string& name) {
   const PagedExpertProjection* parts[3] = {&layer.gate_up, layer.separate ? &layer.up : nullptr, &layer.down};
   for (const PagedExpertProjection* p : parts) {
@@ -44,7 +43,7 @@ inline void check_deferred_layer_packs(const PagedExpertLayer& layer, const std:
       throw std::logic_error("paged bind_weights: deferred experts of '" + name + "' name no weight");
     if (p->layout.e8_row || p->shape.e8)
       throw std::logic_error("paged bind_weights: deferred experts of '" + name +
-                             "' carry E8M0 exponent planes, which expert_group objects do not hold");
+                             "' carry padded E8M0 rows for MXFP8 inputs, which expert_group objects do not hold");
   }
 }
 
