@@ -8,7 +8,7 @@
 
 namespace flyx::cuda {
 
-// Block types that use the half-warp down tile (k_moe_blocks_q8_dp4a_half, K <= 512) by default on the original
+// Block types that use the half-warp down tile (MoeTile::HALF, K <= 512) by default on the original
 // configuration: 32-value blocks decoded without shared tables (Q4_0, Q5_0, Q8_0, IQ4_NL, NVFP4).
 #ifdef __CUDACC__
 __host__ __device__

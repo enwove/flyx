@@ -39,6 +39,12 @@
 
 namespace flyx::cuda::paged {
 
+struct HostCopySpan {
+  uint8_t* dst = nullptr;
+  const uint8_t* src = nullptr;
+  size_t bytes = 0;
+};
+
 class HostTransferEngine {
  public:
   using BytesCallback = std::function<void(int64_t)>;
@@ -144,7 +150,7 @@ class HostTransferEngine {
 
   // The CPU stripes a staging copy may take while the GPU's DMA reads host memory: the model's DDR envelope's
   // threads_beside_gpu_reads, set where its plan is placed or entered; 0 until it is measured.  kContendedStripes or
-  // fewer: the DDR contends with the DMA, and a stage beside it backs off (StepExecutor::submit_stage_copy).
+  // fewer: the DDR contends with the DMA, and a stage beside it backs off (StageRing::copy_threads).
   static constexpr size_t kContendedStripes = 2;
   void set_stripes_beside_dma(size_t stripes) noexcept {
     stripes_beside_dma_.store(stripes, std::memory_order_relaxed);
@@ -162,13 +168,8 @@ class HostTransferEngine {
   void parallel_memcpy(uint8_t* dst, const uint8_t* src, size_t bytes, bool dst_write_combined,
                        size_t max_stripes = 0);
 
-  struct CopySpan {
-    uint8_t* dst = nullptr;
-    const uint8_t* src = nullptr;
-    size_t bytes = 0;
-  };
   // Synchronous work-stealing memcpy across a batch of independent (dst, src, bytes) spans with a single wakeup.
-  void parallel_memcpy_batch(const CopySpan* spans, size_t count, size_t max_stripes = 0);
+  void parallel_memcpy_batch(const HostCopySpan* spans, size_t count, size_t max_stripes = 0);
 
   // --- Write-Combined H2D Buffers (CPU-write-only -> GPU DMA ONLY; NEVER pass to D2H!) ---
   // 1) Contiguous pass staging ring (owned here, driven by StepExecutor).
@@ -233,7 +234,7 @@ class HostTransferEngine {
     size_t bytes = 0;
     size_t n_stripes = 1;
     bool dst_write_combined = false;
-    const CopySpan* spans = nullptr;
+    const HostCopySpan* spans = nullptr;
     size_t span_count = 0;
     std::atomic<size_t> next_span{0};
     std::mutex mu;

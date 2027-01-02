@@ -1646,8 +1646,7 @@ if(TARGET flyx-cuda)
   # twice, and takes every range it begins. Covered: the GGML blocks the tiny Q4_K model packs, a MoE model's
   # expert planes queued ahead of the weights between them (qwen4exp load-reads: every expert byte from the core's
   # reads, at full residency and on the mapped path), and gpt-oss's gate and up stacked at load, a run of each one's
-  # rows a staging chunk (gguf load-reads: the same, on the tiny gpt-oss's MXFP4 experts). The bf16 and NVFP4 tiny
-  # models make no read: every tensor of theirs is under upload_staged's 1 MiB cut, copied from the mapping.
+  # rows a staging chunk (gguf load-reads: the same, on the tiny gpt-oss's MXFP4 experts).
   flyx_add_golden_test(golden_cuda_quant_q4_k_load_reads ARGS cuda quant ${ASSETS}/quant_Q4_K.gguf
                        FIXTURES gguf_assets ENV FLYX_LOAD_READS=on)
   add_test(NAME qwen4exp_cuda_expert_publish COMMAND qwen4exp_e2e_test ${qwen4exp_assets} cuda expert-publish)

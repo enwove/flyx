@@ -81,7 +81,7 @@ backends/cuda/        CUDA 13 backend (shared library): backend.h, blocks.h, bac
                       adaptive host wait (sleep.cpp), NVML telemetry (device_stats.cpp)
   runtime/paged/      Object residency, paged weight binding, transfers and execution of published plans
   runtime/offload/    Expert layouts, host dot products and cold work dispatched through CpuExecution
-  loader/             Block binding & stacked weight layout (bind.cpp), multithreaded pinned upload (weights.cpp)
+  loader/             Block binding & stacked weight layout (bind.cpp), multithreaded pinned upload (row_upload.cpp)
   variants/           Compiled kernel configs (candidates.toml) and per-GPU tuning tables (<arch>/tables/<sku>.toml)
 apps/                 flyx-cli (unified `flyx` binary + terminal monitor), flyx-server (`serve`: openai_chat.cpp,
                       openai_responses.cpp, anthropic_messages.cpp, ui_launch.cpp), flyx-ui/ (native CPUI desktop

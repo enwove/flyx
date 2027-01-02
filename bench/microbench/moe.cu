@@ -355,7 +355,7 @@ void bench_moe(int argc, char** argv) {
               "NVFP4 on bf16 inputs (moe_nvfp4_rounds=mma).\n"
               "K rounds up to each format's block alignment (256-weight blocks: next multiple of 256; Q4_1/Q5_1: 128; "
               "NVFP4: 64; 32-weight blocks: 32). For down with K <= 512, full and compiled half1/half2/half4 sweep "
-              "k_moe_blocks_q8_dp4a_half (C in {1, 2, 4} outputs/half-warp). Every dp4a variant is verified "
+              "the half-warp tile (C in {1, 2, 4} outputs/half-warp). Every dp4a variant is verified "
               "bit-identical on route set 0.\n"
               "op      format      N    K rows experts  distinct_MB variant        us/call  eff_GB/s  checksum          "
               "check\n",

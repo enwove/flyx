@@ -175,7 +175,7 @@ class Pool {
       }
     }
     bytes.resize(size_t(last_.end_bytes));
-    CK(cudaMemcpy(bytes.data(), rt_.objects().stream_arena_ptr(), bytes.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(bytes.data(), rt_.objects().arena().ptr(), bytes.size(), cudaMemcpyDeviceToHost));
     for (const auto& slot : last_.slots)
       check(wrong_words(bytes.data() + slot.offset, slot.object_id, size_t(slot.bytes)) == 0,
             what + ": a resident's words");
