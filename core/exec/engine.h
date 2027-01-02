@@ -470,7 +470,8 @@ class Engine {
   // the budget follows (plan::device_budget_move): Windows pages memory out instead of refusing it, and the rounds
   // would read the weights paged out over the link for as long as the other program runs.  It stays where the context
   // served would not fit what is left (context_fits_after_weights): no request is refused for a move.  Asked where a
-  // reply starts and after each round; reads the device's memory only as often as costs kFollowShare of the time.
+  // reply starts and after each round; polling costs at most kFollowShare of the time. A prompt solve also
+  // follows a drop it already read, before it prices the return to decode.
   // Whether the decode layout bound was solved on a budget that has moved since (true until decode_home_solved()).
   bool follow_device_memory();
   void take_device_memory();  // that reading and what follows from it, now
@@ -685,6 +686,8 @@ class Engine {
   void log_decode_home(const plan::DecodeHomeChoice& c) const;
   void log_layouts_taken(const plan::LayoutsTaken& taken) const;
   void sync_steady_decode_budgets();
+  // Capture one reading, following a change for a poll (null), only a drop for a prompt solve.
+  bool read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* prompt);
   bool read_load_room(LoadRoom* out, std::string* err) const;
   bool take_load_room(const LoadRoom& load, std::string* err);
   void take_layout_report(const plan::FlatResourcePlan& flat, const LayoutReport& report, int phase);
@@ -971,6 +974,7 @@ class Engine {
   static constexpr double kFollowShare = 1e-3;
   // follow_device_memory: when to read the device's memory next (os::now_ms), never without a budget to follow it.
   std::atomic<double> follow_at_ms_{HUGE_VAL};
+  bool shrink_refused_ = false;  // retry the full-context check at the next poll, not every prompt
   std::atomic<bool> device_budget_moved_{false};
   void forget_decode_budgets();  // steady_decode_budgets_ and what follows it: a load begins, or a model closes
   std::optional<uint64_t> decode_pool_fragment_room_override_;

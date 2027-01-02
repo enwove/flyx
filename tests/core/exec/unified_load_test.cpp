@@ -296,6 +296,7 @@ int main(int argc, char** argv) {
     constexpr uint64_t kDropInPublish = 512ull * kMiB;
     static uint64_t s_free_vram = kInitialFree;
     static uint64_t s_drop_vram = 0;
+    static int memory_reads = 0;
     static auto demand_for = [](const flyx_seq_layout* layout) -> uint64_t {
       if (!layout || layout->max_ctx <= 0) return 0;
       const int64_t eff = layout->demand_end > 0
@@ -311,6 +312,7 @@ int main(int argc, char** argv) {
     const auto orig_place_weights = probe.place_weights;
 
     probe.memory = [](flyx_bmodel*, flyx_memory_info* out) {
+      ++memory_reads;
       *out = {};
       out->total = kTotalVram;
       out->free = s_free_vram;
@@ -383,6 +385,14 @@ int main(int argc, char** argv) {
         s_free_vram -= 512 * kMiB;
         check(!follows(*e), "the budget stays where the context served would not fit the memory left");
         check(e->fits_shared_kv(baseline_ctx, nullptr, {}, &fc), "  and the context is still admitted");
+        Session session(e.get());
+        check(session.init(&err), "session after a refused shrink: " + err);
+        exec::UnifiedExecutionLoop loop;
+        loop.bind(e->make_unified_loop_context(session.plan_session_id(), 40), unified_session_binding(*e, session, 0));
+        const auto epoch = e->decode_state_epoch();
+        const auto prompt = e->make_unified_work_batch(40, 0, false, session.plan_session_id());
+        check(loop.prepare_step(prompt).ok && e->decode_state_epoch() == epoch,
+              "a prompt does not retry a refused full-context solve before the next poll");
       }
     }
 
@@ -408,6 +418,77 @@ int main(int argc, char** argv) {
         check(!follows(*e), "  once");
         s_free_vram += 512 * kMiB;
         check(follows(*e), "the budget follows what they gave back");
+        e->decode_home_solved();
+
+        // Memory falls between the reply's poll and its prompt. The prompt sees it first. The round must
+        // not ask the backend for the pages the prompt just gave up, even on a hit for the old decode layout.
+        Session session(e.get());
+        check(session.init(&err), "session for a budget change during prefill: " + err);
+        const auto id = session.plan_session_id();
+        exec::UnifiedExecutionLoop loop;
+        auto ctx = e->make_unified_loop_context(id, 40);
+        uint64_t quoted = 0;
+        ctx.snapshot_state = [&, snapshot = ctx.snapshot_state](const plan::WorkBatch& work) {
+          auto state = snapshot(work);
+          if (!work.is_decode_round) quoted = state.decode_budgets.value().device_bytes;
+          return state;
+        };
+        loop.bind(ctx, unified_session_binding(*e, session, 0));
+        const auto prompt = e->make_unified_work_batch(40, 0, false, id);
+        const auto round = e->make_unified_work_batch(1, 40, true, id);
+        const auto ceiling = [&] { return loop.plan_request(round).state.budgets.device_bytes; };
+        const uint64_t before = ceiling();
+        s_free_vram -= 512 * kMiB;
+        exec::PrefillPreview preview;
+        check(loop.prepare_step(prompt, {}, &preview).ok && ceiling() == before && !e->device_budget_moved(),
+              "a preview cannot change the loaded budget");
+        memory_reads = 0;
+        const auto pass = loop.prepare_step(prompt);
+        check(pass.ok, "prompt with less device room: " + pass.error);
+        check(memory_reads == 1, "one device reading for the prompt and its return to decode");
+        check(quoted == before - 512 * kMiB && ceiling() == quoted && e->device_budget_moved(),
+              "the prompt prices the return and the round binds on the same reduced budget");
+        static uint64_t published = 0;
+        const auto enter = probe.enter_decode;
+        probe.enter_decode = [](flyx_bmodel* m, const flyx_res_pass_plan* plan) {
+          published = plan->device_budget_bytes;
+          return host->enter_decode(m, plan);
+        };
+        const auto decoded = loop.prepare_step(round);
+        probe.enter_decode = enter;
+        check(decoded.ok && memory_reads == 1, "decode uses the new ceiling without another poll: " + decoded.error);
+        check(published == quoted + e->decode_pool_fragment_room() + decoded.plan.lent_graph_bytes,
+              "the backend gets the reduced ceiling with the round's own pool and graph room");
+        e->decode_home_solved();
+        s_free_vram += 512 * kMiB;
+        check(loop.prepare_step(prompt).ok && ceiling() == before - 512 * kMiB && !e->device_budget_moved(),
+              "a prompt cannot grow the decode budget before its next poll");
+        check(follows(*e) && ceiling() == before, "a later poll restores the old ceiling");
+        e->decode_home_solved();
+
+        // The same change between two passes, after the planner chose the split. Only the actual bind
+        // can change the budget, even if compilation of the second pass sees the smaller reading.
+        auto split = prompt;
+        split.prefill_passes = plan::PrefillPassInputs{.end = 40, .explicit_chunk = 20};
+        s_free_vram -= 128 * kMiB;
+        const auto first = loop.prepare_step(split);
+        check(first.ok && first.passes && first.passes->passes() == 2 && ceiling() == before,
+              "the first pass ignores small changes in free memory: " + first.error);
+        if (first.passes && first.passes->passes() == 2) {
+          plan::PrefillPassCursor cursor{first.passes->first().end(), 1};
+          plan::PrefillPass pass2;
+          check(first.passes->next(&cursor, &pass2), "the split covers the rest of the prompt");
+          const auto work = e->make_unified_work_batch(pass2.rows, pass2.pos, false, id);
+          s_free_vram -= 384 * kMiB;
+          {
+            auto ahead = loop.compile_prefill_pass_ahead(work, first.plan, pass2, *first.passes);
+            check(!e->device_budget_moved() && ceiling() == before, "compiling a pass cannot move the budget");
+          }
+          memory_reads = 0;
+          const auto second = loop.prepare_prefill_pass(work, first.plan, pass2, *first.passes);
+          check(second.ok && memory_reads == 1 && ceiling() == before - 512 * kMiB,
+                "a later pass follows a drop with its own single reading: " + second.error);
+        }
       }
     }
 

@@ -65,9 +65,9 @@ struct LoopContext {
   // snapshot without calling snapshot_state() (avoiding kv_pool_usage() and ledger locks). Unset or 0 disables snapshot
   // reuse so dynamic callers always query snapshot_state().
   std::function<uint64_t()> decode_state_epoch;
-  // Optional per-solve budget scope toggle for prefill prepare_step(): called with true before snapshot_state +
-  // UnifiedPlanner::plan() and false on exit so Engine captures shape-independent OS/driver memory queries once.
-  std::function<void(bool)> set_prefill_budget_scope;
+  // One memory reading for the prompt and its return to decode. A solve can refresh the round it prices;
+  // a preview only reads. Null on leaving the solve.
+  std::function<void(plan::WorkBatch* prompt, bool preview)> prefill_budget_scope;
   // Optional manifest builder override (e.g. applies backend-probed packed weight sizes from ABI 109); called from any
   // thread, several at once (PlanRequest::build_manifest).
   std::function<interfaces::ResourceManifest(const interfaces::ManifestRequest&)> build_manifest;

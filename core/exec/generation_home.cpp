@@ -131,6 +131,7 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom, std::optional<p
     return false;
   }
   e_->note_resource_phase(prep.allocated.phase);
+  memory_moved_ = memory_moved_ || e_->device_budget_moved();
   e_->decode_home_solved();
   unified_decode_bucket_pos_ = live_pos;
   unified_decode_replan_at_ = dec_work.decode_replan_at();
