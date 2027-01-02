@@ -166,14 +166,12 @@ struct Mxfp4Split512 {
     __m512i w[8];
     for (int i = 0; i < 8; ++i) {
       const int g = u + 2 * i;
-      const uint8_t* at = codes + 16 * size_t(g);
-      __m512i q;
-      if (g + 1 < units)
-        q = _mm512_castsi256_si512(load256(at));
-      else if (g < units)
-        q = _mm512_zextsi128_si512(_mm_loadu_si128(reinterpret_cast<const __m128i*>(at)));
-      else
-        q = _mm512_setzero_si512();
+      __m512i q = _mm512_setzero_si512();
+      if (g < units) {
+        const uint8_t* at = codes + 16 * size_t(g);
+        q = g + 1 < units ? _mm512_castsi256_si512(load256(at))
+                          : _mm512_zextsi128_si512(_mm_loadu_si128(reinterpret_cast<const __m128i*>(at)));
+      }
       const __m512i both = _mm512_srlv_epi64(_mm512_permutexvar_epi64(twice, q), high);
       w[i] = _mm512_shuffle_epi8(table, _mm512_and_si512(both, nibble));
     }
