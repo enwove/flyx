@@ -133,7 +133,8 @@ set(FLYX_CUDA_HOST_SOURCES
   options.cpp
   runtime/paged/page_pool.cpp runtime/paged/pool_buf.cpp runtime/paged/pageable_pool.cpp runtime/paged/host_span_pool.cpp runtime/paged/backed_range.cpp runtime/paged/va_slabs.cpp runtime/paged/host_arena.cpp runtime/paged/stream_arena.cpp runtime/paged/object_table.cpp runtime/paged/object_host.cpp runtime/paged/object_arena.cpp runtime/paged/host_transfer_engine.cpp runtime/paged/d2h_ring.cpp runtime/paged/sparse_kv_fetcher.cpp runtime/paged/step_executor.cpp runtime/paged/step_copies.cpp runtime/paged/step_trace.cpp runtime/paged/stage_ring.cpp runtime/paged/pass_ranges.cpp runtime/paged/step_pull.cpp runtime/paged/step_end.cpp runtime/paged/plan_translate.cpp runtime/paged/plan_objects.cpp runtime/paged/plan_steps.cpp runtime/paged/plan_residents.cpp runtime/paged/settled_weights.cpp runtime/paged/phase_switch.cpp runtime/paged/phase_retire.cpp runtime/paged/phase_swaps.cpp runtime/paged/paged_runtime.cpp runtime/paged/evictions.cpp runtime/paged/pool_contents.cpp runtime/paged/resident_holds.cpp runtime/paged/session_objects.cpp runtime/paged/vmm_cost.cpp runtime/paged/pass_hooks.cpp runtime/paged/bind_kv.cpp runtime/paged/bind_rows.cpp
   loader/weight_layout.cpp loader/expert_planes.cpp
-  loader/draft_experts.cpp loader/weights.cpp
+  loader/draft_experts.cpp loader/weights.cpp loader/expert_weights.cpp
+  loader/row_upload.cpp loader/row_format.cpp loader/load_staging.cpp loader/sign_heads.cpp
   runtime/offload/expert_path_rates.cpp
   runtime/module_loading.cpp
   runtime/offload/dense_read.cpp
@@ -169,7 +170,8 @@ target_sources(flyx_cuda_host PRIVATE runtime/paged/fence_program.cpp runtime/pa
                runtime/paged/arena_touches.cpp
                runtime/paged/transfer_engine.cpp runtime/paged/cuda_transfer_backend.cpp)
 # (fast: what goes over the weights' and the K/V rows' own bytes on the CPU)
-flyx_for_size(flyx_cuda_host FAST loader/weights.cpp loader/expert_planes.cpp loader/draft_experts.cpp
+flyx_for_size(flyx_cuda_host FAST loader/weights.cpp loader/row_format.cpp loader/row_upload.cpp
+              loader/expert_planes.cpp loader/draft_experts.cpp
               runtime/ple_prefetch.cpp runtime/offload/dense_cpu_mlp_runtime.cpp
               runtime/paged/pack_dense.cpp runtime/paged/pack_experts.cpp
               runtime/paged/sparse_kv_fetcher.cpp)

@@ -405,7 +405,7 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
         t.token_order = m->alloc<int>(size_t(V));
         if (!L.measuring()) {
           const std::vector<int32_t> order = flyx::backends::token_order_ids(L.t(g.token_order), V);
-          L.copy_to_dst(t.token_order, order.data(), order.size() * sizeof(int));
+          L.upload(t.token_order, order.data(), order.size() * sizeof(int));
         }
       }
       t.pre_proj = L.lin_quant(g.pre_proj, dq.mtp);
@@ -438,20 +438,19 @@ void bind_dflash2_codebooks(WeightLoader& L, const flyx_model_desc& d, int block
   }
 }
 
-void queue_dflash2_codebooks_reads(WeightLoader& L, const flyx_model_desc& d, int block_index, bool to_host) {
+void queue_dflash2_codebooks_reads(WeightLoader& L, const flyx_model_desc& d, int block_index) {
   if (!L.reads_file() || block_index < 0 || block_index >= d.n_blocks) return;
   const flyx_block& b = d.blocks[block_index];
   if (b.kind != FLYX_BLOCK_DFLASH2 || b.dflash2.sel_rank <= 0) return;
-  if (b.dflash2.sel_pred >= 0) L.tensor_ahead(b.dflash2.sel_pred, to_host);
-  if (b.dflash2.sel_succ >= 0) L.tensor_ahead(b.dflash2.sel_succ, to_host);
+  if (b.dflash2.sel_pred >= 0) L.tensor_ahead(b.dflash2.sel_pred);
+  if (b.dflash2.sel_succ >= 0) L.tensor_ahead(b.dflash2.sel_succ);
 }
 
-void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int block_index, bool to_host,
-                             bool skip_selector_codebooks) {
+void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int block_index, bool skip_selector_codebooks) {
   if (!L.reads_file() || block_index < 0 || block_index >= d.n_blocks) return;
   const flyx_block& b = d.blocks[block_index];
   auto q = [&](int w) {
-    if (w >= 0) L.tensor_ahead(w, to_host);
+    if (w >= 0) L.tensor_ahead(w);
   };
   switch (b.kind) {
     case FLYX_BLOCK_EMBED: q(b.embed.table); break;
@@ -465,19 +464,19 @@ void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int bloc
       }
       break;
     case FLYX_BLOCK_ATTN: {
-      // in the order bind_attention stacks them; interleaved q and k rows are read from the mapping in their upload's
-      // order (pack_rows), none of the core's reads (including rot_dim == 0 global NoPE layers)
-      const bool interleaved = b.attn.rope_kind == FLYX_ROPE_INTERLEAVED;
-      if (!interleaved) q(b.attn.q);
-      if (!interleaved) q(b.attn.k);
-      q(b.attn.v);
-      if (b.attn.gate == FLYX_GATE_SEPARATE) q(b.attn.gate_w);
-      if (b.attn.has_indexer && b.attn.index_mode == FLYX_INDEX_DSA) {  // index_k in w_in; index_w apart
-        q(b.attn.index_k); q(b.attn.o); q(b.attn.index_q); q(b.attn.index_w);
-      } else {
-        q(b.attn.o);
-        if (b.attn.has_indexer) { q(b.attn.index_q); q(b.attn.index_k); }
-      }
+      // in the order bind_attention stacks them, but for rows uploaded in another order than the file's
+      // (RowSource::order: interleaved rotary's q and k, a q with every head's gate after it): those read the mapping
+      const flyx_attn_block& a = b.attn;
+      const bool interleaved = a.rope_kind == FLYX_ROPE_INTERLEAVED;
+      if (!interleaved && a.gate != FLYX_GATE_PER_HEAD) q(a.q);
+      if (!interleaved) q(a.k);
+      q(a.v);
+      if (a.gate == FLYX_GATE_SEPARATE) q(a.gate_w);
+      const bool dsa = a.has_indexer && a.index_mode == FLYX_INDEX_DSA;
+      if (dsa) q(a.index_k);  // in w_in
+      q(a.o);
+      if (a.has_indexer) q(a.index_q);
+      if (a.has_indexer && !dsa) q(a.index_k);
       break;
     }
     case FLYX_BLOCK_GDN:
@@ -501,7 +500,7 @@ void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int bloc
     case FLYX_BLOCK_MTP: q(b.mtp.fc); break;
     case FLYX_BLOCK_KV_SHARED_MTP:
       q(b.kv_shared_mtp.pre_proj); q(b.kv_shared_mtp.post_proj);
-      q(b.kv_shared_mtp.centroids); q(b.kv_shared_mtp.token_order);
+      q(b.kv_shared_mtp.centroids);
       break;
     case FLYX_BLOCK_EAGLE4:
       q(b.eagle4.fc); q(b.eagle4.q); q(b.eagle4.k); q(b.eagle4.v); q(b.eagle4.o);
