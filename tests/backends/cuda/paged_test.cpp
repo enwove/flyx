@@ -7055,7 +7055,7 @@ void test_direct_pass_refuses_streamed_weights() {
   EXPECT(what.find("streams 2 weight object(s)") != std::string::npos);
   EXPECT(what.find("first 'L1_dense' [0, ") != std::string::npos);
   // A refusal started nothing: no pass, no direct hold, the weights where they were bound.
-  EXPECT(!rt.executor().in_pass() && rt.direct_seq() == nullptr);
+  EXPECT(!rt.executor().in_pass() && !rt.has_direct_kv_holds());
   EXPECT(p_l1 == rt.objects().get(l1).fixed_device_ptr() && !rt.objects().get(l1).device_range_mapped(0, g));
   // Layer 1's span and the head's idle (a pass that skips them whole): it reads resident weights alone, admitted.
   {
@@ -7170,6 +7170,89 @@ void test_direct_kv_replays_host_valid_per_span() {
   EXPECT(got_scales == want_scales);
   EXPECT(objs.get(k).host_valid.empty());
 
+  CK(cudaStreamDestroy(st));
+  rt.clear();
+}
+
+// Several sessions' sequences run on direct holds between two publishes (prompt passes on the bound decode layout).  A
+// sequence that ends gives back its own and no other's, whichever ran last: its session's objects are the next
+// session's, whose pages a hold left behind would unmap at the next publish (a restored conversation that answered from
+// pages no one had written), and another session's K/V is on its holds still.  The publish saves every sequence's.
+void test_direct_kv_holds_leave_with_their_sequence() {
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.device_pool().granule(), few = g / 128;  // a hold of a few positions maps a whole granule
+  const auto plan = [&](uint64_t session, uint64_t key) {
+    flyx::plan::FlatResourcePlan flat;
+    hand_add_object(flat, "K/V visit 0 (L0) K", FLYX_RES_OBJ_KV_EXACT, key, 4 * g, /*resident=*/1, /*persistent=*/1);
+    flat.objects[0].keep = uint8_t(FLYX_RES_KEEP_RESIDENT);
+    flat.resident_spans.push_back(flyx_res_piece{0, 0, uint64_t(g), 0, 0});
+    hand_step(flat, {}, {}, {}, {});
+    hand_finish(flat, /*pull_ahead=*/1, /*max_workspace=*/0, /*stream_arena_bytes=*/0, /*phase=*/1u);
+    flat.header.session_id = session;
+    flat.rebind_pointers();
+    return flat;
+  };
+  place_flat(rt, plan(0, 963));
+  const int base = rt.find_object_by_key(963);
+  EXPECT(base >= 0);
+  if (base < 0) return;
+  ObjectTable& objs = rt.objects();
+
+  cudaStream_t st = nullptr;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  const auto pattern = [](size_t n, unsigned seed) {
+    std::vector<uint8_t> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = uint8_t((i * 37u + seed * 11u + 3u) & 0xFFu);
+    return v;
+  };
+  const auto write = [&](int object, const std::vector<uint8_t>& bytes) {
+    CK(cudaMemcpy(objs.get(object).fixed_device_ptr(), bytes.data(), bytes.size(), cudaMemcpyHostToDevice));
+  };
+  const auto on_device = [&](int object, const std::vector<uint8_t>& bytes) {
+    if (!objs.get(object).device_range_mapped(0, bytes.size())) return false;
+    std::vector<uint8_t> got(bytes.size());
+    CK(cudaMemcpy(got.data(), objs.get(object).fixed_device_ptr(), got.size(), cudaMemcpyDeviceToHost));
+    return got == bytes;
+  };
+  const auto pass = [&](const flyx_seq& seq, int object) {
+    rt.use_direct_holds(object, &seq);
+    rt.ensure_direct_range(object, few, st, /*zero=*/false);
+    CK(cudaStreamSynchronize(st));
+  };
+  const auto end = [&](const flyx_seq& seq, uint64_t session) {
+    rt.leave_direct_holds(&seq);
+    rt.detach_session(session);
+    EXPECT(!rt.uses_direct_holds(&seq));
+  };
+  const flyx_seq first, second, last;
+  for (const uint64_t id : {1, 2, 3}) rt.attach_session(id);
+  const int a = rt.session_object(1, base), b = rt.session_object(2, base), c = rt.session_object(3, base);
+  const std::vector<uint8_t> kept = pattern(few, 2), restored = pattern(g, 4);
+
+  // The one that ran last ends: the others' holds stay.
+  pass(first, a);
+  pass(second, b);
+  pass(last, c);
+  write(b, kept);
+  end(last, 3);
+  EXPECT(rt.uses_direct_holds(&first) && rt.uses_direct_holds(&second) && on_device(b, kept));
+
+  // One that did not ends: the next session takes its object, commits it (commit_paged_kv) and restores a conversation
+  // longer than the hold was, and the publish it joins the layout with leaves every byte.  The other's hold is saved.
+  end(first, 1);
+  rt.attach_session(4);
+  const int next = rt.session_object(4, base);
+  rt.attach_session(5);
+  EXPECT((next == a && rt.session_object(5, base) == c) || (next == c && rt.session_object(5, base) == a));
+  for (const int object : {a, c}) {
+    EXPECT(rt.grow_resident_span(object, 0, g));
+    write(object, restored);
+  }
+  publish_flat(rt, plan(4, objs.get(next).key), /*preserve_resident_kv=*/true);
+  EXPECT(on_device(a, restored) && on_device(c, restored));
+  const ObjectRecord& saved = objs.get(b);
+  EXPECT(saved.host_range_valid(0, few) && std::memcmp(saved.host_ptr(), kept.data(), few) == 0);
+  EXPECT(!rt.has_direct_kv_holds() && !rt.uses_direct_holds(&second));
   CK(cudaStreamDestroy(st));
   rt.clear();
 }
@@ -14367,6 +14450,7 @@ int main() {
   run("test_direct_pass_refuses_streamed_weights", test_direct_pass_refuses_streamed_weights);
   run("test_direct_kv_preserve_saves_scale_plane", test_direct_kv_preserve_saves_scale_plane);
   run("test_direct_kv_replays_host_valid_per_span", test_direct_kv_replays_host_valid_per_span);
+  run("test_direct_kv_holds_leave_with_their_sequence", test_direct_kv_holds_leave_with_their_sequence);
   run("test_paged_skeleton_materialize_and_parity", test_paged_skeleton_materialize_and_parity);
   run("test_paged_separate_gate_up_cpu_cold_parity", [] { test_paged_separate_gate_up(false); });
   run("test_paged_separate_gate_up_graph_swap", [] { test_paged_separate_gate_up(true); });

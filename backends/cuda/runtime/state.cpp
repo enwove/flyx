@@ -1275,7 +1275,7 @@ void leave_model(flyx_bmodel* m, flyx_seq* s, std::exception_ptr sides_failed) {
   try {
     if (sides_failed) std::rethrow_exception(sides_failed);
     s->drain();
-    if (m->paged->direct_seq() == s) m->paged->release_direct_kv_holds();
+    m->paged->leave_direct_holds(s);
     if (s->session_id) m->paged->detach_session(s->session_id);
   } catch (const std::exception& e) {
     if (m->verbose) std::fprintf(stderr, "flyx-cuda: retiring session pages: %s\n", e.what());

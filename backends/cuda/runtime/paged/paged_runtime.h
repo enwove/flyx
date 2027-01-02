@@ -285,9 +285,13 @@ class PagedRuntime {
   // Direct-mapped K/V ranges (bind_kv.h): whole-cache ranges a sequence without a matching published
   // plan (load calibration) runs on. Held until the next load_plan, which releases them before any
   // other plan mutation. ensure grows an object's held range to `bytes` (zeroing it on first acquire
-  // when `zero`); returns the held end.
+  // when `zero`); returns the held end.  Several sequences may hold theirs at a time: an object's go with the last
+  // sequence that ran on them (leave_direct_holds), before another session can take the object.
   size_t ensure_direct_range(int tid, size_t bytes, cudaStream_t stream, bool zero);
   size_t ensure_direct_span(int tid, size_t offset, size_t bytes, cudaStream_t stream, bool zero);
+  void use_direct_holds(int tid, const flyx_seq* s);
+  bool uses_direct_holds(const flyx_seq* s) const;
+  void leave_direct_holds(const flyx_seq* s);
   void release_direct_kv_holds();
   size_t active_host_lent_bytes() const noexcept;
   size_t active_pageable_lent_bytes() const noexcept;
@@ -312,8 +316,6 @@ class PagedRuntime {
   void set_late_hold_fault_for_test(std::function<void()> fault) { late_hold_fault_ = std::move(fault); }
   size_t other_session_device_bytes(uint64_t id) const;
   bool has_direct_kv_holds() const { return !direct_holds_.empty(); }
-  const flyx_seq* direct_seq() const { return direct_seq_; }
-  void set_direct_seq(const flyx_seq* s) { direct_seq_ = s; }
 
  private:
   friend class PlanTranslator;
@@ -335,6 +337,9 @@ class PagedRuntime {
   void unsettle() noexcept { settled_ = false; }
   // A record's host copy as fill_live_host_tier codes it.
   static uint8_t live_host_tier(const ObjectRecord& rec) noexcept;
+  // Gives back the direct holds of the objects `gone(tid)` names.
+  template <class Gone>
+  void release_direct_holds(Gone&& gone);
   void note_backing_change() noexcept { backing_epoch_.fetch_add(1, std::memory_order_acq_rel); }
   void drain_transition_copies() noexcept;
   void release_transition_resources() noexcept;
@@ -403,7 +408,7 @@ class PagedRuntime {
   std::vector<StepPiece> direct_holds_;                 // ranges acquired by ensure_direct_range, in order
   std::unordered_map<int, size_t> direct_held_end_;     // object id -> mapped end held directly at offset 0
   std::map<std::pair<int, size_t>, size_t> direct_span_held_end_;  // (object id, base offset) -> mapped end held directly
-  const flyx_seq* direct_seq_ = nullptr;                // sequence the direct holds were mapped for
+  std::unordered_map<int, std::vector<const flyx_seq*>> direct_users_;  // object id -> sequences that ran on those
   size_t simulated_peak_dev_bytes_ = 0;
   size_t plan_pinned_peak_bytes_ = 0;
   // A prefill pass's plan counts what the pass places on the host, not the pinned copies the weights keep or the

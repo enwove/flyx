@@ -384,8 +384,9 @@ int enter_plan(flyx_bmodel* m, const flyx_res_pass_plan* given, uint32_t phase) 
     log.drained = EnterLog::Clock::now();
     const bool keep_state = [&] {
       std::lock_guard<std::mutex> slock(m->active_seqs_mu);
-      return paged::publish_keeps_state(m->active_seqs, plan.session_id, m->paged->direct_seq(),
-                                        [](const flyx_seq& seq) { seq.drain(); });
+      return paged::publish_keeps_state(
+          m->active_seqs, plan.session_id, [&](const flyx_seq& seq) { return m->paged->uses_direct_holds(&seq); },
+          [](const flyx_seq& seq) { seq.drain(); });
     }();
     if (m->batch) m->batch->drain_seq_sides();
     try {

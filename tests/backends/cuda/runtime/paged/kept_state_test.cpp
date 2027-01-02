@@ -1,9 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Which sequences' state a plan's publish keeps (backends/cuda/runtime/paged/kept_state.h), as enter_plan asks it:
-// the plan's own session's and the direct holds' sequence, each only with state worth keeping, its streams quiesced
+// the plan's own session's and every sequence on the direct holds, each only with state worth keeping, its streams quiesced
 // first.  Then the residency lock around it: a publish beside a restore, a checkpoint or a snapshot.  No GPU.
 #include "backends/cuda/runtime/paged/kept_state.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -33,9 +34,11 @@ void session_state_kept() {
   Seq mine{1}, other{2}, scratch{0};
   std::vector<Seq*> live;
   std::vector<const Seq*> quiesced;
-  auto keeps = [&](uint64_t session, const Seq* direct = nullptr) {
+  auto keeps = [&](uint64_t session, std::vector<const Seq*> direct = {}) {
     quiesced.clear();
-    return publish_keeps_state(live, session, direct, [&](const Seq& s) { quiesced.push_back(&s); });
+    return publish_keeps_state(
+        live, session, [&](const Seq& s) { return std::find(direct.begin(), direct.end(), &s) != direct.end(); },
+        [&](const Seq& s) { quiesced.push_back(&s); });
   };
   using List = std::vector<const Seq*>;
   check(!keeps(1) && quiesced.empty(), "kept: no live sequence");
@@ -56,12 +59,14 @@ void session_state_kept() {
 
   // The direct K/V holds are the plan's to move whatever session they were mapped for.
   mine.kept_state = true;
-  check(keeps(2, &mine) && quiesced == (List{&mine, &other}), "kept: the direct holds' sequence too, both quiesced");
-  check(keeps(3, &mine) && quiesced == List{&mine}, "kept: alone where the plan's session has none");
+  check(keeps(2, {&mine}) && quiesced == (List{&mine, &other}), "kept: the direct holds' sequence too, both quiesced");
+  check(keeps(3, {&mine}) && quiesced == List{&mine}, "kept: alone where the plan's session has none");
+  check(keeps(3, {&mine, &other}) && quiesced == (List{&mine, &other}),
+        "kept: every sequence on direct holds, not the last one alone");
   mine.kept_state = false;
-  check(!keeps(3, &mine) && quiesced.empty(), "kept: direct holds with nothing written keep nothing");
+  check(!keeps(3, {&mine}) && quiesced.empty(), "kept: direct holds with nothing written keep nothing");
   live = {&other};  // freed: out of the live list, though the holds may still name it
-  check(!keeps(1, &mine) && quiesced.empty(), "kept: a freed sequence's state is nobody's");
+  check(!keeps(1, {&mine}) && quiesced.empty(), "kept: a freed sequence's state is nobody's");
 
   // A failing drain is the publish's to report: nothing after it is asked.
   mine.kept_state = true;
@@ -69,7 +74,7 @@ void session_state_kept() {
   bool threw = false;
   int asked = 0;
   try {
-    (void)publish_keeps_state(live, 1, static_cast<const Seq*>(&other), [&](const Seq&) {
+    (void)publish_keeps_state(live, 1, [&](const Seq& s) { return &s == &other; }, [&](const Seq&) {
       ++asked;
       throw std::runtime_error("the stream failed");
     });
@@ -97,7 +102,7 @@ void session_state_kept() {
   writing.acquire();
   std::thread publish([&] {
     std::unique_lock lock(residency);
-    kept = publish_keeps_state(live, 3, static_cast<const Seq*>(nullptr),
+    kept = publish_keeps_state(live, 3, [](const Seq&) { return false; },
                                [&](const Seq& s) { seen_position = s.position; });
     published.store(true);
   });
