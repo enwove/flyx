@@ -627,6 +627,8 @@ void split_timing(flyx_cold_split policy) {
   t.finish(200, 0, false);
   check(t.begin(1, 3, 1, 2, 100) == 1, "restart the pair when the priced split changes");
   t.finish(200, 1, false);
+  check(t.begin(1, 3, 0, 1, 100) == 0, "a small miss count relearns a previous pair");
+  t.finish(200, 0, false);
   check(t.begin(1, 1, 0, 1, 100) == 1, "prefer the faster handoff");
   t.finish(101, 0, false);
   check(!t.start && t.samples[0][0].visits == 8 && t.samples[0][0].ns[1] == 20, "ignore an unsent job");
@@ -644,22 +646,30 @@ void split_timing(flyx_cold_split policy) {
   }
   check(t.begin(1, 1, 0, 1, 100) == 0, "switch back when the handoff slows down");
 
-  // A fast CPU can take several more jobs. Only compare the same pair of
-  // candidates, including in the shared bucket for wider visits.
+  // Alternating layers can cover the same number of CPU jobs but price different prefixes.
   for (int expected : paired) {
-    const int take = t.begin(4, kHybridMaxJobs + 1, 3, 6, 100);
-    check(take == (expected ? 6 : 3), "probe the whole priced prefix");
+    const int take = t.begin(4, 10, 4, 6, 100);
+    check(take == (expected ? 6 : 4), "probe the whole priced prefix");
     t.finish(take == 6 ? 125 : 180, take, false);
-    const int other = t.begin(4, kHybridMaxJobs + 3, 6, 8, 100);
-    check(other == (expected ? 8 : 6), "alternating wide choices learn independently");
-    t.finish(other == 8 ? 210 : 170, other, false);
+    const int other = t.begin(4, 11, 4, 7, 100);
+    check(other == (expected ? 7 : 4), "alternating wide choices learn independently");
+    t.finish(other == 7 ? 210 : 170, other, false);
   }
-  check(t.begin(4, kHybridPublishPairs, 3, 6, 100) == 6, "reuse the faster wide handoff");
+  check(t.begin(4, 11, 4, 7, 100) == 4, "keep the covered split when the trial is slower");
+  t.finish(170, 4, false);
+  check(t.begin(4, kHybridPublishPairs, 4, 6, 100) == 6, "reuse the faster wide handoff");
   t.finish(105, 6, true);
-  check(t.begin(4, kHybridMaxJobs + 1, 3, 6, 100) == 3, "a late wide handoff loses its price advantage");
-  t.finish(180, 3, false);
-  check(t.begin(4, kHybridMaxJobs + 1, 3, 5, 100) == 3 &&
-            t.samples[3][kHybridMaxJobs + 3].visits == 0, "a changed trial starts a fresh pair");
+  check(t.begin(4, 10, 4, 6, 100) == 4, "a late wide handoff loses its price advantage");
+  t.finish(180, 4, false);
+
+  // Every wide pair must reach its second probe, including both ends of the table.
+  for (int pass = 0; pass < 2; ++pass)
+    for (int trial = 1; trial <= kHybridMaxJobs; ++trial)
+      for (int base = 0; base < trial; ++base) {
+        const int take = t.begin(kHybridMaxRows, kHybridMaxJobs + 1, base, trial, 100);
+        check(take == (pass ? trial : base), "distinct wide pairs retain their samples");
+        t.finish(150, take, false);
+      }
 
   // Nine distinct misses fit. Three CPU jobs finish under the copies, but six minimize the shared read time.
   {

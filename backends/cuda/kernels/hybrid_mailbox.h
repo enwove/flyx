@@ -220,22 +220,23 @@ struct CacheSplitStats {
 struct CacheSplitTiming {
   struct Pair {
     uint32_t ns[2]{}, visits = 0;
-    int base = 0, trial = 0;
+    uint16_t base = 0, trial = 0;
   };
-  // Above mailbox capacity, group by covered job count. Adjacent wide
-  // visits with different splits can then learn independently.
-  Pair samples[kHybridMaxRows][2 * kHybridMaxJobs]{};
+  // Above mailbox capacity, group by both candidates. Trial t has t possible
+  // covered prefixes [0, t), so its buckets follow 1 + ... + (t - 1) others.
+  static constexpr int kWidePairs = kHybridMaxJobs * (kHybridMaxJobs + 1) / 2;
+  Pair samples[kHybridMaxRows][kHybridMaxJobs + kWidePairs]{};
   uint64_t start = 0;
   int rows = 0, bucket = 0, extra = 0;
 
   FLYX_HYBRID_HD int begin(int r, int m, int base, int trial, uint64_t now) {
     rows = r;
-    bucket = m > kHybridMaxJobs ? kHybridMaxJobs + base : m - 1;
+    bucket = m > kHybridMaxJobs ? kHybridMaxJobs + trial * (trial - 1) / 2 + base : m - 1;
     Pair& p = samples[rows - 1][bucket];
     if (p.base != base || p.trial != trial) {
       p = {};
-      p.base = base;
-      p.trial = trial;
+      p.base = uint16_t(base);
+      p.trial = uint16_t(trial);
     }
     start = now;
     // Reverse successive pairs so a fixed order of layers doesn't pin every other layer to the CPU.

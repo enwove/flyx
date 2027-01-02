@@ -927,9 +927,9 @@ for a cache fill. Ties, absent counts and fixed shares use the first route in th
   fits, the device also tries the lowest predicted completion time for both readers, even if the CPU
   would finish last. If the choices agree and there are at most eight misses, it can try one more
   single-row job. It times both choices from the split through the wait on the GPU clock.
-  Each sequence keeps averages by row and miss count. Above the mailbox capacity it groups visits
-  by the number of CPU jobs the fills cover.
-  A change to either candidate starts a fresh comparison. After four pairs the device uses the faster
+  Each sequence keeps averages by row and miss count, restarting when either candidate changes.
+  Above mailbox capacity it groups visits by row count and both candidate job counts, so alternating
+  splits with the same covered count keep independent timings. After four pairs the device uses the faster
   split and rechecks a pair every 32 visits. A late or refused trial needs a successful probe before
   it can win again. Only the job displacing the last fill records a deferral. With decode counts, this is
   the most frequently routed of the eligible single-row misses. After that first probe the clock can
