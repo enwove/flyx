@@ -175,6 +175,13 @@ std::string Engine::workload_text() const {
 }
 
 plan::MoveTiming Engine::weigh_decode_layouts(plan::DecodeHome home) {
+  if (home.prompt && growth_seen_) {
+    growth_seen_ = false;
+    if (!home.ended && home.budget > 0 && home.first_output_shown) {
+      PrefillBudgetSnapshot now;
+      read_device_budget(now, nullptr, &home);
+    }
+  }
   home.rounds = [this] { return layout_rounds(); };
   home.prices_at = prices_.at;
   home.cache_layers = plan_allocator_.expert_cache_live_layers();

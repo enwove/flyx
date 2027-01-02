@@ -471,7 +471,7 @@ class Engine {
   // would read the weights paged out over the link for as long as the other program runs.  It stays where the context
   // served would not fit what is left (context_fits_after_weights): no request is refused for a move.  Asked where a
   // reply starts and after each round; polling costs at most kFollowShare of the time. A prompt solve also
-  // follows a drop it already read, or a rise that the reply can pay for, before pricing its return.
+  // follows a drop it already read and flags room to recover after the first output.
   // Whether the decode layout bound was solved on a budget that has moved since (true until decode_home_solved()).
   bool follow_device_memory();
   void take_device_memory();  // that reading and what follows from it, now
@@ -489,8 +489,7 @@ class Engine {
   // primary session's K/V geometry, the only load whose sessions carry a bound K/V geometry.  A host backend has its
   // weights at open and keeps the static sizing, even where the unified loop runs on it.
   bool unified_manifest_load() const { return unified_manifest_load_; }
-  exec::LoopContext make_unified_loop_context(uint64_t session_id = 0, int64_t prefill_end = 0,
-                                               int decode_tokens = 0);
+  exec::LoopContext make_unified_loop_context(uint64_t session_id = 0, int64_t prefill_end = 0);
   // The model's manifest for `req` with what the open backend alone knows: its steps' workspaces and its weights'
   // packed sizes.  Any thread, several at once, while the load stands.
   interfaces::ResourceManifest build_adjusted_manifest(const interfaces::ManifestRequest& req) const;
@@ -690,9 +689,14 @@ class Engine {
   void log_decode_home(const plan::DecodeHomeChoice& c) const;
   void log_layouts_taken(const plan::LayoutsTaken& taken) const;
   void sync_steady_decode_budgets();
-  // Capture one reading. A prompt can pay for growth only when solving its return to decode.
+  struct SolveBudgetScope;
+  plan::PrefillBudgets available_budget(plan::PrefillBudgets b, int64_t end, uint64_t session_id,
+                                       SolveBudgetScope* scope) const;
+  plan::PrefillBudgets decode_budget(plan::PrefillBudgets b, const plan::WorkBatch& work, uint64_t session_id,
+                                    SolveBudgetScope* scope) const;
+  // A prompt can shrink the budget. At its return to decode, recheck room only if the prompt saw growth.
   bool read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* prompt,
-                          const std::function<bool(plan::PrefillBudgets)>& recover);
+                          const plan::DecodeHome* recovery = nullptr);
   bool read_load_room(LoadRoom* out, std::string* err) const;
   bool take_load_room(const LoadRoom& load, std::string* err);
   void take_layout_report(const plan::FlatResourcePlan& flat, const LayoutReport& report, int phase);
@@ -982,6 +986,7 @@ class Engine {
   // Retry a refused move at the next poll. A refused increase must not prevent a later drop.
   enum class RefusedBudget { none, shrink, grow };
   RefusedBudget refused_budget_ = RefusedBudget::none;
+  bool growth_seen_ = false;  // the last prompt reading, never a reservation of that memory
   std::function<bool()> running_kv_fits_;
   std::atomic<bool> device_budget_moved_{false};
   void forget_decode_budgets();  // steady_decode_budgets_ and what follows it: a load begins, or a model closes

@@ -308,7 +308,67 @@ bool Engine::unified_loop_available() const {
   return bm_ && model_ && flyx_backend_has_resource_plan(api_) && unified_manifest_ready_ && hardware_speeds_.valid();
 }
 
-exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t prefill_end, int decode_tokens) {
+// Live memory adds the entire reusable pool back. Keep other sessions' mapped pages
+// out of that credit, including while a prefill is split into independently priced passes.
+struct Engine::SolveBudgetScope {
+  bool active = false;
+  bool snap_ok = false;
+  PrefillBudgetSnapshot snap{};
+  struct KvEntry {
+    int64_t end = 0;
+    bool ok = false;
+    flyx_kv_pool_usage usage{};
+  };
+  std::array<KvEntry, 4> kv_cache{};
+  size_t kv_count = 0;
+};
+
+plan::PrefillBudgets Engine::available_budget(plan::PrefillBudgets b, int64_t end, uint64_t session_id,
+                                              SolveBudgetScope* scope) const {
+  if (!session_id || !api_->kv_pool_usage) return b;
+  flyx_kv_pool_usage usage{};
+  bool ok = false;
+  if (scope && scope->active) {
+    bool found = false;
+    for (size_t i = 0; i < scope->kv_count; ++i) {
+      if (scope->kv_cache[i].end == end) {
+        ok = scope->kv_cache[i].ok;
+        usage = scope->kv_cache[i].usage;
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      ok = (api_->kv_pool_usage(bm_, session_id, end, &usage) == 0);
+      if (scope->kv_count < scope->kv_cache.size()) {
+        scope->kv_cache[scope->kv_count++] = {end, ok, usage};
+      }
+    }
+  } else {
+    ok = (api_->kv_pool_usage(bm_, session_id, end, &usage) == 0);
+  }
+  if (!ok) return plan::PrefillBudgets{1, 1, 1};
+  // Zero is the solver's unlimited sentinel. An exhausted pool must still constrain a solve.
+  auto deduct = [](uint64_t& room, uint64_t used) {
+    if (room) room = room > used ? room - used : 1;
+  };
+  deduct(b.device_bytes, usage.other_device);
+  deduct(b.device_bytes, std::max(usage.demand_live, usage.demand_target));
+  deduct(b.pinned_bytes, usage.other_pinned);
+  deduct(b.ram_bytes, usage.other_pinned);
+  deduct(b.ram_bytes, usage.other_pageable);
+  return b;
+}
+
+plan::PrefillBudgets Engine::decode_budget(plan::PrefillBudgets b, const plan::WorkBatch& work, uint64_t session_id,
+                                           SolveBudgetScope* scope) const {
+  b = available_budget(b, work.decode_demand_end(work.post_ctx()), session_id, scope);
+  if (api_->kv_pool_usage)
+    debit_extra_arenas(b, full_session_.size, ledger_.reservations("session"), sessions_.committed());
+  return b;
+}
+
+exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t prefill_end) {
   exec::LoopContext ctx;
   ctx.api = api_;
   ctx.bmodel = bm_;
@@ -330,62 +390,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
   // step and only copies this scalar, never rescans the geometry's homes.
   const int snapshot_max_prefill_rows =
       prefill_pass_rows_cap(backend_max_prefill_rows(), load_kv_geometry_.get().get());
-  // Live memory adds the entire reusable pool back. Keep other sessions' mapped pages
-  // out of that credit, including while a prefill is split into independently priced passes.
-  struct SolveBudgetScope {
-    bool active = false;
-    bool snap_ok = false;
-    PrefillBudgetSnapshot snap{};
-    struct KvEntry {
-      int64_t end = 0;
-      bool ok = false;
-      flyx_kv_pool_usage usage{};
-    };
-    std::array<KvEntry, 4> kv_cache{};
-    size_t kv_count = 0;
-  };
   auto solve_scope = std::make_shared<SolveBudgetScope>();
-  const auto available = [this, session_id, solve_scope](plan::PrefillBudgets b, int64_t end) {
-    if (!session_id || !api_->kv_pool_usage) return b;
-    flyx_kv_pool_usage usage{};
-    bool ok = false;
-    if (solve_scope->active) {
-      bool found = false;
-      for (size_t i = 0; i < solve_scope->kv_count; ++i) {
-        if (solve_scope->kv_cache[i].end == end) {
-          ok = solve_scope->kv_cache[i].ok;
-          usage = solve_scope->kv_cache[i].usage;
-          found = true;
-          break;
-        }
-      }
-      if (!found) {
-        ok = (api_->kv_pool_usage(bm_, session_id, end, &usage) == 0);
-        if (solve_scope->kv_count < solve_scope->kv_cache.size()) {
-          solve_scope->kv_cache[solve_scope->kv_count++] = {end, ok, usage};
-        }
-      }
-    } else {
-      ok = (api_->kv_pool_usage(bm_, session_id, end, &usage) == 0);
-    }
-    if (!ok) return plan::PrefillBudgets{1, 1, 1};
-    // Zero is the solver's unlimited sentinel. An exhausted pool must still constrain a solve.
-    auto deduct = [](uint64_t& room, uint64_t used) {
-      if (room) room = room > used ? room - used : 1;
-    };
-    deduct(b.device_bytes, usage.other_device);
-    deduct(b.device_bytes, std::max(usage.demand_live, usage.demand_target));
-    deduct(b.pinned_bytes, usage.other_pinned);
-    deduct(b.ram_bytes, usage.other_pinned);
-    deduct(b.ram_bytes, usage.other_pageable);
-    return b;
-  };
-  const auto decode_budget = [this, available](plan::PrefillBudgets b, const plan::WorkBatch& work) {
-    b = available(b, work.decode_demand_end(work.post_ctx()));
-    if (api_->kv_pool_usage)
-      debit_extra_arenas(b, full_session_.size, ledger_.reservations("session"), sessions_.committed());
-    return b;
-  };
   const auto budget_for = [this, solve_scope](const plan::HandPlanShape& sh, plan::PrefillBudgets* out) -> bool {
     if (solve_scope->active) {
       if (!solve_scope->snap_ok) return false;
@@ -395,31 +400,16 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
   };
   const bool pageable_weights_only = (placement_.pinned_host_mb == 0);
   ctx.decode_state_epoch = [this]() -> uint64_t { return decode_state_epoch(); };
-  ctx.prefill_budget_scope = [this, solve_scope, session_id, decode_tokens, decode_budget](
-                                 plan::WorkBatch* prompt, bool preview, const exec::UnifiedExecutionLoop* solve) {
-    solve_scope->active = prompt != nullptr;
+  ctx.prefill_budget_scope = [this, solve_scope, session_id](plan::WorkBatch* prompt, bool preview) {
+    solve_scope->active = false;
     if (!prompt) return;
     solve_scope->kv_count = 0;
     auto& snap = solve_scope->snap;
-    if (preview || !session_id) {
-      solve_scope->snap_ok = capture_prefill_budget_snapshot(&snap, prompt->rows);
-      return;
-    }
-    solve_scope->snap_ok = read_device_budget(snap, prompt, [&](plan::PrefillBudgets budget) {
-      if (!solve || !decode_tokens) return false;
-      // The first token is already recorded when the generation asks for its decode home.
-      auto work = make_unified_work_batch(1, prompt->post_ctx() + 1, true, session_id);
-      work.max_ctx = prompt->max_ctx;
-      const auto room = decode_budget(budget, work);
-      const auto price = unified_planner_.price_decode_recovery(
-          solve->plan_request(work), room, decode_tokens, layout_rounds(), plan_allocator_.expert_cache_live_layers());
-      if (opt_.verbose)
-        log::info("flyx: decode recovery: %.2f ms saved against %.2f ms to move%s", price.saved_ms, price.move_ms,
-                  price.pays() ? ": moving" : "");
-      return price.pays();
-    });
+    solve_scope->snap_ok = preview || !session_id ? capture_prefill_budget_snapshot(&snap, prompt->rows)
+                                                 : read_device_budget(snap, prompt);
+    solve_scope->active = true;
   };
-  ctx.snapshot_state = [this, snapshot_max_prefill_rows, pageable_weights_only, available, decode_budget,
+  ctx.snapshot_state = [this, snapshot_max_prefill_rows, pageable_weights_only, session_id, solve_scope,
                         budget_for](const plan::WorkBatch& work) -> plan::RuntimeStateSnapshot {
     plan::RuntimeStateSnapshot st;
     st.active_classes_mask = resource_active_classes_mask_;
@@ -438,7 +428,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     st.held_granule_bytes = pool_granule_bytes();
     if (steady_decode_budgets_) {
       // The prompt prices its return on the same steady budget the round will use, with the round's own KV demand.
-      st.decode_budgets = decode_budget(*steady_decode_budgets_, work);
+      st.decode_budgets = decode_budget(*steady_decode_budgets_, work, session_id, solve_scope.get());
     }
     if (work.is_decode_round && steady_decode_budgets_) {
       st.budgets = *st.decode_budgets;
@@ -447,13 +437,14 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
       sh.rows = work.is_decode_round ? 0 : std::max(work.rows, 1);
       sh.pass_rows = sh.rows;
       plan::PrefillBudgets b;
-      if (budget_for(sh, &b)) st.budgets = available(b, work.post_ctx());
+      if (budget_for(sh, &b)) st.budgets = available_budget(b, work.post_ctx(), session_id, solve_scope.get());
     }
     return st;
   };
-  ctx.budget_for_shape = [available, budget_for, prefill_end](const plan::HandPlanShape& sh) -> std::optional<plan::PrefillBudgets> {
+  ctx.budget_for_shape = [this, session_id, solve_scope, budget_for, prefill_end](
+                             const plan::HandPlanShape& sh) -> std::optional<plan::PrefillBudgets> {
     plan::PrefillBudgets b;
-    if (budget_for(sh, &b)) return available(b, prefill_end);
+    if (budget_for(sh, &b)) return available_budget(b, prefill_end, session_id, solve_scope.get());
     return std::nullopt;
   };
   ctx.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };

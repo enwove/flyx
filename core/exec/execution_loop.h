@@ -42,8 +42,6 @@ struct PublishOverhead {
   int observed_swaps = 0;
 };
 
-class UnifiedExecutionLoop;
-
 struct LoopContext {
   const flyx_backend_api* api = nullptr;
   flyx_bmodel* bmodel = nullptr;
@@ -68,9 +66,8 @@ struct LoopContext {
   // reuse so dynamic callers always query snapshot_state().
   std::function<uint64_t()> decode_state_epoch;
   // One memory reading for the prompt and its return to decode. A solve can refresh the round it prices;
-  // a preview only reads. Only a fresh solve (not a later bind of its split) supplies the loop
-  // for pricing a change in placement. Null work on leaving the scope.
-  std::function<void(plan::WorkBatch* prompt, bool preview, const UnifiedExecutionLoop* solve)> prefill_budget_scope;
+  // a preview only reads. Null on leaving the solve.
+  std::function<void(plan::WorkBatch* prompt, bool preview)> prefill_budget_scope;
   // Optional manifest builder override (e.g. applies backend-probed packed weight sizes from ABI 109); called from any
   // thread, several at once (PlanRequest::build_manifest).
   std::function<interfaces::ResourceManifest(const interfaces::ManifestRequest&)> build_manifest;

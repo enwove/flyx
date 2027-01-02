@@ -46,9 +46,7 @@ interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, 
 }
 
 void Generation::unified_bind_session(int pos_begin) {
-  // The prompt gives the first token. Only the rounds after it can pay to bring weights back.
-  const int decode_tokens = req_.shows_output() ? std::max(0, g_.limit - n_) : 0;
-  unified_loop_.bind(e_->make_unified_loop_context(s_->plan_session_id(), n_, decode_tokens),
+  unified_loop_.bind(e_->make_unified_loop_context(s_->plan_session_id(), n_),
                      unified_session_binding(*e_, *s_, pos_begin));
   unified_active_ = true;
   unified_prefill_pass_shape_ = {};

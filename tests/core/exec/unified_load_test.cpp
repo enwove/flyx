@@ -432,7 +432,7 @@ int main(int argc, char** argv) {
         check(session.init(&err), "session for a budget change during prefill: " + err);
         const auto id = session.plan_session_id();
         exec::UnifiedExecutionLoop loop;
-        auto ctx = e->make_unified_loop_context(id, 40, 128);
+        auto ctx = e->make_unified_loop_context(id, 40);
         uint64_t quoted = 0;
         ctx.snapshot_state = [&, snapshot = ctx.snapshot_state](const plan::WorkBatch& work) {
           auto state = snapshot(work);
@@ -471,10 +471,32 @@ int main(int argc, char** argv) {
         memory_reads = 0;
         const auto epoch = e->decode_state_epoch();
         check(loop.prepare_step(prompt).ok && ceiling() == before - 512 * kMiB && !e->device_budget_moved(),
-              "a prompt cannot pay for a move when its weights already fit");
-        check(memory_reads == 1 && e->decode_state_epoch() == epoch,
-              "declining a return neither polls again nor invalidates the bound state");
+              "a prompt leaves new room unused until the first output");
+        const auto return_to_decode = [&](bool shown) {
+          e->weigh_decode_layouts({.budget = 127,
+                                   .request = [&] { return loop.plan_request(round); },
+                                   .first_output_shown = shown,
+                                   .prompt = plan::PromptTransfers{}});
+        };
+        return_to_decode(false);
+        check(memory_reads == 1 && e->decode_state_epoch() == epoch, "no recovery before the first output");
+        check(loop.prepare_step(prompt).ok, "prompt sees room again");
+        return_to_decode(true);
+        check(memory_reads == 3 && ceiling() == before - 512 * kMiB && e->decode_state_epoch() == epoch,
+              "recheck once but keep the bound state when the weights already fit");
+        return_to_decode(true);
+        check(memory_reads == 3, "no repeated reading without another growth observation");
         check(follows(*e) && ceiling() == before, "a later poll restores the old ceiling");
+        e->decode_home_solved();
+        s_free_vram += 512 * kMiB;
+        check(loop.prepare_step(prompt).ok, "another prompt sees room");
+        s_free_vram -= 1024 * kMiB;
+        return_to_decode(true);
+        check(e->device_budget_moved() && ceiling() == before - 512 * kMiB,
+              "a drop before the first output supersedes the prompt's growth observation");
+        e->decode_home_solved();
+        s_free_vram += 512 * kMiB;
+        check(follows(*e) && ceiling() == before, "a poll restores the ceiling after a late drop");
         e->decode_home_solved();
 
         s_free_vram += 512 * kMiB;
