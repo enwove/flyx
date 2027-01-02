@@ -248,17 +248,16 @@ struct CacheSplitTiming {
   Retry retry[kHybridMaxRows]{};
   uint64_t start = 0;
   int rows = 0, bucket = 0, extra = 0, offered = 0;
+  uint16_t pending_base = 0, pending_trial = 0;
 
   FLYX_HYBRID_HD int compare(int m, int base, int trial) {
     bucket = m > kHybridMaxJobs ? kHybridMaxJobs + trial * (trial - 1) / 2 + base : m - 1;
-    Pair& p = samples[rows - 1][bucket];
-    if (p.base != base || p.trial != trial) {
-      p = {};
-      p.base = uint16_t(base);
-      p.trial = uint16_t(trial);
-    }
+    const Pair& p = samples[rows - 1][bucket];
+    // Another pair can share this bucket. Replace it only when the new pair has a sample.
+    pending_base = uint16_t(base);
+    pending_trial = uint16_t(trial);
     // Reverse successive pairs so a fixed order of layers doesn't pin every other layer to the CPU.
-    const unsigned n = p.visits;
+    const unsigned n = p.base == base && p.trial == trial ? p.visits : 0;
     if (n < 8 || n % kPeriod < 2)
       extra = int((n ^ (n < 8 ? n >> 1 : n / kPeriod)) & 1);
     else
@@ -288,16 +287,19 @@ struct CacheSplitTiming {
     if (jobs != offered) return;
     // A failed trial has its own, smaller alternative in the pair.
     if (!late || bucket < 0 || !extra) retry[rows - 1].finish(jobs, late);
-    if (bucket < 0 || !elapsed || elapsed > UINT32_MAX) return;
+    if (bucket < 0 || !elapsed || elapsed > UINT32_MAX || (late && !extra)) return;
     Pair& p = samples[rows - 1][bucket];
+    if (p.base != pending_base || p.trial != pending_trial) {
+      p = {};
+      p.base = pending_base;
+      p.trial = pending_trial;
+    }
     uint32_t& ns = p.ns[extra];
     // A refusal can return immediately but the GPU still has to do the CPU's work.
-    if (late && extra) {
+    if (late) {
       ns = 0;  // A successful probe must earn the handoff again.
-    } else if (!late) {
-      ns = ns ? uint32_t((7ull * ns + elapsed) / 8) : uint32_t(elapsed);
     } else {
-      return;
+      ns = ns ? uint32_t((7ull * ns + elapsed) / 8) : uint32_t(elapsed);
     }
     ++p.visits;
   }

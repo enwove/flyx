@@ -939,7 +939,8 @@ for a cache fill. Ties, absent counts and fixed shares use the first route in th
   If even the covered prefix times out or is refused, the sequence gives the CPU at least one fewer
   job for that row count, down to zero if necessary. This also applies when there is no larger trial.
   It retries after one completed visit, doubling the interval on repeated failures up to 32 visits.
-  A successful retry restores the normal choice. Reduced visits leave the pair's timings untouched.
+  A successful retry restores the normal choice. A new pair replaces the old timings only when it
+  supplies a sample. Unsent jobs, reduced visits and recovery attempts leave the old timings untouched.
   Only the job displacing the last fill records a deferral. With decode counts, this is
   the most frequently routed of the eligible single-row misses. After that first probe, the clock can
   keep choosing to defer its fill until another CPU visit would cost more in total than one copy.

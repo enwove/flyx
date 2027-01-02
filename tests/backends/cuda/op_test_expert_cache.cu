@@ -659,12 +659,15 @@ void split_timing(flyx_cold_split policy) {
     check(busy.begin(4, 9, 3, 6, 100) == 2, "an unsent job cannot advance recovery");
     busy.finish(200, 2, true);
     check(busy.begin(4, 16, 8, 8, 100) == 1, "reduce a second time");
-    busy.finish(200, 1, true);
-    for (int i = 0; i < 4; ++i) {
-      check(busy.begin(4, 9, 3, 6, 100) == 0, "leave all misses to the GPU while the CPU stalls");
-      busy.finish(200, 0, false);
+    const int delays[] = {4, 8, 16, 32, 32};
+    for (int delay : delays) {
+      busy.finish(200, 1, true);
+      for (int i = 0; i < delay; ++i) {
+        check(busy.begin(4, 9, 3, 6, 100) == 0, "leave all misses to the GPU while the CPU stalls");
+        busy.finish(200, 0, false);
+      }
+      check(busy.begin(4, 9, 3, 6, 100) == 1, "probe the failed size first after a bounded interval");
     }
-    check(busy.begin(4, 9, 3, 6, 100) == 1, "probe the failed size first");
     busy.finish(200, 1, false);
     check(busy.begin(4, 9, 3, 6, 100) == 3, "reduced visits leave the original comparison untouched");
     busy.finish(200, 3, false);
@@ -675,6 +678,26 @@ void split_timing(flyx_cold_split policy) {
     check(busy.begin(4, 9, 3, 6, 100) == 5, "retry before a larger trial in another layer");
     busy.finish(200, 5, false);
     check(busy.begin(4, 9, 3, 6, 100) == 6, "resume trials after recovery");
+  }
+
+  // Six misses can have different row histograms. A new pair owns the shared bucket only once timed.
+  {
+    CacheSplitTiming mixed;
+    for (int i = 0; i < 8; ++i) {
+      const int n = mixed.begin(4, 6, 2, 4, 100);
+      mixed.finish(n == 4 ? 120 : 200, n, false);
+    }
+    check(mixed.begin(4, 6, 2, 3, 100) == 2, "another histogram starts with the covered prefix");
+    mixed.finish(200, 0, false);
+    check(mixed.begin(4, 6, 2, 4, 100) == 4, "an unsent pair cannot erase the winner");
+    mixed.finish(120, 4, false);
+    check(mixed.begin(4, 5, 2, 3, 100) == 2, "another layer tries two jobs");
+    mixed.finish(200, 2, true);
+    check(mixed.begin(4, 6, 2, 3, 100) == 1, "reduce the new pair");
+    mixed.finish(200, 1, false);
+    check(mixed.begin(4, 6, 2, 3, 100) == 2, "recover with the new pair");
+    mixed.finish(200, 2, false);
+    check(mixed.begin(4, 6, 2, 4, 100) == 4, "reduced visits and recovery preserve the winner");
   }
 
   // Alternating layers can cover the same number of CPU jobs but price different prefixes.
