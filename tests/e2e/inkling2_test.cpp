@@ -4850,32 +4850,44 @@ int main(int argc, char** argv) {
         write_tiny_dspark(heads_dspark, heads, false, 3003);
         const std::string what = "Mini's heads";
         test_fused_rounds(heads_gguf, what, prompt, 1e-6, kCpuKlBf16Trunk);
-        const std::string loop = "attn_round_lean=0,attn_round_ctas=48";
-        const auto as_is = round_logits(heads_gguf, "", prompt, 4);
-        for (const std::string& form : {loop, std::string("attn_round_lean=0"), std::string("attn_round_ctas=48"),
-                                        std::string("attn_round_ctas=5")})
-          check(!as_is.empty() && as_is == round_logits(heads_gguf, form, prompt, 4),
-                what + ": plain rounds' logits bit for bit with " + form);
-        auto lean = load_engine(heads_gguf.string(), "cuda");
-        auto tested = load_engine(heads_gguf.string(), "cuda", {.backend_opts = loop});
-        auto generic = load_engine(heads_gguf.string(), "cuda", {.backend_opts = "fusion=0"});
-        auto drafted = load_engine(heads_gguf.string(), "cuda",
-                                   {.speculative = true, .drafter = "dspark", .drafter_files = {heads_dspark.string()}});
-        auto drafted_tested = load_engine(heads_gguf.string(), "cuda",
-                                          {.speculative = true,
-                                           .drafter = "dspark",
-                                           .drafter_files = {heads_dspark.string()},
-                                           .backend_opts = loop});
-        for (bool sampled : {false, true}) {
-          const auto want = fresh_gen(*tested, prompt, 150, sampled);
-          const std::string how = sampled ? " (sampled)" : " (greedy)";
-          check(want.size() == 150 && same_tokens(fresh_gen(*lean, prompt, 150, sampled), want) &&
-                    same_tokens(fresh_gen(*generic, prompt, 150, sampled), want),
-                what + ": 150 tokens through the rings' wrap, the lean key loop == the loop with its tests == the "
-                       "generic layers" + how);
-          check(same_tokens(fresh_gen(*drafted, prompt, 150, sampled), want) &&
-                    same_tokens(fresh_gen(*drafted_tested, prompt, 150, sampled), want),
-                what + ": DSpark's rounds == plain decoding, both loops" + how);
+        // Release each comparison's engines before the next group needs room for its own sequences.
+        {
+          const std::string loop = "attn_round_lean=0,attn_round_ctas=48";
+          const auto as_is = round_logits(heads_gguf, "", prompt, 4);
+          for (const std::string& form : {loop, std::string("attn_round_lean=0"), std::string("attn_round_ctas=48"),
+                                          std::string("attn_round_ctas=5")})
+            check(!as_is.empty() && as_is == round_logits(heads_gguf, form, prompt, 4),
+                  what + ": plain rounds' logits bit for bit with " + form);
+          auto lean = load_engine(heads_gguf.string(), "cuda");
+          auto tested = load_engine(heads_gguf.string(), "cuda", {.backend_opts = loop});
+          auto generic = load_engine(heads_gguf.string(), "cuda", {.backend_opts = "fusion=0"});
+          auto drafted = load_engine(heads_gguf.string(), "cuda",
+                                     {.speculative = true,
+                                      .drafter = "dspark",
+                                      .drafter_files = {heads_dspark.string()}});
+          auto drafted_tested = load_engine(heads_gguf.string(), "cuda",
+                                            {.speculative = true,
+                                             .drafter = "dspark",
+                                             .drafter_files = {heads_dspark.string()},
+                                             .backend_opts = loop});
+          for (bool sampled : {false, true}) {
+            const auto want = fresh_gen(*tested, prompt, 150, sampled);
+            const std::string how = sampled ? " (sampled)" : " (greedy)";
+            check(want.size() == 150 && same_tokens(fresh_gen(*lean, prompt, 150, sampled), want) &&
+                      same_tokens(fresh_gen(*generic, prompt, 150, sampled), want),
+                  what + ": 150 tokens through the rings' wrap, the lean key loop == the loop with its tests == the "
+                         "generic layers" + how);
+            check(same_tokens(fresh_gen(*drafted, prompt, 150, sampled), want) &&
+                      same_tokens(fresh_gen(*drafted_tested, prompt, 150, sampled), want),
+                  what + ": DSpark's rounds == plain decoding, both loops" + how);
+          }
+          // Against the float64 reference, teacher-forced: the logits of this file's first choice lie 0.05 to 0.1 apart
+          // between sm_80 or sm_89 and sm_90 or later, where the same file with every expert routed, like the other
+          // tiny files, lies 0.005 apart: the reference's tokens are fed and the choices counted (24 of 24 on sm_90,
+          // sm_100 and sm_120, 21 on sm_80 and sm_89).
+          auto ref = load_engine(heads_gguf.string(), "cpu_ref");
+          const int agree = teacher_forced_matches(*lean, prompt, fresh_gen(*ref, prompt, 24, false));
+          check(agree >= 20, what + ": cuda teacher-forced vs cpu_ref (" + std::to_string(agree) + "/24)");
         }
         std::printf("Inkling-2 Mini's heads: rounds of several sequences\n");
         test_shared_rounds(dir, heads_gguf.string(), heads_dspark.string());
@@ -4883,13 +4895,6 @@ int main(int argc, char** argv) {
         test_shared_copy(dir, heads_gguf.string(), heads_dspark.string());
         test_shared_rows_graph(dir, heads_gguf.string(), heads_dspark.string());
         test_shared_in_flight(dir, heads_gguf.string(), heads_dspark.string());
-        // Against the float64 reference, teacher-forced: the logits of this file's first choice lie 0.05 to 0.1 apart
-        // between sm_80 or sm_89 and sm_90 or later, where the same file with every expert routed, like the other
-        // tiny files, lies 0.005 apart: the reference's tokens are fed and the choices counted (24 of 24 on sm_90,
-        // sm_100 and sm_120, 21 on sm_80 and sm_89).
-        auto ref = load_engine(heads_gguf.string(), "cpu_ref");
-        const int agree = teacher_forced_matches(*lean, prompt, fresh_gen(*ref, prompt, 24, false));
-        check(agree >= 20, what + ": cuda teacher-forced vs cpu_ref (" + std::to_string(agree) + "/24)");
         // The far key tiles of a global layer's rows on tensor cores (option attn_round_far; k_rel_round_far, and
         // k_rel_round_far_seqs in rounds of several sequences), from the first tile on: this file's bias extent is
         // 16, so a row from position 47 on has one.  After a prompt past that position: every row of a round's fused
@@ -4900,51 +4905,57 @@ int main(int argc, char** argv) {
           const std::string far_opt = "attn_round_far=1";
           const std::vector<int32_t> past = seeded_prompt(56, 11, 7);
           test_fused_rounds(heads_gguf, what + ", far tiles", past, 1e-6, kCpuKlBf16Trunk, far_opt + ",", false);
-          auto far_plain = load_engine(heads_gguf.string(), "cuda", {.backend_opts = far_opt});
-          auto far_generic = load_engine(heads_gguf.string(), "cuda", {.backend_opts = far_opt + ",fusion=0"});
-          auto far_drafted = load_engine(heads_gguf.string(), "cuda",
-                                         {.speculative = true,
-                                          .drafter = "dspark",
-                                          .drafter_files = {heads_dspark.string()},
-                                          .backend_opts = far_opt});
-          for (bool sampled : {false, true}) {
-            const auto want = fresh_gen(*far_generic, prompt, 150, sampled);
-            const std::string how = sampled ? " (sampled)" : " (greedy)";
-            check(want.size() == 150 && same_tokens(fresh_gen(*far_plain, prompt, 150, sampled), want),
-                  what + ", far tiles: 150 tokens, the fused layers == the generic layers" + how);
-            check(same_tokens(fresh_gen(*far_drafted, prompt, 150, sampled), want),
-                  what + ", far tiles: DSpark's rounds == plain decoding" + how);
+          {
+            auto far_plain = load_engine(heads_gguf.string(), "cuda", {.backend_opts = far_opt});
+            auto far_generic = load_engine(heads_gguf.string(), "cuda", {.backend_opts = far_opt + ",fusion=0"});
+            auto far_drafted = load_engine(heads_gguf.string(), "cuda",
+                                           {.speculative = true,
+                                            .drafter = "dspark",
+                                            .drafter_files = {heads_dspark.string()},
+                                            .backend_opts = far_opt});
+            for (bool sampled : {false, true}) {
+              const auto want = fresh_gen(*far_generic, prompt, 150, sampled);
+              const std::string how = sampled ? " (sampled)" : " (greedy)";
+              check(want.size() == 150 && same_tokens(fresh_gen(*far_plain, prompt, 150, sampled), want),
+                    what + ", far tiles: 150 tokens, the fused layers == the generic layers" + how);
+              check(same_tokens(fresh_gen(*far_drafted, prompt, 150, sampled), want),
+                    what + ", far tiles: DSpark's rounds == plain decoding" + how);
+            }
           }
           // An FP8 cache's far tiles (its keys and values rounded to binary16 a tile at a time).
-          auto far_fp8 = load_engine(heads_gguf.string(), "cuda", {.kv = FLYX_KV_FP8, .backend_opts = far_opt});
-          auto far_fp8_generic =
-              load_engine(heads_gguf.string(), "cuda", {.kv = FLYX_KV_FP8, .backend_opts = far_opt + ",fusion=0"});
-          auto far_fp8_drafted = load_engine(heads_gguf.string(), "cuda",
-                                             {.speculative = true,
-                                              .kv = FLYX_KV_FP8,
-                                              .drafter = "dspark",
-                                              .drafter_files = {heads_dspark.string()},
-                                              .backend_opts = far_opt});
-          const auto want_fp8 = fresh_gen(*far_fp8_generic, prompt, 150, false);
-          check(want_fp8.size() == 150 && same_tokens(fresh_gen(*far_fp8, prompt, 150, false), want_fp8) &&
-                    same_tokens(fresh_gen(*far_fp8_drafted, prompt, 150, false), want_fp8),
-                what + ", far tiles, FP8 K/V: 150 tokens, the fused layers == the generic layers == DSpark's rounds");
+          {
+            auto far_fp8 = load_engine(heads_gguf.string(), "cuda", {.kv = FLYX_KV_FP8, .backend_opts = far_opt});
+            auto far_fp8_generic =
+                load_engine(heads_gguf.string(), "cuda", {.kv = FLYX_KV_FP8, .backend_opts = far_opt + ",fusion=0"});
+            auto far_fp8_drafted = load_engine(heads_gguf.string(), "cuda",
+                                               {.speculative = true,
+                                                .kv = FLYX_KV_FP8,
+                                                .drafter = "dspark",
+                                                .drafter_files = {heads_dspark.string()},
+                                                .backend_opts = far_opt});
+            const auto want_fp8 = fresh_gen(*far_fp8_generic, prompt, 150, false);
+            check(want_fp8.size() == 150 && same_tokens(fresh_gen(*far_fp8, prompt, 150, false), want_fp8) &&
+                      same_tokens(fresh_gen(*far_fp8_drafted, prompt, 150, false), want_fp8),
+                  what + ", far tiles, FP8 K/V: 150 tokens, the fused layers == the generic layers == DSpark's rounds");
+          }
           test_shared_rounds(dir, heads_gguf.string(), heads_dspark.string(), far_opt);
           // Without the GPU's tuning table (tuning=defaults: programmatic dependent launches off, as on a GPU whose
           // table does not turn them on): the float32 kernel after the far kernel.
           const std::string plain_table = far_opt + ",tuning=defaults";
           test_fused_rounds(heads_gguf, what + ", far tiles, no GPU table", past, 1e-6, kCpuKlBf16Trunk,
                             plain_table + ",", false);
-          auto untabled = load_engine(heads_gguf.string(), "cuda", {.backend_opts = plain_table + ",fusion=0"});
-          auto untabled_drafted = load_engine(heads_gguf.string(), "cuda",
-                                              {.speculative = true,
-                                               .drafter = "dspark",
-                                               .drafter_files = {heads_dspark.string()},
-                                               .backend_opts = plain_table});
-          const auto want_untabled = fresh_gen(*untabled, prompt, 150, false);
-          check(want_untabled.size() == 150 &&
-                    same_tokens(fresh_gen(*untabled_drafted, prompt, 150, false), want_untabled),
-                what + ", far tiles, no GPU table: DSpark's rounds == the generic layers' plain decoding");
+          {
+            auto untabled = load_engine(heads_gguf.string(), "cuda", {.backend_opts = plain_table + ",fusion=0"});
+            auto untabled_drafted = load_engine(heads_gguf.string(), "cuda",
+                                                {.speculative = true,
+                                                 .drafter = "dspark",
+                                                 .drafter_files = {heads_dspark.string()},
+                                                 .backend_opts = plain_table});
+            const auto want_untabled = fresh_gen(*untabled, prompt, 150, false);
+            check(want_untabled.size() == 150 &&
+                      same_tokens(fresh_gen(*untabled_drafted, prompt, 150, false), want_untabled),
+                  what + ", far tiles, no GPU table: DSpark's rounds == the generic layers' plain decoding");
+          }
           // A wide lookup round's rows (17 to 64 of one sequence, which the far kernel takes 16 at a time), with far
           // tiles from the first and without the far kernel.
           test_wide_round_rows(heads_gguf, what + ", far tiles", past, far_opt);
