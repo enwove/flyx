@@ -88,12 +88,9 @@ Planes make_planes(std::mt19937& rng, int dtype, int rows, int cols) {
     for (size_t i = 0; i < p.scales.size(); ++i)
       p.scales[i] = rng() % 3 == 0 ? edges[rng() % std::size(edges)] : uint8_t(rng() % 3 ? 40 + rng() % 40 : rng());
   } else if (dtype == FLYX_DT_GGML_MXFP4) {
-    // Half an E8M0 scale's leading 16 float32 bits: the two subnormal ones, small and ordinary exponents.
-    for (size_t i = 0; i < p.scales.size(); i += 2) {
-      const uint32_t e = rng() % 4 ? 100 + rng() % 40 : 1 + rng() % 150;
-      const uint16_t b = rng() % 8 == 0 ? uint16_t(0x20 << (rng() % 2)) : uint16_t(e << 7);
-      std::memcpy(p.scales.data() + i, &b, 2);
-    }
+    // Raw E8M0 exponents, including both subnormal cases after halving.
+    for (auto& e : p.scales)
+      e = uint8_t(rng() % 8 == 0 ? rng() % 2 : rng() % 4 ? 101 + rng() % 40 : 2 + rng() % 150);
   } else {
     for (size_t i = 0; i < p.payload.size(); i += 32)
       if (rng() % 5 == 0) p.payload[i + rng() % 32] = 0x80;  // -128

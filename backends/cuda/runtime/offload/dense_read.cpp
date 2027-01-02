@@ -161,7 +161,7 @@ double measure_pass(const flyx_bmodel* m, const PassShape& s) {
   if (!vmm_device_ready(&device)) return 0;
   const BlockLayout l = blocks_layout(s.dtype);
   const size_t blocks = size_t(s.n) * size_t(s.k) / size_t(l.values);  // an expert's
-  const size_t data = blocks * size_t(l.stride), scales = blocks * size_t(l.scales) * 2;
+  const size_t data = blocks * size_t(l.stride), scales = l.expert_scale_bytes(s.dtype, blocks);
   const int R = kPassReadRows, K = s.top_k, M = R * K;
   const int experts = int(std::min<size_t>({size_t(s.experts), size_t(M), kProbeBytes / (data + scales)}));
   if (experts < 1) return 0;
@@ -251,7 +251,8 @@ double expert_pass_read_rate(const flyx_bmodel* m) {
   char shape[80];
   std::snprintf(shape, sizeof(shape), "%d|%d|%d|%d|%d%s", s.dtype, s.n, s.k, s.experts, s.top_k,
                 kernel);
-  return cached_rate(m->opt, "pass-read", shape, [&] { return measure_pass(m, s); });
+  return cached_rate(m->opt, s.dtype == FLYX_DT_GGML_MXFP4 ? "pass-read-e8" : "pass-read", shape,
+                     [&] { return measure_pass(m, s); });
 }
 
 }  // namespace flyx::cuda

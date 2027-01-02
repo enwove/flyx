@@ -77,7 +77,7 @@ void WeightLoader::expert_into(const std::vector<int>& ws, const ExpertDestinati
   };
   if (experts_.count(ws)) refuse("after planes of their own were uploaded (expert_mat)");
   const ExpertStack s = expert_stack(ws);
-  if (s.layout.e8_row) refuse("cannot carry E8M0 exponent planes (MXFP4 with MXFP8 inputs)");
+  if (s.layout.e8_row) refuse("cannot carry padded E8M0 rows for MXFP8 inputs");
   check_expert_stack(ws, first_scales);
   const RowBytes row = s.format.row;
   check_expert_destination(dest, size_t(v->shape[0]), size_mul(s.rows, row[0]), size_mul(s.rows, row[1]),

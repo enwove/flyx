@@ -81,7 +81,7 @@ struct PagedProjectionShape {
   int experts = 0, rows = 0;                // ExpertMat::n_experts and N (a stack: every part's rows an expert)
   size_t payload = 0, scales = 0;           // the layer's bytes in its payload and block-scale planes
   bool data = false, scale_plane = false;   // whether it has those planes at all
-  bool e8 = false;                          // E8M0 exponent planes (MXFP4 blocks that take MXFP8 inputs)
+  bool e8 = false;                          // padded E8M0 rows for MXFP8 inputs
   bool rs = false;                          // a float32 scale an expert (ExpertMat::rs)
 };
 
@@ -112,7 +112,7 @@ inline PagedGroupGeometry paged_group_geometry(int group_experts, const PagedPro
     else if (up->experts != E || dn.experts != E) why = "projections of different expert counts";
     else if (up->rows != gu.rows) why = "a gate and an up of different widths";
     else if (!whole(gu) || !whole(*up) || !whole(dn)) why = "a projection whose planes are not all mapped";
-    else if (gu.e8 || up->e8 || dn.e8) why = "E8M0 exponent planes (MXFP8 inputs)";
+    else if (gu.e8 || up->e8 || dn.e8) why = "padded E8M0 rows for MXFP8 inputs";
     else if (gu.rs != up->rs || gu.rs != dn.rs) why = "per-expert scales on some of its projections alone";
     else if (biased) why = "expert biases";
     if (why)

@@ -101,12 +101,18 @@ __device__ __forceinline__ int split_misses(const ExpertCacheTables& t, const Ex
     if (p == 0) {
       int total = 0;
       for (int w = 0; w < kPlanThreads / 32; ++w) total += s_available[w];
-      s_take = cold_split::choose_cache(split.policy, split.rows, misses, min(total, room), s_jobs, jobs);
-      // Compare one more single-row job with its copy, even when it would be the last copy.
-      if (cold_split::cache_rates(split.policy) && misses <= kHybridMaxJobs &&
-          split.rows > 0 && split.rows <= kHybridMaxRows &&
-          min(total, room) >= misses && s_take < jobs && s_jobs[s_take] == 1)
-        s_take = split.visit->timing.begin(split.rows, misses, s_take, global_ns());
+      const int available = min(total, room);
+      const auto choice = cold_split::choose_cache(split.policy, split.rows, misses, available, s_jobs, jobs);
+      s_take = choice.covered;
+      if (cold_split::cache_rates(split.policy) && split.rows > 0 && split.rows <= kHybridMaxRows &&
+          available >= misses && s_take < jobs) {
+        // Where the price already favours the covered split, still probe the next
+        // single-row job. Only the measured winner may displace the last fill.
+        int trial = choice.priced;
+        if (trial == s_take && misses <= kHybridMaxJobs && s_jobs[s_take] == 1) ++trial;
+        if (trial > s_take)
+          s_take = split.visit->timing.begin(split.rows, misses, s_take, trial, global_ns());
+      }
     }
     __syncthreads();
     take = s_take;

@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The hybrid workers' MXFP4 experts (cold_q8.cpp, hybrid_pool.cpp) against the GPU's round kernels as this file writes
-// them out again from ggml's file blocks: blocks_pack's split planes, k_moe_blocks_q8_dp4a's 32 threads and their xor
+// them out again from ggml's file blocks: expert_blocks_pack's split planes, k_moe_blocks_q8_dp4a's 32 threads and xor
 // tree, k_moe_stage_q8's groups; the squared ReLU is the sequence both sides share (situ_exact::relu2).  Bit for bit on
 // every instruction set, for the projections and for whole gateless experts through a mailbox (several jobs and rows,
 // rows of zeros, act_limit off and on), and against float64 (ops/).  A visit with an activation that is not finite is
@@ -33,11 +33,6 @@ constexpr int kType = FLYX_DT_GGML_MXFP4;
 constexpr int kBlock = 17;  // an E8M0 byte, then 16 bytes of codes
 
 bool same_bits(float a, float b) { return std::memcmp(&a, &b, sizeof(float)) == 0; }
-float as_float(uint32_t bits) {
-  float f;
-  std::memcpy(&f, &bits, 4);
-  return f;
-}
 std::string isa_name(CpuIsa isa) {
   return isa == CpuIsa::scalar ? "scalar" : isa == CpuIsa::avx2 ? "avx2" : "avx512";
 }
@@ -55,17 +50,14 @@ struct Matrix {
     view.data = file.data() + size_t(row) * (cols / 32) * kBlock;
     return ops::load(&view, size_t(col));
   }
-  // blocks_pack (gemm_blocks.cu): the codes as they are, the halved scale's leading 16 float32 bits.
+  // The expert's split planes keep the codes and E8M0 bytes as they are in the file.
   void pack() {
     const size_t n = size_t(rows) * (cols / 32);
     payload.resize(n * 16);
-    scales.resize(n * 2);
+    scales.resize(n);
     for (size_t b = 0; b < n; ++b) {
-      const uint8_t e = file[b * kBlock];
-      const uint32_t bits = e < 2 ? 0x00200000u << e : uint32_t(e - 1) << 23;
-      const uint16_t top = uint16_t(bits >> 16);
+      scales[b] = file[b * kBlock];
       std::memcpy(&payload[b * 16], &file[b * kBlock + 1], 16);
-      std::memcpy(&scales[b * 2], &top, 2);
     }
   }
 };
@@ -91,16 +83,14 @@ float gpu_dot(const Matrix& m, int row, const ColdQ8* x, float gain, int order =
   float v[32] = {};
   auto add_unit = [&](int u, float& ac) {
     uint32_t q[4];
-    uint16_t s;
     std::memcpy(q, codes + size_t(u) * 16, 16);
-    std::memcpy(&s, scales + size_t(u) * 2, 2);
     int sum = 0;
     for (int i = 0; i < 4; ++i)
       for (int byte = 0; byte < 4; ++byte) {
         sum += kDoubled[(q[i] >> (8 * byte)) & 15] * x[u].q[4 * i + byte];
         sum += kDoubled[(q[i] >> (8 * byte + 4)) & 15] * x[u].q[16 + 4 * i + byte];
       }
-    ac = std::fma(float(sum), x[u].d * as_float(uint32_t(s) << 16), ac);
+    ac = std::fma(float(sum), x[u].d * std::ldexp(1.f, int(scales[u]) - 128), ac);
   };
   for (int t = 0; t < 32; ++t) {
     if (order == 1) {  // each stream's units in descending order
@@ -144,6 +134,40 @@ std::vector<ColdQ8> make_row(std::mt19937& rng, int cols, bool zero, float scale
     for (auto& q : x[u].q) q = int8_t(int(rng() % 255) - 127);
   }
   return x;
+}
+
+// Isolate the scale product for every E8M0 byte. Move the single nonzero weight across the SIMD lanes.
+void exponents() {
+  constexpr int kRows = 256, kGroups = 16;
+  Matrix m;
+  m.rows = kRows, m.cols = kGroups * 32;
+  m.file.resize(kRows * kGroups * kBlock);
+  for (int w = 0; w < kRows; ++w) {
+    const int g = w % kGroups;
+    m.exponent(w, g) = uint8_t(w);
+    m.file[(w * kGroups + g) * kBlock + 1] = 1;
+  }
+  m.pack();
+  ColdQ8 x[2][kGroups]{};
+  for (int i : {0, 1})
+    for (auto& group : x[i]) group.d = 1.f, group.q[0] = i ? -1 : 1;
+  const ColdQ8* in[] = {x[0], x[1]};
+  const int rows[] = {0, 1};
+  for (const CpuIsa isa : {CpuIsa::scalar, CpuIsa::avx2, CpuIsa::avx512})
+    for (const bool vnni : {false, true}) {
+      bool same = true;
+      for (const int n : {1, 2}) {
+        float out[2 * kRows]{};
+        for (int i = 0; i < 2; i += n)
+          same = cuda::cold_split_q8_project(kType, m.payload.data(), m.p_row(), m.scales.data(), m.s_row(), 0,
+                                             kRows, m.cols, in + i, rows + i, n, 1.f, out, kRows, isa, vnni) && same;
+        for (int w = 0; w < kRows; ++w) {
+          const float scale = std::ldexp(1.f, w - 128);
+          same = same && same_bits(out[w], scale) && same_bits(out[kRows + w], -scale);
+        }
+      }
+      test::check(same, "MXFP4 all E8M0 exponents (" + isa_name(isa) + (vnni ? ", vnni" : "") + ")");
+    }
 }
 
 void projections(std::mt19937& rng) {
@@ -204,8 +228,8 @@ void projections(std::mt19937& rng) {
                   std::to_string(wide_first) + ") give other bits");
 }
 
-// A down row's four pairs of groups per SIMD step. Every live mask, a signed byte in the last pair (the
-// general tile), and a zero integer sum whose scale product overflows (the FMA must still run).
+// A down row's four pairs of groups per SIMD step. Every live mask, a signed byte in the last pair,
+// both signed extremes, and a zero integer sum whose scale product overflows (the FMA must still run).
 void sparse_rows(std::mt19937& rng) {
   constexpr int kRows = 11, kPitch = kRows + 3, kSlot = 1;
   constexpr float kGain = -0.75f;
@@ -217,13 +241,17 @@ void sparse_rows(std::mt19937& rng) {
     for (const CpuIsa isa : {CpuIsa::scalar, CpuIsa::avx2, CpuIsa::avx512})
       for (const bool vnni : {false, true}) {
         bool same = true, nan = false;
-        for (int pattern = 0; pattern < 18; ++pattern) {
+        for (int pattern = 0; pattern < 20; ++pattern) {
           std::vector<ColdQ8> x(size_t(cols / 32));
           for (size_t g = 0; g < x.size(); ++g) {
-            const int bits = (pattern + int(g / 8)) & 15;
+            const int bits = pattern >= 18 ? 15 : (pattern + int(g / 8)) & 15;
             x[g].d = pattern == 17 && g == 0 ? 4.f : 0.001f * float(1 + g % 7);
             if (pattern == 17 || !(bits & (1 << (g / 2 % 4)))) continue;
-            for (auto& q : x[g].q) q = pattern == 15 ? int8_t(127) : int8_t(rng() % 128);
+            for (auto& q : x[g].q) {
+              if (pattern == 18) q = -128;
+              else if (pattern == 19) q = int8_t(int(rng() % 256) - 128);
+              else q = pattern == 15 ? int8_t(127) : int8_t(rng() % 128);
+            }
           }
           if (pattern == 16) x.back().q[31] = -127;
           const ColdQ8* in = x.data();
@@ -239,7 +267,7 @@ void sparse_rows(std::mt19937& rng) {
             nan |= pattern == 17 && w == 1 && std::isnan(got);
           }
         }
-        test::check(same && nan, "MXFP4 single row, live pairs, signed fallback and zero times infinity (" +
+        test::check(same && nan, "MXFP4 single row, live pairs, signed inputs and zero times infinity (" +
                                      isa_name(isa) + (vnni ? ", vnni" : "") + ") K=" + std::to_string(cols));
       }
   }
@@ -418,13 +446,7 @@ void whole_experts(std::mt19937& rng) {
             bool overflows = false;
             for (int w = 0; w < sh.I && !overflows; ++w) {
               if (!(gpu_dot(up, w, x[0].data(), up_gain) > 0.5f)) continue;
-              for (int u = 0; u < sh.K / 32; ++u) {
-                uint16_t bits;
-                uint8_t* scale = up.scales.data() + size_t(w) * up.s_row() + 2 * size_t(u);
-                std::memcpy(&bits, scale, 2);
-                bits = uint16_t(bits + (70 << 7));
-                std::memcpy(scale, &bits, 2);
-              }
+              for (int u = 0; u < sh.K / 32; ++u) up.scales[size_t(w) * up.s_row() + u] += 70;
               overflows = std::isinf(situ_exact::relu2(gpu_dot(up, w, x[0].data(), up_gain), limit));
             }
             const bool passed_on = overflows && !answers();
@@ -440,6 +462,7 @@ void whole_experts(std::mt19937& rng) {
 
 int main() {
   std::mt19937 rng(0x3F4);
+  exponents();
   projections(rng);
   activation(rng);
   whole_experts(rng);

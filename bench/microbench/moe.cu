@@ -38,12 +38,6 @@ int parse_moe_dtype(const std::string& name) {
   return -1;
 }
 
-struct MoeShape {
-  const char* label;
-  int E, top, H, I;
-};
-
-constexpr MoeShape kNano{"NemoChonk Nano", 512, 10, 768, 4096};
 constexpr MoeAct kNanoAct{FLYX_MOE_RELU2, 0.f, 16.f};
 
 int bench_moe_projection(int dtype, bool down, const MoeShape& shape, const std::vector<int>& rows_list) {
@@ -61,7 +55,7 @@ int bench_moe_projection(int dtype, bool down, const MoeShape& shape, const std:
   Buffers mem;
   const ExpertMat W = expert_matrix(mem, dtype, E, N, K);
   const size_t expert_bytes =  // with the per-expert scale
-      sizeof(float) + (nvfp4 ? size_t(N) * (K / 2 + K / 16) : block_bytes(dtype, N, K));
+      sizeof(float) + (nvfp4 ? size_t(N) * (K / 2 + K / 16) : expert_block_bytes(dtype, N, K));
 
   MoeScratch sc{};
   sc.chunk_rows = max_rows;
@@ -526,19 +520,17 @@ void bench_moe_prefill_models(int argc, char** argv) {
   const int max_rows = *std::max_element(list.begin(), list.end()), max_pairs = max_rows * top;
   Buffers mem;
   const bool bf = shape == "bf16";
-  const float* rs = mem.floats(E, 7u, 0.5f, 0.5f);
   ExpertMat Wgu{}, Wdn{};
-  Wgu.n_experts = Wdn.n_experts = E;
-  Wgu.N = 2 * I;
-  Wdn.N = H;
-  Wgu.rs = Wdn.rs = rs;
   if (bf) {
+    Wgu.n_experts = Wdn.n_experts = E;
+    Wgu.N = 2 * I;
+    Wdn.N = H;
+    Wgu.rs = Wdn.rs = mem.floats(E, 7u, 0.5f, 0.5f);
     Wgu.w = mem.bf16s(size_t(E) * 2 * I * H, 41u, -0.05f, 0.1f);
     Wdn.w = mem.bf16s(size_t(E) * H * I, 43u, -0.05f, 0.1f);
   } else {
-    Wgu.blk = block_matrix(mem, gu_type, E * 2 * I, H, 0);
-    Wdn.blk = block_matrix(mem, dn_type, E * H, I, 0);
-    Wgu.blk.q8 = Wdn.blk.q8 = true;
+    Wgu = expert_matrix(mem, gu_type, E, 2 * I, H);
+    Wdn = expert_matrix(mem, dn_type, E, H, I);
   }
   MoeScratch sc{};
   sc.chunk_rows = max_rows;
@@ -593,34 +585,19 @@ void bench_moe_prefill_models(int argc, char** argv) {
   g_bench_opts.moe_tc = -1;
 }
 
-// MXFP4 experts' exponents as the loader keeps them: a byte a block on rows of `pitch` (e8), and the
-// bf16 scales 2^(e - 128) (scales); either null.  e in 118..123: scales 2^-10 to 2^-5.
-__global__ void k_fill_mxfp4_exps(uint8_t* e8, int pitch, uint16_t* scales, size_t rows, int units, uint32_t seed) {
-  const size_t n = rows * units;
-  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
-    const uint32_t e = 118u + weight_hash(i, seed) % 6u;
-    if (e8) e8[(i / units) * pitch + i % units] = uint8_t(e);
-    if (scales) scales[i] = uint16_t((e - 1u) << 7);
-  }
-}
-
 // The GPU projections of MoeRun::split_products with all experts resident. One group per expert, its two MXFP4
-// projections and their bf16 scales. Each call keeps its own tasks so down alone can reuse up's grouping.
+// projections and their E8M0 exponents. Each call keeps its own tasks so down alone can reuse up's grouping.
 int bench_moe_nano(int argc, char** argv) {
   const auto rows = argc > 2 ? parse_rows_csv(argv[2], 1, FLYX_MAX_ROWS, "moe_nano") : std::vector<int>{1, 2, 4, 8, 16};
   constexpr int E = kNano.E, K = kNano.top, H = kNano.H, I = kNano.I;
-  constexpr size_t units = size_t(H) * I / 32, codes = units * 16, scales = units * sizeof(uint16_t);
-  constexpr size_t plane = codes + scales;
+  const BlockLayout l = blocks_layout(FLYX_DT_GGML_MXFP4);
+  const size_t units = size_t(H) * I / l.values, codes = units * l.stride;
+  const size_t plane = expert_block_bytes(FLYX_DT_GGML_MXFP4, I, H);
   header();
   blocks_init();
   Buffers mem;
   auto* weights = mem.bytes(E * 2 * plane, 101u);
-  {
-    Buffers tmp;
-    auto* d = tmp.alloc<uint16_t>(2 * E * units);
-    k_fill_mxfp4_exps<<<1024, 256>>>(nullptr, 0, d, 2 * E, int(units), 102u);
-    CK(cudaMemcpy2D(weights + codes, plane, d, scales, scales, 2 * E, cudaMemcpyDeviceToDevice));
-  }
+  k_fill_mxfp4_exps<<<1024, 256>>>(weights + codes, plane, 2 * E, units, 102u);
   std::vector<const uint8_t*> groups(E);
   for (int e = 0; e < E; ++e) groups[e] = weights + e * 2 * plane;
   const auto* bases = mem.copy(groups);
@@ -742,7 +719,7 @@ int bench_moe_nano(int argc, char** argv) {
 //   cuda_bench moe_pass mxfp8|bf16|q8|latent-mxfp8|latent-q8 [E [N ...]]
 // E experts (32: gpt-oss-20b's, 128: gpt-oss-120b's) of H = I = 2880, N rows an expert on average, each row routed to
 // 4 experts by the same random draws every run.  latent-: NemoChonk Nano's gateless experts in their place (512 of
-// latent 768, inter 4096, 10 a row; relu2 with a limit), their exponents by the blocks' scales in both modes.  Rows
+// latent 768, inter 4096, 10 a row; relu2 with a limit), their exponents tightly packed in both modes.  Rows
 // staged and grouped as moe_gate_up does it (bf16: also as the table's plan groups them, a launch a class).  Per tile:
 // us a call of the gate|up pass writing the down pass's inputs, of the down pass, and their sum; * the tasks the rule
 // picks.
@@ -769,20 +746,11 @@ void bench_moe_pass(int argc, char** argv) {
   header();
   blocks_init();
   Buffers mem;
-  // the experts: random codes, their exponents in the planes MODE reads (mxfp8: E8M0 alone; bf16, q8: the scales)
   auto experts = [&](int N, int K, uint32_t seed) {
-    const size_t rows = size_t(E) * N, units = size_t(K / 32), pitch = size_t(mxfp4_e8_pitch(K));
     ExpertMat W{};
     W.n_experts = E;
     W.N = N;
-    auto* data = mem.bytes(rows * units * 16, seed);
-    const bool plane = mx && !latent;
-    auto* e8 = plane ? mem.zeroed<uint8_t>(rows * pitch) : nullptr;
-    auto* scales = plane ? nullptr : mem.zeroed<uint16_t>(rows * units);
-    k_fill_mxfp4_exps<<<1024, 256>>>(e8, int(pitch), scales, rows, int(units), seed + 1);
-    W.blk = BlockMat{data, scales, FLYX_DT_GGML_MXFP4, int(rows)};
-    W.blk.e8 = e8;
-    W.blk.mxfp8 = plane;
+    W.blk = mxfp4_expert_matrix(mem, E * N, K, seed, mx && !latent);
     W.blk.bf16 = b16;
     W.blk.q8 = q8 || latent;
     return W;

@@ -813,7 +813,7 @@ ExpertSet expert_set(int dtype, int E, int N, int K, bool values = true) {
   if (values) s.f64 = ggml_values(dtype, s.raw, size_t(E) * N * K);
   s.w.n_experts = E;
   s.w.N = N;
-  s.w.blk = up_blocks(dtype, s.raw, E * N);
+  s.w.blk = up_expert_blocks(dtype, s.raw, E * N);
   s.w.blk.q8 = true;
   return s;
 }
@@ -829,7 +829,7 @@ void with_gains(ExpertSet& s) {
 // The same matrix in mapped host memory, which the GEMMs read over the bus.
 ExpertMat mapped_of(const ExpertSet& s) {
   ExpertMat m = s.w;
-  m.blk = up_blocks(s.dtype, s.raw, s.E * s.N, true);
+  m.blk = up_expert_blocks(s.dtype, s.raw, s.E * s.N, true);
   m.blk.q8 = true;
   return m;
 }
@@ -840,16 +840,14 @@ void free_mat(const ExpertMat& m, bool host) {
 
 size_t align256(size_t n) { return (n + 255) / 256 * 256; }
 
-// A file's blocks as the device holds them: their codes and their binary16 scales (as bytes).
+// A file's blocks as the device holds them: their codes and scale bytes.
 void pack_planes(int dtype, const std::vector<uint8_t>& raw, std::vector<uint8_t>* codes,
                  std::vector<uint8_t>* scales) {
   const BlockLayout l = blocks_layout(dtype);
   const size_t n = raw.size() / size_t(l.bytes);
-  std::vector<uint16_t> s(n * size_t(l.scales));
-  codes->assign(n * size_t(l.stride), 0);
-  blocks_pack(dtype, raw.data(), n, codes->data(), s.empty() ? nullptr : s.data());
-  scales->assign(s.size() * sizeof(uint16_t), 0);
-  if (!s.empty()) std::memcpy(scales->data(), s.data(), scales->size());
+  codes->resize(n * size_t(l.stride));
+  scales->resize(l.expert_scale_bytes(dtype, n));
+  expert_blocks_pack(dtype, raw.data(), n, codes->data(), scales->empty() ? nullptr : scales->data());
 }
 
 // A paged layer's experts as its expert_group objects hold them (moe_layer's paged paths): groups of G experts, a
@@ -869,8 +867,7 @@ struct PagedExperts {
   const uint8_t** hosts = nullptr;
   ExpertGroupTable up_table() const { return {bases, up_data, up_scales, up_rs, G, int(has_rs)}; }
   ExpertGroupTable down_table() const { return {bases, dn_data, dn_scales, dn_rs, G, int(has_rs)}; }
-  // group g of a projection as a matrix of its own (moe_layer's per-group loop: a bank a group); a type without
-  // binary16 scales (MXFP4) keeps the whole matrix's scales pointer, which its kernels never read
+  // group g of a projection as a matrix of its own (moe_layer's per-group loop: a bank a group)
   ExpertMat group(const ExpertMat& whole, int g, bool is_down) const {
     ExpertMat v = whole;
     v.n_experts = G;

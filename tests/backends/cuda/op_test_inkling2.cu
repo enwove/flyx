@@ -5973,7 +5973,7 @@ void test_inkling2_moe() {
         p.data = w.blk.data;
         p.scales = reinterpret_cast<const uint8_t*>(w.blk.scales);
         p.data_stride = n / l.values * l.stride;
-        p.scales_stride = n / l.values * l.scales * sizeof(uint16_t);
+        p.scales_stride = l.expert_scale_bytes(w.blk.dtype, n / l.values);
       } else {
         p.data = w.q;
         p.scales = w.s;
@@ -6527,7 +6527,10 @@ void test_inkling2_moe() {
         const auto format = blocks_layout(m.blk.dtype);
         const size_t blocks = values / format.values;
         m.blk.data += blocks * format.stride;
-        m.blk.scales += blocks * format.scales;
+        if (m.blk.scales) {
+          const auto* scales = reinterpret_cast<const uint8_t*>(m.blk.scales);
+          m.blk.scales = reinterpret_cast<const uint16_t*>(scales + format.expert_scale_bytes(m.blk.dtype, blocks));
+        }
         m.blk.rows = count * m.N;
       }
       m.n_experts = count;
@@ -6821,7 +6824,7 @@ void test_inkling2_moe() {
         if (w.packed()) {
           const BlockLayout l = blocks_layout(w.blk.dtype);
           strides[0] = n / l.values * l.stride;
-          strides[1] = n / l.values * l.scales * sizeof(uint16_t);
+          strides[1] = l.expert_scale_bytes(w.blk.dtype, n / l.values);
         } else if (w.q) {
           strides[0] = n / 2;
           strides[1] = n / 16;
@@ -8114,7 +8117,7 @@ void test_inkling2_moe() {
       for (size_t idx = 0; idx < f64_out->size(); ++idx) (*f64_out)[idx] = ops::ggml::value(dt, raw.data(), idx);
       out->n_experts = E;
       out->N = N;
-      out->blk = up_blocks(dt, raw, E * N);
+      out->blk = up_expert_blocks(dt, raw, E * N);
       out->blk.q8 = use_q8;
     };
     for (int use_q8 : {1, 0}) {

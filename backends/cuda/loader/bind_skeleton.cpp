@@ -171,7 +171,7 @@ void find_weight_layers(flyx_bmodel* m, SkeletonData& sk) {
 }
 
 // A MoE block's routed experts as expert layer `p` where they pack (sk.expert_layers[p] and its keys); false where
-// they cannot be paged: expert_into packs every format but E8M0 exponent planes.  Gate and up stored apart
+// they cannot be paged. Groups hold compact MXFP4 scales, but lack the padded rows MXFP8 takes. Gate and up stored apart
 // (gpt-oss's) are stacked expert by expert as they are read (expert_into's parts), and a layer's expert biases stay
 // with its MoE block in model memory, in expert order, read by the routed expert (moe_layer's paged groups).
 bool page_experts(const flyx_bmodel* m, SkeletonData& sk, int p, const flyx_moe_block& moe) {

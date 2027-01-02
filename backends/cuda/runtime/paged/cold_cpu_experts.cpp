@@ -253,7 +253,6 @@ bool layer_splits_misses(const flyx_bmodel* m, const PagedWeightsState& st, size
   if (!cache_split_asked(m) || li >= st.expert_layers.size()) return false;
   const ExpertLayer& el = st.expert_layers[li];
   return !el.moe_blocks.empty() && el.group_experts == 1 &&
-         (st.drafter_expert_layer < 0 || el.physical_layer != st.drafter_expert_layer) &&
          std::all_of(el.moe_blocks.begin(), el.moe_blocks.end(), [&](int b) {
            return cache_split_fit(std::get<MoeBlock>(m->blocks[size_t(b)]), el.layout, nullptr, nullptr, nullptr);
          });

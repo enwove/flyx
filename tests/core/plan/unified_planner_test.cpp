@@ -71,6 +71,7 @@
 #include "core/plan/prompt_touch.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
+#include "core/plan/step_work.h"
 #include "core/plan/unified_planner.h"
 #include "core/plan/walk_index.h"
 #include "core/plan/walk_projection.h"
@@ -1886,6 +1887,67 @@ void add_mtp_experts(MoeRig& rig, int top_k) {
   drafter.children.push_back(std::move(moe));
   auto& kids = rig.tree.children;
   kids.insert(kids.end() - 1, std::move(drafter));
+}
+
+void test_drafter_cache_split() {
+  MoeShape sh = expert_cache_moe();
+  sh.layers = 1;
+  sh.experts = 16;
+  sh.top_k = 2;
+  MoeRig rig(sh);
+  add_mtp_experts(rig, 8);
+  expert_cache_round(rig);
+  rig.req.state.expert_cache = true;
+  rig.req.state.budgets.device_bytes = 1250 * kMiB;
+  rig.req.work.speculation = true;
+  rig.req.work.draft_share = 1.0;
+  // Eight rows touch over 99% of the bank. The aggregate read cannot recover the per-step top_k.
+  rig.req.work.draft_steps = rig.req.work.round_width = 7;
+  auto& hw = rig.hw;
+  hw.cold_layer_caps = {FLYX_COLD_CAP_GPU_MAPPED,
+                        FLYX_COLD_CAP_GPU_MAPPED | FLYX_COLD_CAP_CPU_WHOLE | FLYX_COLD_CAP_CPU_EXACT};
+  hw.cache_split_measured = true;
+  hw.cold_worker_threads = 4;
+  hw.ddr_contention_curve = {{4, 19.0e6, 100.0e6}};
+
+  // Only the first MoE is a target visit. The drafter has a different route width and top_k.
+  flyx_block blocks[3]{};
+  for (int i : {0, 1}) {
+    blocks[i].kind = FLYX_BLOCK_MOE;
+    auto& f = blocks[i].moe;
+    f.hidden = 2048;
+    f.latent = i ? 1024 : 512;
+    f.inter = 1536;
+    f.n_experts = sh.experts;
+    f.top_k = i ? 8 : sh.top_k;
+  }
+  blocks[2].kind = FLYX_BLOCK_MTP;
+  blocks[2].mtp.mlp = 1;
+  blocks[2].mtp.expert_layer = 1;
+  flyx_model_desc desc{};
+  desc.hidden = 2048;
+  desc.blocks = blocks;
+  desc.n_blocks = 3;
+  const flyx_node program[] = {{FLYX_NODE_RUN, 0, 0, 0}};
+  auto solve = [&] {
+    const auto model = ExactStepWorkModel::from_desc(desc, program);
+    check(model->visit_count() == 1, "draft cache: no extra target visit");
+    rig.req.estimate_step_work = model->make_planner_callback();
+    const auto p = UnifiedPlanner().solve_decode_layout(rig.req, rig.req.work.post_ctx());
+    check(p.ok && p.host_compute_keys.empty(), "draft cache: every expert keeps a GPU address: " + p.error);
+    return p.walk_plan.cold_splits;
+  };
+  const auto splits = solve();
+  const auto want = hw.cold_split_costs(double(sh.expert_bytes_per_layer / sh.experts), 4.0 * 1024 * 1536, 1024);
+  check(splits.size() == 2 && !splits[0].gpu_read_ns && splits[1].shared_cpu_ns &&
+            splits[1].cpu_route_ns == want.cpu_route_ns && splits[1].gpu_route_ns == want.gpu_route_ns &&
+            splits[1].row_transfer_ns == want.row_transfer_ns,
+        "draft cache: use the draft step's own per-route work");
+  rig.req.work.draft_share = 0.0;
+  check(solve().empty(), "draft cache: lookup rounds leave the drafter idle");
+  rig.req.work.draft_share = 1.0;
+  hw.cold_layer_caps[1] &= ~FLYX_COLD_CAP_CPU_EXACT;
+  check(solve().empty(), "draft cache: no split without exact CPU arithmetic");
 }
 
 // In a plain round the target can replace a resident of its idle drafter in the same cache.
@@ -4890,6 +4952,7 @@ int main(int argc, char** argv) {
   test_holds_all_of();
   test_layout_move_lays_out_cpu_mlps();
   test_drafter_weights_by_draft_share();
+  test_drafter_cache_split();
   test_idle_drafter_lends_cache_slots();
   test_drafter_experts_by_their_own_routes();
   test_sequential_drafter_steps_priced_a_draft();

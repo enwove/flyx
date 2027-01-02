@@ -22,8 +22,8 @@ void blocks_init();
 bool blocks_supported(int dtype, int K);
 // Host: n blocks as the file stores them -> their payloads and scales (scales null: the payloads alone).
 void blocks_pack(int dtype, const uint8_t* file, size_t n, uint8_t* payload, uint16_t* scales);
-// Host: n MXFP4 blocks as the file stores them -> their E8M0 exponents, a byte each (BlockMat::e8's rows).
-void blocks_e8m0(const uint8_t* file, size_t n, uint8_t* e8);
+// The expert plane has BlockLayout::expert_scale_bytes bytes, including one byte per MXFP4 block.
+void expert_blocks_pack(int dtype, const uint8_t* file, size_t n, uint8_t* payload, uint8_t* scales);
 // y[r, n] (=|+=) sum_k a(x)[r, k] W[n, k] with W's exact weights, a(x) the
 // rows as the kernels hold them: rounded to bf16, then binary16 over a power
 // of two per row (ops/linear/ref.h: linear_a16h).  Any number of rows (1..16:

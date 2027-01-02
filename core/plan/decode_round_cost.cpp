@@ -68,7 +68,8 @@ struct RoutedReads {
   int cpu_layer = -1;
 
   // Group `o` in `calls` calls of `rows` rows, each row routing to top_k of its layer's experts (<= 0: unknown, and the
-  // use states what a call reads of an average group).  `by_target`: a layer step's; the CPU runs no drafter's experts.
+  // use states what a call reads of an average group). Only target steps can place whole groups on the CPU.
+  // A drafter can still hand individual cache misses to the CPU at run time.
   void add(const DecodeRoundModel& model, const ResourceObject& o, const interfaces::StepUse& u, int rows, int top_k,
            double calls, bool by_target) {
     const int count = std::max(int(o.expert_count), 1);

@@ -2,6 +2,7 @@
 // MXFP4 expert rounds and prefill passes share the same weight layout and output order.
 #pragma once
 
+#include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/expert_base.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/moe_act.cuh"
@@ -79,20 +80,41 @@ struct Mxfp4Rows {
   }
 };
 
-// BF16 and Q8 stage their inputs differently but copy the same weight blocks and scale pairs each stage.
+inline const uint8_t* mxfp4_exponents(const ExpertMat& W) {
+  return reinterpret_cast<const uint8_t*>(W.blk.scales);
+}
+
+// Four E8M0 bytes from a packed row, u a multiple of four. Short rows have no padding even at a group's end.
+__device__ __forceinline__ void mxfp4_stage_exponents(uint8_t* dst, const uint8_t* row, int units, int u) {
+  if ((units & 3) == 0) {
+    cp_async4(dst, row + (u < units ? u : 0), u < units);
+  } else {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) dst[i] = u + i < units ? row[u + i] : 0;
+  }
+}
+
+// BF16 and Q8 stage their inputs differently but copy the same weight blocks and exponents each stage.
+// A two-unit stage takes one aligned word. Wider stages may straddle one extra word when a row
+// starts halfway through a word. Only shared memory needs the extra space.
+template <int SU>
+constexpr int kMxfp4ScaleRow = SU == 2 ? 4 : SU + 4;
+
 template <bool FUSE_ACT, int BM, int SU, int NTH, int WR, int SR>
 struct Mxfp4PassWeights {
-  Mxfp4Rows<FUSE_ACT> wrow;
-  int e, N_exp, units;
+  int units, row_skew;
   static constexpr int WC = BM * SU, WQ = (WC + NTH - 1) / NTH;
   uint32_t wsrc[WQ], wdst[WQ];
   int wu[WQ];
-  static constexpr int SC = BM * SU / 2, SQ = (SC + NTH - 1) / NTH;
-  uint32_t ssrc[SQ], sdst[SQ];
-  int su[SQ];
+  static_assert(SR % 4 == 0);
+  static constexpr int SC = BM * SR / 4, SQ = (SC + NTH - 1) / NTH;
+  uint32_t ssrc[SQ];
 
-  __device__ __forceinline__ Mxfp4PassWeights(int expert, int rows, int k_units, int c0, int cols)
-      : wrow{c0, cols}, e(expert), N_exp(rows), units(k_units) {
+  __device__ __forceinline__ Mxfp4PassWeights(int e, int N_exp, int k_units, int c0, int cols) : units(k_units) {
+    const Mxfp4Rows<FUSE_ACT> wrow{c0, cols};
+    // Two rows of even length fill whole words without reading past either end of the expert.
+    // The gate and up rows of a fused tile must have the same alignment.
+    row_skew = (units & 3) == 2 && ((N_exp | cols) & 1) == 0 ? 2 : 0;
     const int tid = threadIdx.x;
 #pragma unroll
     for (int q = 0; q < WQ; ++q) {
@@ -103,15 +125,13 @@ struct Mxfp4PassWeights {
     }
 #pragma unroll
     for (int q = 0; q < SQ; ++q) {
-      const int i = min(tid + q * NTH, SC - 1), s = i / (SU / 2);
-      su[q] = 2 * (i % (SU / 2));
-      ssrc[q] = (uint32_t(e) * uint32_t(N_exp) + uint32_t(wrow(s))) * uint32_t(units) + uint32_t(su[q]);
-      sdst[q] = uint32_t(s * SR + su[q]);
+      const int i = min(tid + q * NTH, SC - 1), s = i / (SR / 4);
+      ssrc[q] = (uint32_t(e) * uint32_t(N_exp) + uint32_t(wrow(s))) * uint32_t(units);
     }
   }
 
   template <class Stage>
-  __device__ __forceinline__ void copy(Stage& S, const uint8_t* W, const uint16_t* D, int u0, int n_s) const {
+  __device__ __forceinline__ void copy(Stage& S, const uint8_t* W, const uint8_t* D, int u0, int n_s) const {
     const int tid = threadIdx.x;
 #pragma unroll
     for (int q = 0; q < WQ; ++q) {
@@ -120,20 +140,25 @@ struct Mxfp4PassWeights {
         cp_async16(S.w + wdst[q], W + size_t(ok ? wsrc[q] + uint32_t(u0) : wsrc[q] - uint32_t(wu[q])) * 16, ok);
       }
     }
-    if ((units & 1) == 0) {
 #pragma unroll
-      for (int q = 0; q < SQ; ++q) {
-        if (SC % NTH == 0 || tid + q * NTH < SC) {
-          const bool ok = su[q] < n_s;
-          cp_async4(S.s + sdst[q], D + (ok ? ssrc[q] + uint32_t(u0) : ssrc[q] - uint32_t(su[q])), ok);
+    for (int q = 0; q < SQ; ++q) {
+      if (SC % NTH == 0 || tid + q * NTH < SC) {
+        const int dst = 4 * (tid + q * NTH);
+        const int word = dst % SR;
+        if (row_skew) {
+          const uint32_t start = ssrc[q] + uint32_t(u0);
+          const bool ok = word < n_s + int(start & 2u);
+          cp_async4(S.s + dst, D + (ok ? (start & ~3u) + word : 0), ok);
+        } else if (word < SU) {
+          mxfp4_stage_exponents(S.s + dst, D + ssrc[q], units, (u0 & ~3) + word);
         }
       }
-    } else {
-      for (int i = tid; i < BM * n_s; i += NTH) {
-        const int s = i / n_s, u = i - s * n_s;
-        S.s[s * SR + u] = D[(size_t(e) * N_exp + wrow(s)) * size_t(units) + u0 + u];
-      }
     }
+  }
+
+  template <class Stage>
+  __device__ __forceinline__ const uint8_t* exponents(const Stage& S, int j, int g) const {
+    return S.s + ((j * SU + g * row_skew) & 3);
   }
 };
 

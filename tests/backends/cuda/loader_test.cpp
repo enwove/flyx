@@ -3829,14 +3829,26 @@ void row_sources() {
 // The planes WeightLoader::expert_mat stages for MXFP4 experts with MXFP8 or 8-bit inputs, as the host packs them:
 // gpt-oss's gate and up stacked expert by expert, random blocks (every exponent), K 2880 (90 units: E8M0 rows of 96
 // bytes, 6 of them zeros), more rows than a staging slot holds in every mode (in each, a chunk starting inside an
-// expert's gate rows and one inside its up rows, the last one short).  Every pass MXFP8: no scales; 8-bit rounds: the
-// scales beside the exponents; q8: no exponents.  Through the mapping and through the core's reads of the file
+// expert's gate rows and one inside its up rows, the last one short).  MXFP8 uses padded E8M0 rows and Q8 uses tight
+// ones. Mixed inputs keep both layouts.  Through the mapping and through the core's reads of the file
 // (flyx_file_reads, the stack queued ahead by expert_ahead as bind's moe_ahead queues it; gguf_cuda_load_reads checks
 // that what moe_ahead queues is taken): there each staging chunk is at most one run of gate's rows and one of up's (the
 // last, up's alone), every byte of both read once, every range begun before the copy and taken by it (waited for and
 // given back), and the same planes from the core's bytes alone: the mapping's are inverted while the copy runs.
 void expert_staging() {
-  constexpr size_t E = 3, N = 14600, K = 2880, units = K / 32, pitch = 96, file_row = units * 17, rows = E * 2 * N;
+  // A single padded exponent plane needs one alignment gap. Size it without allocating or reading the row.
+  {
+    constexpr int64_t blocks = (kLoadSlotBytes - 16) / 17;
+    const uint8_t byte = 0;
+    flyx_tensor_view v{"limit", FLYX_DT_GGML_MXFP4, 3, {1, 1, blocks * 32}, &byte, size_t(blocks) * 17};
+    const flyx_weight w{&v, nullptr, nullptr, FLYX_ACT_MXFP8};
+    const auto format = expert_rows(v, expert_layout(w, true));
+    size_t bytes = 0;
+    const auto dry = RowPlanes::in(nullptr, format.row, 1, &bytes);
+    require(format.slot_rows() == 1 && bytes == kLoadSlotBytes - 16 && !dry.at[2],
+            "a padded-only row fits the slot without a second gap or a pointer into an absent buffer");
+  }
+  constexpr size_t E = 3, N = 15000, K = 2880, units = K / 32, pitch = 96, file_row = units * 17, rows = E * 2 * N;
   require(mxfp4_e8_pitch(int(K)) == int(pitch), "E8M0 rows of 90 units on 96 bytes");
   std::vector<uint8_t> gate(E * N * file_row), up(gate.size());
   uint32_t h = 2166136261u;
@@ -3844,12 +3856,12 @@ void expert_staging() {
     for (uint8_t& b : *v) b = uint8_t((h = h * 1664525u + 1013904223u) >> 24);
   // the stack's rows as the host packs them: expert e's gate rows, then its up rows
   std::vector<uint8_t> codes(rows * units * 16), e8(rows * pitch, 0);
-  std::vector<uint16_t> scales(rows * units);
+  std::vector<uint8_t> scales(rows * units);
   for (size_t r = 0; r < rows; ++r) {
     const size_t e = r / (2 * N), j = r % (2 * N);
     const uint8_t* src = (j < N ? gate : up).data() + (e * N + j % N) * file_row;
-    blocks_pack(FLYX_DT_GGML_MXFP4, src, units, codes.data() + r * units * 16, scales.data() + r * units);
-    blocks_e8m0(src, units, e8.data() + r * pitch);
+    blocks_pack(FLYX_DT_GGML_MXFP4, src, units, codes.data() + r * units * 16, nullptr);
+    for (size_t u = 0; u < units; ++u) scales[r * units + u] = e8[r * pitch + u] = src[u * 17];
   }
   for (int act : {FLYX_ACT_MXFP8, FLYX_ACT_MXFP8_Q8, FLYX_ACT_Q8}) {
     const int64_t shape[3] = {int64_t(E), int64_t(N), int64_t(K)};
@@ -3859,6 +3871,7 @@ void expert_staging() {
     flyx_model_desc d{};
     d.weights = ws;
     d.n_weights = 2;
+    const size_t slot_rows = expert_rows(vg, expert_layout(ws[0], true)).slot_rows();
     for (const bool core_reads : {false, true}) {
       const std::string how = core_reads ? ", from the core's reads" : "";
       FakeFileReads fake;
@@ -3880,9 +3893,6 @@ void expert_staging() {
       const ExpertMat em = loader.expert_mat(std::vector<int>{0, 1});
       loader.finish();
       if (core_reads) invert();
-      const size_t slot_rows =
-          (kLoadSlotBytes - (act == FLYX_ACT_Q8 ? 16 : 32)) /
-          (units * 16 + (act == FLYX_ACT_MXFP8 ? 0 : units * 2) + (act == FLYX_ACT_Q8 ? 0 : pitch));
       bool in_gate = false, in_up = false;  // a chunk starting inside an expert's gate rows, one inside its up rows
       for (size_t r0 = slot_rows; r0 < rows; r0 += slot_rows) {
         in_gate = in_gate || (r0 % (2 * N) && r0 % (2 * N) < N);
@@ -3897,11 +3907,9 @@ void expert_staging() {
         CK(cudaMemcpy(v.data(), dev_ptr, bytes, cudaMemcpyDeviceToHost));
         return v;
       };
-      const auto* sb = reinterpret_cast<const uint8_t*>(scales.data());
-      const std::vector<uint8_t> scale_bytes(sb, sb + scales.size() * sizeof(uint16_t));
       require(size_t(em.n_experts) == E && size_t(em.N) == 2 * N && plane(em.blk.data, codes.size()) == codes,
               ("the staged codes" + how).c_str());
-      require(act == FLYX_ACT_MXFP8 ? !em.blk.scales : plane(em.blk.scales, scale_bytes.size()) == scale_bytes,
+      require(act == FLYX_ACT_MXFP8 ? !em.blk.scales : plane(em.blk.scales, scales.size()) == scales,
               ("the staged scales, where rounds read them" + how).c_str());
       require(act == FLYX_ACT_Q8 ? !em.blk.e8 : plane(em.blk.e8, e8.size()) == e8,
               ("the staged E8M0 exponents, rows of 96 bytes ending in zeros" + how).c_str());
@@ -8315,6 +8323,9 @@ void expert_group_delivery() {
   run("Q4_K experts with a scale an expert, 6 in groups of 4", 6, 4,
       {{"gate_up", FLYX_DT_GGML_Q4_K, 40, 512, true}, {"down", FLYX_DT_GGML_Q4_K, 24, 256, true}},
       {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::down}}, false);
+  run("MXFP4 experts with odd row and expert scale strides, 5 in groups of 2", 5, 2,
+      {{"gate_up", FLYX_DT_GGML_MXFP4, 24, 96, false}, {"down", FLYX_DT_GGML_MXFP4, 17, 160, false}},
+      {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::down}}, true);
   run("IQ4_XS experts, 5 in groups of 2", 5, 2,
       {{"gate_up", FLYX_DT_GGML_IQ4_XS, 24, 256, false}, {"down", FLYX_DT_GGML_IQ4_XS, 16, 512, false}},
       {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::down}}, true);

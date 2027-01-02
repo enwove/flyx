@@ -188,8 +188,10 @@ struct MoeRun {
   }
   // The same decision at the side READ and the MoE. Only the split path stages into the round's private MoE
   // buffers throughout. The latent projection must leave the READ's first R staged rows for the mixer.
+  // A full block's MLP writes post_raw instead of x. Both destinations are separate from the expert products.
   bool overlaps_split() const {
-    return fused && mlp_into_x && gateless && !f.separate_gate_up && !f.paged_any_pageable_cold &&
+    return fused && latent && mlp_y && (!f.body_only || mlp_into_x) && gateless && !f.separate_gate_up &&
+           !f.paged_any_pageable_cold &&
            f.latent_down.q8_inputs() && H % 32 == 0 && L.scratch && L.scratch->q8_round_cap >= 2 * size_t(R) * H &&
            splits_misses();
   }

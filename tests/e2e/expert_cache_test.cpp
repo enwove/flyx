@@ -93,7 +93,7 @@ struct RoundsLog {
     if (split) {
       const long cpu = test::reported_before(said, " experts taken by the CPU");
       const long missed = test::reported_before(said, " of them late or refused");
-      const long copied = test::reported_before(said, " experts copied");
+      copied = test::reported_before(said, " experts copied");
       // With the full share, every miss can fit the mailbox. A busy mailbox can still leave copies to the GPU.
       late_cases += late;
       late_experts += late ? missed : 0;
@@ -103,6 +103,7 @@ struct RoundsLog {
     }
   }
   bool ahead, split, late, all_misses, gpu_only;
+  long copied = -1;
   std::unique_ptr<StderrCapture> log;
 };
 
@@ -471,9 +472,8 @@ void served(const Model& m, const std::string& what) {
 // A reply's rounds run from their graph: the room a session keeps for its graphs counts the cache's kernels ahead of
 // each cached block's GEMMs, and the branches to its copies beside them (expert_overlap=1), which the
 // rounds the load counted ran without (no decode plan was bound yet).  Plain rounds alone (no lookup), so the room
-// holds their graph and no other; no gathers, whose flags would have the rounds counted again.  And the MTP layer's
-// rounds (mtp), with the cache live on the target's layers (the MTP layer's experts are part of the drafter's weights,
-// whose draft steps replace none).
+// holds their graph and no other; no gathers, whose flags would have the rounds counted again. MTP rounds also
+// exercise the drafter's own cache where it has one, routing before attention (Nano) or after it (Flash).
 void graphed(const Model& m, const std::string& what, const std::string& extra, bool mtp = false) {
   RoundsLog log(m, extra, "graphed");
   EngineOptions o = options("expert_gather=0" + (extra.empty() ? "" : "," + extra), m.experts, mtp ? "mtp" : "none");
@@ -486,7 +486,10 @@ void graphed(const Model& m, const std::string& what, const std::string& extra, 
   auto s = std::make_unique<Session>(&e);
   std::string err;
   require(s->init(&err), err);
+  const bool split_drafts = mtp && log.split;
+  const uint64_t before = split_drafts ? stats_of(e).fills : 0;
   (void)reply(*s, request(prompt_of(16, 44, 9), 32, false));
+  const uint64_t fills = split_drafts ? stats_of(e).fills - before : 0;
   flyx_graph_stats g{};
   require(e.api()->graph_stats && e.api()->graph_stats(s->seq(), &g) == 0, what + ": graph_stats");
   const std::string rounds = std::to_string(g.from_graph) + " from it, " + std::to_string(g.without_graph) +
@@ -506,6 +509,12 @@ void graphed(const Model& m, const std::string& what, const std::string& extra, 
   s.reset();
   engine.reset();
   log.check_ran(what + ", a reply's rounds from their graph");
+  // The split kernel counts every fill, including visits that handed no jobs to the CPU. The target alone
+  // can satisfy the CPU-work check even if all of the drafter's misses silently bypassed the split.
+  if (split_drafts)
+    check(log.copied >= 0 && uint64_t(log.copied) == fills,
+          what + ": split visits accounted for " + std::to_string(log.copied) + " of " + std::to_string(fills) +
+              " cache fills across the target and drafts");
 }
 
 // Wide lookup rounds (wide=1: up to FLYX_MAX_WIDE_ROWS rows, which may route to more experts than a layer has slots):

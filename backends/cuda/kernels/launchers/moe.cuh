@@ -364,13 +364,13 @@ void moe_mxfp4_mxfp8_mma(bool fuse_act, bool is_down, int bm, const uint8_t* xa,
 // oq, os (gate|up with its activation alone, I_or_H % 32 == 0): the activations staged for the down pass as
 // k_moe_stage_mxfp8 stages them (e4m3 codes [pairs][I_or_H], ue8m0 exponents [pairs][I_or_H / 32]), in place of out.
 // Experts without the exponents' plane (W.blk.e8 null: 8-bit rounds' experts, MoeScratch::mxfp8_passes) give them by
-// their blocks' scales, the same bits: gateless ones alone (mact FLYX_MOE_RELU2: staged so alone, fuse_act without oq
-// is refused), at shapes moe_mxfp4_mxfp8_scales_fit takes.
+// their packed E8M0 bytes, the same bits: gateless ones alone (mact FLYX_MOE_RELU2: staged so alone, fuse_act
+// without oq is refused), at shapes moe_mxfp4_mxfp8_scales_fit takes.
 void moe_mxfp4_mxfp8_pass(bool fuse_act, bool is_down, int tok, const uint8_t* xa, const uint8_t* xs,
                           const ExpertMat& W, int N_work, int I_or_H, int K, const MoeScratch& sc, int max_tiles,
                           int top_k, MoeAct mact, float* out, int ld_out, const Launch& L, uint8_t* oq = nullptr,
                           uint8_t* os = nullptr);
-// The scales read in pairs of blocks, the codes (K / 2 bytes a row) by 32-bit offsets.
+// Even block counts for these passes, the codes (K / 2 bytes a row) by 32-bit offsets.
 inline bool moe_mxfp4_mxfp8_scales_fit(int64_t n_experts, int64_t N, int64_t K) {
   return n_experts > 0 && N > 0 && K > 0 && K % 64 == 0 && n_experts <= UINT32_MAX && N <= UINT32_MAX / n_experts &&
          n_experts * N <= int64_t(UINT32_MAX) / (K / 2);

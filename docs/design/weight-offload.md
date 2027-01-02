@@ -514,6 +514,11 @@ The CPU can handle individual [decode cache misses](#decode-expert-cache) only f
 with packed MXFP4 weights and 8-bit inputs. For other latent experts, requesting hybrid execution fails at load
 and names the block. Use a prefill plan to control placement. See [backend options](../server.md).
 
+MXFP4 experts with 8-bit inputs use the same layout on the host, in device memory and in the
+decode cache. Every 32 weights take 16 bytes of codes and one E8M0 exponent byte in separate planes.
+A cache fill copies both planes directly. For example, an up and a down projection between 768 and
+4,096 channels together take 3,342,336 bytes before any alignment between planes.
+
 **Paged CPU work.** The model owns one `CpuExecution` and shares its workers across sessions.
 Each session owns its mapped mailbox for inputs, jobs, results and completion tickets. Its host
 budget includes the mailbox before the first CPU plan. KV pages hold token history independently.
@@ -902,9 +907,13 @@ memory. A prompt pass moves no expert: it reads those in host memory there, or i
 another on the GPU while a cache is live.
 **The CPU's part.** Single-session decode can hand up to 8 whole misses per layer visit to CPU workers
 for latent MXFP4 experts with 8-bit inputs. Both projections must use `dp4a`. The limit is 16 rows and
-256 (row, expert) pairs per visit. Prompt passes, batched rounds, MTP's own experts and `expert_overlap=0`
-skip the split. `expert_cache_plan_split` ranks misses by increasing row count. For equal work, automatic
-splits give the CPU the expert with fewer recorded decode routes first, leaving the more popular one eligible
+256 (row, expert) pairs per visit. An active MTP step can split its own experts under the same rules.
+The planner uses the drafter's route dimensions and the latent width of the transferred rows. A drafter
+with a side input can start the split before attention. Otherwise, it waits for the attention result.
+Prompt passes, batched rounds and `expert_overlap=0` skip the split.
+
+`expert_cache_plan_split` ranks misses by increasing row count. For equal work, automatic splits
+give the CPU the expert with fewer recorded decode routes first, leaving the more popular one eligible
 for a cache fill. Ties, absent counts and fixed shares use the first route in the round.
 
 - **Automatic.** The target's routed layers must share a supported shape. The planner uses measured CPU
@@ -913,16 +922,19 @@ for a cache fill. Ties, absent counts and fixed shares use the first route in th
   The router prices prefixes of that order, including contention and handoff. For a prefix with one row
   per expert, the measured one-row rate already includes both projections and the activation. A prefix
   with a repeated expert also pays the arithmetic bound from the multi-row probe. The probes warm up
-  their workers before timing and reuse the same workers for each pass. For the priced prefix,
-  GPU copies at the solo rate must cover the CPU work. Only slots left after hits count toward overlap.
-  When all the misses fit and there are at most eight, the device can compare that split with handing
-  one more single-row expert to the CPU. It times both from the split through the wait on the GPU clock.
-  Each sequence keeps separate averages by row and miss count, starting over when the priced prefix
-  changes. After four pairs it uses the faster split and rechecks a pair every 32 visits. A late or
-  refused extra job needs a successful probe before it can win again. If that job displaces the last
-  fill, only its expert records a deferral. With decode counts, this is the most frequently routed of
-  the eligible single-row misses. After that first probe the clock can keep choosing to defer its fill until
-  another CPU visit would cost more in total than one copy. The next use then requests a slot.
+  their workers before timing and reuse the same workers for each pass.
+  The starting split hides the handoff behind the actual fills at the GPU's solo rate. When every miss
+  fits, the device also tries the lowest predicted completion time for both readers, even if the CPU
+  would finish last. If the choices agree and there are at most eight misses, it can try one more
+  single-row job. It times both choices from the split through the wait on the GPU clock.
+  Each sequence keeps averages by row and miss count, restarting when either candidate changes.
+  Above mailbox capacity, it groups visits by row count and both candidate job counts, so alternating
+  splits with the same covered count keep independent timings. After four pairs, the device uses the faster
+  split and rechecks a pair every 32 visits. A late or refused trial needs a successful probe before
+  it can win again. Only the job displacing the last fill records a deferral. With decode counts, this is
+  the most frequently routed of the eligible single-row misses. After that first probe, the clock can
+  keep choosing to defer its fill until another CPU visit would cost more in total than one copy.
+  The next use then requests a slot.
 - **Forced hybrid.** `expert_cache_cpu_share` sets the fraction of misses in thousandths (0 to 1000,
   default 500), rounded to the nearest expert. Setting the share alone disables automatic splitting.
   Zero keeps all misses on the GPU.
@@ -1015,7 +1027,7 @@ where last use alone held 5.9% and took 1,211; 2,000 slots held 62.3% against 60
 same.
 
 `cuda_bench expert_cache` times the launches. On that RTX 5070 Ti a layer's plan and its empty copies take 3.5 us where
-every routed expert is on the device. Experts of 3.54 MB come in at 48 to 53 GB/s from 8 blocks to 256 alike (4 blocks:
+every routed expert is on the device. With the former 16-bit scale layout, experts of 3.54 MB come in at 48 to 53 GB/s from 8 blocks to 256 alike (4 blocks:
 35 to 38) and leave at 47 to 52 from 4 blocks up, where the copy engine moves 53 to 56 either way.
 
 The copies' blocks are the fewest that run at the link's rate or near it, for the rest of the device is the GEMMs': 16 in
