@@ -1719,6 +1719,25 @@ void test_layout_move_lays_out_cpu_mlps() {
     check(std::fabs(bounced - still - (copy_ms + layout_ms)) < 1e-9,
           "a pageable copy: the CPU bounces it before it lays the MLP out");
   }
+  sp.vmm = VmmCostModel{2 * kMiB, 0.1, 0.2, 0.3};
+  const auto off = plan_of3(false, false, FLYX_RES_HOST_PINNED);
+  const auto on = plan_of3(false, true, FLYX_RES_HOST_PINNED);
+  check(std::fabs(layout_round_trip_ms(off, on, sp, fits) - 2 * still - copy_ms - 32 * 0.6) < 1e-9,
+        "returning 64 MiB and giving it up again pays for one map, access and unmap per granule");
+  const auto one_way = layout_move_ms(off, on, sp, fits);
+  auto swapped = off;
+  swapped.walk_plan.keep[0] = Keep::resident;
+  const auto exchange = layout_round_trip_ms(swapped, on, sp, fits);
+  sp.vmm->create_release_ms_per_granule = 0.5;
+  check(std::fabs(layout_round_trip_ms(off, on, sp, fits) - 2 * still - copy_ms - 32 * 1.1) < 1e-9,
+        "only the new physical handles pay one create and release each");
+  check(std::fabs(layout_round_trip_ms(off, on, sp, fits, 17 * kMiB) -
+                  layout_round_trip_ms(off, on, sp, fits) + 8 * 0.4) < 1e-9 &&
+            std::fabs(layout_round_trip_ms(off, on, sp, fits, 128 * kMiB) - 2 * still - copy_ms - 32 * 0.7) < 1e-9 &&
+            layout_round_trip_ms(swapped, on, sp, fits, 128 * kMiB) == exchange,
+        "preparation credits map and access only for whole new pages, never for an exchange");
+  check(layout_round_trip_ms(swapped, on, sp, fits) == exchange && layout_move_ms(off, on, sp, fits) == one_way,
+        "a same-size exchange and ordinary layout prices keep their pooled handles");
 }
 
 MoeShape block_drafter_shape() {
@@ -4449,6 +4468,50 @@ void test_prices_in_terms() {
         "  priced alike, or none installed: unchanged to the bit");
 }
 
+void test_recovery_window() {
+  const DecodeRecovery small{.saved_ms = 2, .move_ms = 10, .saved_per_token_ms = 2};
+  RecoveryWindow window;
+  window.observe(512 * kMiB);
+  check(window.could_pay(1, 1), "without a quote even a short reply may be worth checking");
+  window.quote(small);
+  check(!window.could_pay(5, 100) && !window.could_pay(100, 10) && window.could_pay(6, 11),
+        "an early check needs both enough tokens at the quoted saving and enough time before the poll");
+  window.note_tokens(3);
+  window.observe(513 * kMiB);
+  window.quote(small);
+  window.quote(small);
+  check(!window.earned({}), "polls and prompt quotes cannot earn a move without decoding");
+  window.quote({.move_ms = 8, .saved_per_token_ms = 1});
+  window.note_tokens(1);
+  check(!window.earned({}), "a revised price applies only to new tokens");
+  window.note_tokens(1);
+  check(window.earned({}) && !small.pays(), "only admission may spend the loss over several short replies");
+  const ReplyObjective streamed{.first_output_weight = kChatFirstOutputWeight};
+  check(!window.earned(streamed), "admission prices the wait for the new request's first output");
+  window.note_tokens(7, streamed.ms_weight(false));
+  window.note_tokens(2, streamed.ms_weight(true));
+  check(!window.earned(streamed), "work after first output no longer gets its weight");
+  window.note_tokens(1, streamed.ms_weight(true));
+  check(window.earned(streamed) && !window.could_pay(1, 100),
+        "a stream of short replies can earn growth at admission but cannot buy an early check");
+  window.observe(1024 * kMiB);
+  window.note_tokens(20);
+  check(!window.priced() && !window.earned({}), "a different amount of room needs its own quote and work");
+  window.quote(small);
+  window.note_tokens(5);
+  check(window.priced() && window.earned({}), "the new window can pay independently");
+  window.observe(0);
+  window.observe(1024 * kMiB);
+  window.quote(small);
+  check(!window.earned({}), "returning room cannot spend work from before the drop");
+  window.note_tokens(4);
+  window.quote({});
+  window.note_tokens(10);
+  window.quote(small);
+  window.note_tokens(1);
+  check(!window.earned({}), "a layout that no longer gains forgets the loss and earns nothing");
+}
+
 // The sessions decoding together weighed on a load of several layouts (UnifiedPlanner::weigh_decode_layouts):
 // BlockDrafterRig with 3.1 GiB of dense weights on a card of 2 GiB, whose link copies twice as fast as the GPU reads in
 // place, so that one session's layouts stream what two sessions' read in place; no prior ranks its experts, so that a
@@ -4518,6 +4581,74 @@ void test_sessions_weighing_with_drafter() {
     const auto less = weigh(kGiB);
     check(less.taken && less.install && !less.weighed() && !weigh(kGiB).taken,
           "a smaller session budget displaces weights before decoding and refreshes prices only once");
+  }
+
+  // Before the next poll only the reply at hand can pay to take memory back.
+  {
+    UnifiedPlanner changed;
+    changed.start_workload(true, 7, lookups, 0.0);
+    changed.take_decode_layouts(first, rounds, kSolveMs);
+    auto room = base.state.budgets;
+    room.device_bytes = 8 * kGiB;
+    const double floor_ms = 2 * (kLayoutGraphRecaptureMs + kSolveMs);
+    const auto price = [&](int tokens, double until_poll_ms = HUGE_VAL, int given = 0) {
+      return changed.price_decode_recovery(base, room, {.budget = tokens, .given = given}, until_poll_ms, rounds,
+                                           cache_layers, {});
+    };
+    DecodeHomeChoice choice;
+    check(changed.recovery_can_pay(choice, HUGE_VAL), "a missing price leaves the full recovery quote available");
+    check(!changed.recovery_can_pay(choice, floor_ms), "an imminent poll precludes recovery even without a price");
+    choice.drafters.emplace().priced = 1.0;
+    choice.weighing.ahead = floor_ms + 2;
+    choice.weighing.who.unshown_tokens = 1;
+    check(changed.recovery_can_pay(choice, HUGE_VAL), "the visible reply can cover the fixed cost of recovery");
+    check(!changed.recovery_can_pay(choice, floor_ms + 1), "the wait for first output eats into the lead on the poll");
+    choice.weighing.ahead -= 1;
+    check(!changed.recovery_can_pay(choice, HUGE_VAL), "no early check when even free remaining rounds cannot repay the move");
+    check(!price(4096).pays(), "a token limit alone promises no decode work");
+    check(price(4096, HUGE_VAL, 1024).pays(), "a long first reply need not wait for a completed one");
+    check(!price(1, HUGE_VAL, 1024).pays(), "past tokens cannot buy the move at the end of a long reply");
+    changed.generation_decoded(4096, 1024);
+    check(!price(1).pays(), "a short reply cannot pay for moving weights both ways");
+    const auto full = price(4096), limited = price(4096, floor_ms + 1);
+    check(full.pays(), "a long reply can pay for returning to the larger layout before the poll");
+    PlanRequest request = base;
+    changed.decode_round().stamp(&request);
+    const auto from = changed.solve_decode_layout(request, post_ctx, false);
+    request.state.budgets = room;
+    request.state.decode_budgets = room;
+    const auto to = changed.solve_decode_layout(request, post_ctx, false);
+    const auto rate = [&](const UnifiedPlan& p) {
+      return layout_rate(rounds, price_layout_rounds(rounds, p, *p.manifest, kLayoutPriceContext, cache_layers), {});
+    };
+    const double saving = 1.0 / rate(from) - 1.0 / (rate(to) * (1.0 - kUntriedLead));
+    check(near_to(full.saved_per_token_ms, saving) && near_to(full.saved_ms, 4096 * saving) &&
+              near_to(full.move_ms, 2 * kSolveMs + layout_round_trip_ms(from, to, rig.hw, base.dense_cpu_fits)),
+          "recovery discounts the untried rate and pays for solving each leg");
+    KeySet fixed;
+    for (const auto& o : to.manifest->objects) fixed.insert(object_key_of(o));
+    const auto ring = changed.price_decode_recovery(base, room, {.budget = 4096}, HUGE_VAL, rounds, cache_layers, fixed);
+    check(full.arena_bytes > ring.arena_bytes && full.arena_bytes <= to.held_peak_bytes &&
+              ring.arena_bytes == whole_granules(align_pool_slot(to.decode_ring_bytes), base.state.held_granule_bytes),
+          "only the ring needs pool space if all resident weights have fixed addresses");
+    const auto vmm = rig.hw.vmm;
+    rig.hw.vmm = VmmCostModel{2 * kMiB, 1e-6, 1e-6, 1e-6};
+    const auto fast = price(4096);
+    rig.hw.vmm->create_release_ms_per_granule = 0.5;
+    const auto slow = price(4096);
+    rig.hw.vmm = VmmCostModel{2 * kMiB, 1e-6, 0.5, 1e-6};
+    const auto slow_return = price(4096);
+    rig.hw.vmm = vmm;
+    check(fast.pays() && !fast.prepare && slow.pays() && slow.prepare && fast.arena_bytes == slow.arena_bytes,
+          "prepare when growing the pool outlasts a round on the old layout");
+    check(slow_return.pays() && slow_return.prepare, "cheap mapping alone cannot justify a long unmap");
+    check(limited.saved_ms > 0 && limited.saved_ms < full.saved_ms && limited.move_ms == full.move_ms && !limited.pays(),
+          "only the work done before the next poll counts toward the same round trip");
+    check(price(4096, 0).move_ms == 0, "no speculative solve at the poll deadline");
+    check(changed.entered_layout() == int(in) && changed.prepared_layouts()[in].device_need == first[in].device_need,
+          "pricing a return does not install it");
+    room = base.state.budgets;
+    check(!price(4096).pays(), "room that buys no placement change pays nothing");
   }
 
   // Another program gave memory back. A lone layout still fits, borrows nothing and has not run a round yet.
@@ -4978,6 +5109,7 @@ int main(int argc, char** argv) {
   test_prices_in_terms();
   test_prepared_decode_layouts();
   test_load_layouts();
+  test_recovery_window();
   test_sessions_weighing_with_drafter();
   test_bound_layout_fits_the_budget();
   test_moe_scale(dump, have_expect ? &expect : nullptr);

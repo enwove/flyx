@@ -665,10 +665,8 @@ int check_cpu_ref_objects(const flyx_res_object* objects, uint32_t n_objects, co
 
 void fill_cpu_ref_outputs(flyx_res_vmm_cost* out_vmm_cost, uint32_t* out_active_classes_mask) {
   if (out_vmm_cost) {
+    *out_vmm_cost = {};
     out_vmm_cost->granule_bytes = 2ull << 20;
-    out_vmm_cost->map_ms_per_granule = 0.0;
-    out_vmm_cost->unmap_ms_per_granule = 0.0;
-    out_vmm_cost->access_ms_per_granule = 0.0;
   }
   if (out_active_classes_mask) {
     *out_active_classes_mask = 0xFFFu;
@@ -805,6 +803,7 @@ const flyx_backend_api kApi = {
     place_weights,
     enter_prefill,
     enter_decode,
+    nullptr,  // prepare_decode_growth: no device arena
     nullptr,  // prefill_carried_workspace
     nullptr,  // last_pass_telemetry
     cold_layer_caps,

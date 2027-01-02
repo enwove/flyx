@@ -5,6 +5,10 @@
 #include <algorithm>
 #include <utility>
 
+#include "core/plan/budget.h"
+#include "core/plan/manifest_objects.h"
+#include "core/plan/prefill_layout.h"
+
 namespace flyx::plan {
 
 ReplyEstimates reply_estimates(const DecodeMeasurements& m) {
@@ -301,6 +305,99 @@ bool UnifiedPlanner::weighing_due(const WeighingAt& at) const {
   return (at.move_waits && at.first_output_shown) || (trial_at > 0 && rounds_read_ >= trial_at);
 }
 
+namespace {
+const std::vector<DenseCpuFit>& cpu_fits(const LayoutRounds& rounds) {
+  static const std::vector<DenseCpuFit> none;
+  return rounds.dense_cpu ? *rounds.dense_cpu : none;
+}
+}  // namespace
+
+void RecoveryWindow::observe(uint64_t extra_bytes) {
+  // Compare with the first reading, so several small changes can't hide a large one.
+  if (extra_bytes && extra_bytes_ && !device_budget_move(extra_bytes_, extra_bytes)) return;
+  *this = {};
+  extra_bytes_ = extra_bytes;
+}
+
+void RecoveryWindow::quote(const DecodeRecovery& price) {
+  if (!extra_bytes_) return;
+  per_token_ms_ = price.saved_per_token_ms;
+  move_ms_ = price.move_ms;
+  if (!(per_token_ms_ > 0.0 && move_ms_ > 0.0)) per_token_ms_ = move_ms_ = lost_ms_ = 0.0;
+}
+
+bool UnifiedPlanner::recovery_can_pay(const DecodeHomeChoice& choice, double until_poll_ms) const {
+  // Even free rounds can only save time between showing the first output and the next
+  // poll or the end of this reply, whichever comes first. A lone layout may have no price.
+  if (!choice.drafters || !(choice.drafters->priced > 0.0)) return recovery_can_pay(until_poll_ms);
+  const auto& w = choice.weighing;
+  const double rate = choice.drafters->priced;
+  return std::min(until_poll_ms, w.ahead / rate) - w.who.unshown_tokens / rate > recovery_floor_ms();
+}
+
+DecodeRecovery UnifiedPlanner::price_decode_recovery(PlanRequest here, PrefillBudgets room, const DecodeHome& reply,
+                                                     double until_poll_ms, const LayoutRounds& rounds,
+                                                     const std::vector<int>& cache_layers, const KeySet& fixed_weights,
+                                                     uint64_t prepared_bytes) {
+  if (!recovery_can_pay(until_poll_ms)) return {};
+  // A long reply in progress can already exceed the mean of the completed ones (or be the first).
+  auto estimates = reply_estimates();
+  estimates.reply_tokens = std::max(estimates.reply_tokens, double(reply.given));
+  const int tokens = int(std::min<int64_t>(reply.budget, here.work.max_ctx - here.work.pos_begin + 1));
+  const double ahead = tokens_ahead(estimates, tokens);
+  if (!(ahead > 0.0)) return {};
+  const auto in = decode_round();
+  in.stamp(&here);
+  const auto end = here.work.post_ctx();
+  const auto from = solve_decode_layout(here, end, /*use_cache=*/false);
+  if (!from.ok) return {};
+  here.state.budgets = room;
+  here.state.decode_budgets = room;
+  const auto to = solve_decode_layout(here, end, /*use_cache=*/false);
+  if (!to.ok || holds_all_of(from, to)) return {};
+
+  // Price the same rounds on both placements. No past loss buys the move: memory may be taken
+  // again at the very next prompt, so this reply must cover both transitions.
+  const auto mix = whole_mix(choices_.recent);
+  const auto prices = [&](const UnifiedPlan& p) {
+    return price_layout_rounds(rounds, p, *p.manifest, kLayoutPriceContext, cache_layers, in.sessions);
+  };
+  const auto old = prices(from), fresh = prices(to);
+  const double current = layout_rate(rounds, old, mix, in.sessions);
+  const double next = layout_rate(rounds, fresh, mix, in.sessions) * (1.0 - kUntriedLead);
+  if (!(current > 0.0 && next > current)) return {};
+  // The destination may preserve holes, but even a complete repack needs this much.
+  const auto compact = [&](const UnifiedPlan& p) {
+    uint64_t packed = align_pool_slot(p.decode_ring_bytes);
+    for (const auto& o : p.manifest->objects)
+      if (in_packed_pool(p.walk_plan, o, here.state.active_classes_mask) && !fixed_weights.contains(object_key_of(o)))
+        packed += align_pool_slot(o.bytes);
+    return whole_granules(packed, here.state.held_granule_bytes);
+  };
+  const auto arena = compact(to);
+  // Preparing even one page keeps the old placement for at least one more round.
+  // Stage only when adding or returning the new pages would itself take longer
+  // than an ordinary round. The round trip below still charges for both legs.
+  bool prepare = false;
+  if (const auto& v = rounds.speeds->vmm; v && v->valid()) {
+    double shortest = HUGE_VAL;
+    for (const auto* group : {&old.ms, &old.stop_ms, &old.lookup_ms})
+      for (double ms : *group) shortest = std::min(shortest, ms);
+    const auto pages = ceil_granules(arena - std::min(arena, compact(from)), v->granule_bytes);
+    prepare = double(pages) * std::max(v->grow_page_ms(), v->return_page_ms()) > shortest;
+  }
+  // At the poll the old placement can recover too. Only price the tokens it would have
+  // decoded by then, even when the new placement could finish the reply sooner.
+  const double before_poll = std::min(ahead, until_poll_ms * current);
+  const double per_token = 1.0 / current - 1.0 / next;
+  return {.saved_ms = before_poll * per_token,
+          .move_ms = layout_round_trip_ms(from, to, *rounds.speeds, cpu_fits(rounds), prepared_bytes) +
+                     2 * decode_solve_ms_,
+          .saved_per_token_ms = per_token,
+          .arena_bytes = arena,
+          .prepare = prepare};
+}
+
 MoveTiming UnifiedPlanner::weigh_sessions(const DecodeHome& home, PlanRequest here,
                                           const std::function<const LayoutRounds&()>& rounds,
                                           const LayoutTimes& times, SessionRentals* rentals, DecodeHomeChoice* choice) {
@@ -316,7 +413,6 @@ MoveTiming UnifiedPlanner::weigh_sessions(const DecodeHome& home, PlanRequest he
   UnifiedPlan to = solve_decode_layout(there, post_ctx);
   if (!from.ok || !to.ok || !from.manifest || !to.manifest) return MoveTiming::stay;
   const LayoutRounds& r = rounds();
-  const std::vector<DenseCpuFit> no_fits;
   // Both for the sessions that decoded together, on the layers the published expert cache serves, as the prepared
   // layouts are priced (price_published_layouts).
   const auto priced = [&](const UnifiedPlan& p) {
@@ -324,7 +420,7 @@ MoveTiming UnifiedPlanner::weigh_sessions(const DecodeHome& home, PlanRequest he
   };
   const SessionsQuote quote{.current = priced(from),
                             .measured = priced(to),
-                            .move_ms = layout_move_ms(from, to, *r.speeds, r.dense_cpu ? *r.dense_cpu : no_fits)};
+                            .move_ms = layout_move_ms(from, to, *r.speeds, cpu_fits(r))};
   const LayoutChoice weighing = weigh_session_layouts(quote, current, decode_solve_ms_, choice->weighing, r, rentals);
   choice->sessions = weighing;
   if (weighing.timing != MoveTiming::now) return weighing.timing;
@@ -384,8 +480,6 @@ std::vector<PreparedLayout> UnifiedPlanner::prepare_decode_layouts(const PlanReq
   // Before a layout is published, each on the layers its solve gave the expert cache.  Priced without them, a fresh
   // load's rounds read every cold expert they route to over the bus, a cost the layouts share that hides what the
   // drafter's place makes them differ by.
-  const std::vector<DenseCpuFit> no_fits;
-  const std::vector<DenseCpuFit>& fits = rounds.dense_cpu ? *rounds.dense_cpu : no_fits;
   for (size_t i = 0; i < layouts.size(); ++i) {
     PreparedLayout& l = layouts[i];
     l.graphs = {req.state.graph_room, l.plan.lent_graph_bytes, round_graph_bits(l.plan)};
@@ -393,7 +487,7 @@ std::vector<PreparedLayout> UnifiedPlanner::prepare_decode_layouts(const PlanReq
                           cache_layers ? *cache_layers : l.plan.expert_cache_layers);
     l.move_ms.assign(layouts.size(), 0.0);
     for (size_t j = 0; j < layouts.size(); ++j)
-      if (j != i) l.move_ms[j] = layout_move_ms(l.plan, layouts[j].plan, *rounds.speeds, fits);
+      if (j != i) l.move_ms[j] = layout_move_ms(l.plan, layouts[j].plan, *rounds.speeds, cpu_fits(rounds));
   }
   return layouts;
 }

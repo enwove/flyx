@@ -85,7 +85,13 @@ void BackedRange::map(const std::vector<size_t>& slots, VmmStats* stats, bool op
       const GranuleRange from{slots[n], 0};
       do {
         const auto t0 = vmm::Clock::now();
-        check(vmm::driver().map(at(slots[n]), gran, 0, handles[n], 0), "mapping", name_);
+        const auto rc = vmm::driver().map(at(slots[n]), gran, 0, handles[n], 0);
+        if (rc == CUDA_ERROR_OUT_OF_MEMORY) {
+          const auto detail = std::string("paged VMM: mapping ") + name_;
+          if (pool_->is_host()) throw OutOfHostMemory(detail);
+          throw OutOfDeviceMemory(detail);
+        }
+        check(rc, "mapping", name_);
         if (stats) {
           stats->map_calls += 1;
           stats->map_granules += 1;

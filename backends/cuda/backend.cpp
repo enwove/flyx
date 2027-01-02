@@ -685,6 +685,7 @@ const flyx_backend_api kApi = {
     place_weights,
     enter_prefill,
     enter_decode,
+    prepare_decode_growth,
     prefill_carried_workspace,
     last_pass_telemetry,
     cold_layer_caps,

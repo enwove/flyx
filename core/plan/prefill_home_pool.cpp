@@ -127,8 +127,11 @@ double HomePool::repack_ms(const ResourceManifest& m, const WalkPlan& wp, const 
   const uint64_t g = st.held_granule_bytes;
   const uint64_t ceiling = packed_pool_ceiling(m, wp, wr, min_device_budget(budgets.device_bytes, st.decode_budgets),
                                                st.active_classes_mask, g);
-  // With a resident added, the publish places no arena beside the slots at all.
-  if (r.added_bytes == 0 && prefill_arena_offset(taken_, r.kept, wr.stream_arena_bytes, ceiling)) return 0.0;
+  if (r.added_bytes == 0) {
+    if (prefill_arena_offset(taken_, r.kept, wr.stream_arena_bytes, ceiling)) return 0.0;
+  } else if (prefill_beside_slots(*manifest_, r.pool, taken_, r.kept, wr.stream_arena_bytes, ceiling)) {
+    return 0.0;
+  }
   const PoolLayout next = build_prefill_resident_slots(*manifest_, r.pool, wr.stream_arena_bytes, &slots_,
                                                        roomy_end(r, wr.stream_arena_bytes, g, ceiling), ceiling);
   if (!next.valid) return 0.0;

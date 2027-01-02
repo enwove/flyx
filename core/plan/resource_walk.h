@@ -128,12 +128,17 @@ struct ReuseGap {
 };
 
 // Backend-supplied measured per-granule VMM costs (uniform 1-granule PagePool handles; on WDDM cuMemUnmap and
-// cuMemSetAccess scale linearly with granule count rather than call count). All fields must be > 0 when supplied.
+// cuMemSetAccess scale linearly with granule count rather than call count). The three mapping costs must be positive.
 struct VmmCostModel {
   uint64_t granule_bytes = 0;
   double map_ms_per_granule = 0.0;
   double unmap_ms_per_granule = 0.0;
   double access_ms_per_granule = 0.0;
+  double create_release_ms_per_granule = 0.0;  // only when the physical pool grows and shrinks again
+
+  // Bound either leg separately with the joint price. A round trip charges it only once.
+  double grow_page_ms() const { return map_ms_per_granule + access_ms_per_granule + create_release_ms_per_granule; }
+  double return_page_ms() const { return unmap_ms_per_granule + create_release_ms_per_granule; }
 
   bool valid() const {
     return granule_bytes > 0 && map_ms_per_granule > 0.0 && unmap_ms_per_granule > 0.0 &&

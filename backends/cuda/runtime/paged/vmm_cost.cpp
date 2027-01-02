@@ -31,12 +31,14 @@ flyx_res_vmm_cost measure(int device, size_t granule) {
     if (handle) api.release(handle);
     if (va) api.free_va(va, granule);
   };
-  Samples map{}, access{}, unmap{};
+  Samples map{}, access{}, unmap{}, create_release{};
   try {
     va = vmm::reserve(granule);
-    handle = vmm::create(granule, /*host=*/false, device);
     for (size_t i = 0; i < kSamples; ++i) {
       auto start = vmm::Clock::now();
+      handle = vmm::create(granule, /*host=*/false, device);
+      create_release[i] = vmm::elapsed_ms(start);
+      start = vmm::Clock::now();
       vmm::check(api.map(va, granule, 0, handle, 0), "probing VMM map");
       map[i] = vmm::elapsed_ms(start);
       mapped = true;
@@ -47,6 +49,10 @@ flyx_res_vmm_cost measure(int device, size_t granule) {
       vmm::check(api.unmap(va, granule), "probing VMM unmap");
       unmap[i] = vmm::elapsed_ms(start);
       mapped = false;
+      start = vmm::Clock::now();
+      vmm::check(api.release(handle), "probing VMM release");
+      handle = 0;
+      create_release[i] += vmm::elapsed_ms(start);
     }
   } catch (...) {
     give_back();
@@ -58,6 +64,7 @@ flyx_res_vmm_cost measure(int device, size_t granule) {
   cost.map_ms_per_granule = typical_ms(map);
   cost.access_ms_per_granule = typical_ms(access);
   cost.unmap_ms_per_granule = typical_ms(unmap);
+  cost.create_release_ms_per_granule = typical_ms(create_release);
   return cost;
 }
 

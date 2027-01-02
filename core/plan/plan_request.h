@@ -446,6 +446,10 @@ uint64_t exchange_vmm_granules(uint64_t added, uint64_t evicted, const HardwareS
 double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds,
                       const std::vector<DenseCpuFit>& fits);
 
+// Both publishes. Pages already prepared still have to be unmapped and their physical handles returned.
+double layout_round_trip_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds,
+                            const std::vector<DenseCpuFit>& fits, uint64_t prepared_bytes = 0);
+
 // Whether decode layout `a` serves every round at least as well as `b` by where it keeps the weights: each weight `b`
 // keeps on the device, `a` keeps there too and runs alike; each other weight, `a` holds on the device or keeps and runs
 // as `b` does (the cold experts split alike).  The rows each was solved for aside; both capture their rounds' own

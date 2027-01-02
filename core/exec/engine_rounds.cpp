@@ -174,14 +174,34 @@ std::string Engine::workload_text() const {
   return text;
 }
 
-plan::MoveTiming Engine::weigh_decode_layouts(plan::DecodeHome home) {
+plan::MoveTiming Engine::weigh_decode_layouts(plan::DecodeHome home, exec::DecodeGrowth* preparation) {
+  const bool recover = growth_ && home.prompt && !home.ended && home.budget > 0;
+  if (recover && home.first_output_shown) {
+    PrefillBudgetSnapshot now;
+    read_device_budget(now, {.reply = &home, .preparation = preparation});
+  }
   home.rounds = [this] { return layout_rounds(); };
   home.prices_at = prices_.at;
   home.cache_layers = plan_allocator_.expert_cache_live_layers();
   const plan::DecodeHomeChoice c = unified_planner_.weigh_decode_layouts(home);
   if (opt_.verbose) log_decode_home(c);
   if (c.taken) bump_decode_state_epoch();
-  if (c.install) install_round_prices(*c.install);
+  if (c.install) {
+    install_round_prices(*c.install);
+    // The old rate and the loss at that rate belonged to the displaced layout.
+    recovery_window_.quote({});
+    pricing_growth_ = false;
+  }
+  // A quote alone must not drain the pipeline. Check at the read that first shows
+  // output, just like a scheduled poll. Only an actual move needs a new decode home.
+  if (recover && preparation && !home.first_output_shown) {
+    // A parser can buffer the entire reply. Price its tokens for admission on the
+    // prompt's reading, once the layout those tokens will run on is known.
+    if (!recovery_window_.priced()) quote_growth(home, growth_->budget, HUGE_VAL, nullptr);
+    const double horizon = until_device_poll_ms();
+    preparation->check_on_show = recovery_window_.priced() && recovery_window_.could_pay(home.budget, horizon) &&
+                                 unified_planner_.recovery_can_pay(c, horizon);
+  }
   return c.timing();
 }
 

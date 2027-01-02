@@ -156,6 +156,8 @@ void Generation::begin_rounds(bool more) {
   decide_anew();
   tokens_until_shown_ = e_->unified_planner().reply_estimates().tokens_until_shown;
   trace_read_ms_ = 0;
+  trace_completed_ns_ = 0;
+  longest_gap_ = {};
   launching_ = more;
   if (s_->disk_cache()) next_disk_stage_ = (int64_t(n_) / kAnchorTokens + 1) * kAnchorTokens;
   phase_ = Phase::kRounds;
@@ -395,6 +397,19 @@ bool Generation::round(bool wait, bool* busy) {
     return true;
   }
   if (in_flight_ == 0) return finish_up();
+  // Only spend the oldest round's unexpired time. A ready result, capture or another
+  // request takes precedence. Never count the same launch twice on a polling worker.
+  if (preparation_.active() && !preparation_.complete() && launched && alone_ && !batched_) {
+    auto& first = launched_[0];
+    if (!first.job.captured && !device_ready()) {
+      // A queued round can have spent its full price waiting behind the previous one.
+      const double deadline = std::max(first.job.launched_ms, first.began_ms) +
+                              s_->rounds().price(first.round, first.at);
+      const int rc = e_->prepare_growth(preparation_, deadline);
+      if (rc < 0) return refused("prepare_decode_growth", rc);
+      if (device_ready()) first.held = true;
+    }
+  }
   if (!wait && !device_ready()) {  // the oldest round is still running
     *busy = !launched;
     return true;
@@ -410,7 +425,10 @@ bool Generation::round(bool wait, bool* busy) {
   const flyx_token_logprob* const lps = req_.logprobs ? read.logprobs : nullptr;
   const int bad = rejected(read.r, again);
   if (bad >= 0) return choose_again(read.r, bad, lps);
+  const int before = emitted_;
   if (!deliver(read.r, lps) || read.r.stopped) launching_ = false;
+  // The round that first showed output still ran while the reader was waiting.
+  if (unified_active_) e_->note_growth_work(emitted_ - before, objective_.ms_weight(shown_noted_));
   note_shown();
   if (launching_ && next_disk_stage_ && s_->state_pos() >= next_disk_stage_) stage_due_ = true;
   if (launching_ && unified_active_) check_home();
@@ -478,6 +496,22 @@ bool Generation::read_round(ReadRound* out) {
     }
   }
   out->interval_ms = read_at - (trace_read_ms_ > 0 ? trace_read_ms_ : decoding_ms_);
+  if (e_->options().verbose) {
+    // Unlike a round price this includes idle time. Compare publication intervals only on the backend clock.
+    if (trace_read_ms_ > 0 && out->interval_ms > longest_gap_.interval_ms) {
+      const auto done = out->r.completed_ns;
+      longest_gap_ = {.interval_ms = out->interval_ms,
+                      .read_ms = read_at - asked_at,
+                      .launch_age_ms = read_at - was.job.launched_ms,
+                      .publication_ms = trace_completed_ns_ && done > trace_completed_ns_
+                                            ? double(done - trace_completed_ns_) * 1e-6
+                                            : 0.0,
+                      .emitted = emitted_,
+                      .queued = in_flight_,
+                      .captured = was.job.captured};
+    }
+    trace_completed_ns_ = out->r.completed_ns;
+  }
   can_time_round_ = true;
   decide_anew();
   turn_from_ms_ = read_at;
@@ -608,6 +642,13 @@ bool Generation::finish_up() {
   result_.stop_string = reply_.stop_string();
   flyx_usage& u = result_.usage;
   u.decode_ms = os::now_ms() - decoding_ms_;
+  if (longest_gap_.interval_ms > 0) {
+    const auto& g = longest_gap_;
+    log::info("flyx: longest decode gap after %d tokens: %.2f ms (before read %.2f, read %.2f, since launch %.2f, "
+              "between backend publications %.2f, queued %d, captured %d)",
+              g.emitted, g.interval_ms, g.interval_ms - g.read_ms, g.read_ms, g.launch_age_ms, g.publication_ms,
+              g.queued, int(g.captured));
+  }
   if (memory_moved_) {  // rounds that waited for the pages Windows moved
     forget_round_times();
     s_->rounds().forget_ratios();

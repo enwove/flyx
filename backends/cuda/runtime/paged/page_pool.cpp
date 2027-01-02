@@ -317,26 +317,29 @@ void PagePool::reserve_idle(size_t bytes, VmmStats* stats) {
   if (newly_created > 0) notify_delta_locked(int64_t(newly_created));
 }
 
-void PagePool::trim(size_t target_free_bytes, VmmStats* stats) {
+void PagePool::trim(size_t target_free_bytes, VmmStats* stats, size_t max_bytes) {
+  max_bytes -= max_bytes % granule_;
+  if (!max_bytes) return;
   if (target_free_bytes == 0) {
     ReclaimCallback cb;
     {
       std::lock_guard<std::mutex> lock(mu_);
       cb = on_reclaim_;
     }
-    if (cb) cb(std::numeric_limits<size_t>::max(), stats);
+    if (cb) cb(max_bytes, stats);
   }
-  size_t excess = 0;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
+  // Check the same bound under the lock both times. Other borrowers may return
+  // their pages while the holder unmaps its tail with the pool unlocked.
+  const auto excess = [&] {
     const size_t idle = free_bytes_ + held_bytes_;
-    excess = idle > target_free_bytes ? idle - target_free_bytes : 0;
-  }
-  ask_holder(excess, stats);  // the free handles and those at rest go first, the held ones only past them
-  std::lock_guard<std::mutex> lock(mu_);
-  const size_t idle = free_bytes_ + held_bytes_;
-  if (idle <= target_free_bytes) return;
-  release_idle_locked(idle - target_free_bytes, stats);
+    return idle > target_free_bytes ? std::min(idle - target_free_bytes, max_bytes) : 0;
+  };
+  std::unique_lock lock(mu_);
+  const size_t need = excess();
+  lock.unlock();
+  ask_holder(need, stats);
+  lock.lock();
+  if (const size_t bytes = excess()) release_idle_locked(bytes, stats);
 }
 
 void PagePool::set_cap_bytes(size_t cap_bytes) {

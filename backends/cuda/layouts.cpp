@@ -6,6 +6,7 @@
 #include "backends/cuda/runtime/paged/class_bindings.h"
 #include "backends/cuda/runtime/paged/expert_cache.h"
 #include "backends/cuda/runtime/paged/kept_state.h"
+#include "backends/cuda/runtime/paged/vmm.h"
 
 #include <algorithm>
 #include <chrono>
@@ -441,5 +442,54 @@ int place_weights(flyx_bmodel* m, const flyx_res_layout* layout) {
 int enter_prefill(flyx_bmodel* m, const flyx_res_pass_plan* plan) { return enter_plan(m, plan, kPrefillPhase); }
 
 int enter_decode(flyx_bmodel* m, const flyx_res_pass_plan* plan) { return enter_plan(m, plan, kDecodePhase); }
+
+int prepare_decode_growth(flyx_bmodel* m, uint64_t target_arena_bytes, uint64_t pool_limit_bytes,
+                          uint64_t step_bytes, uint64_t* ready_bytes) try {
+  if (!m || !ready_bytes) return fail("prepare_decode_growth: missing model or output");
+  *ready_bytes = 0;
+  if (device_lost()) return fail_device_lost();
+  // A launch has released these locks by the time its kernels run. Only the unused tail changes:
+  // no drain, change of bindings, or invalidation of graphs using the published prefix.
+  std::unique_lock residency(m->residency_mu);
+  std::lock_guard lock(m->prefill_mu);
+  if (!m->paged || !m->paged->has_plan() || m->paged->plan_phase() != kDecodePhase) return 1;
+  auto& pool = m->paged->device_pool();
+  auto& arena = m->paged->objects().arena();
+  const auto usage = pool.usage();
+  // As in memory(), external loans are already charged to their owners. Held pages are idle,
+  // counted in the pool and available to a K/V draw between any two calls.
+  const size_t external = m->external_pool_bytes.load(std::memory_order_relaxed);
+  const size_t active = usage.lent - std::min(usage.lent, external);
+  const size_t room = pool_limit_bytes > active ? size_t(pool_limit_bytes - active) : 0;
+  const size_t granule = pool.granule();
+  if (!target_arena_bytes && step_bytes && usage.idle > room) pool.trim(room, nullptr, step_bytes);
+  const size_t mapped = arena.mapped_bytes();
+  const size_t ready = mapped + arena.held_bytes();
+  *ready_bytes = ready;
+  if (!target_arena_bytes) return 0;
+  if (active + usage.idle > pool_limit_bytes || target_arena_bytes > arena.va_bytes()) return 1;
+  if (target_arena_bytes <= ready) return 0;
+  const size_t target = vmm::round_up(size_t(target_arena_bytes), granule);
+  const size_t step = size_t(step_bytes / granule) * granule;
+  if (target - mapped > room || !step) return 1;
+  const size_t next = ready + std::min(target - ready, step);
+  const size_t needed = next - mapped;
+  if (needed > usage.idle && needed - usage.idle > device_spare(pieces_floor())) return 1;
+  try {
+    arena.ensure(next);
+  } catch (...) {
+    // ensure takes the held run before acquiring new pages. Restore it even on a partial allocation.
+    arena.shrink(mapped);
+    pool.trim(usage.idle, nullptr, next - ready);
+    throw;
+  }
+  arena.shrink(mapped);
+  *ready_bytes = mapped + arena.held_bytes();
+  return 0;
+} catch (const OutOfDeviceMemory&) {
+  return 1;
+} catch (const std::exception& e) {
+  return fail_exception(e, "prepare_decode_growth: ");
+}
 
 }  // namespace flyx::cuda
