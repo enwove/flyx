@@ -67,16 +67,21 @@ FLYX_SPLIT_HD inline bool cache_rates(const flyx_cold_split& p) {
   return p.gpu_read_ns && p.cpu_read_ns && p.cpu_route_ns && p.shared_cpu_ns && p.shared_gpu_ns;
 }
 
-// The cache starts copying before CPU work is published. Count only those copies as overlap,
-// never the later GEMMs. Even at the GPU's solo rate the remaining fills must hide the CPU's
-// wake, shared reads, routed arithmetic and return. The device can measure a neighbouring split at run time.
-// A null histogram prices the best case for decode, one pair for each distinct missing expert.
-FLYX_SPLIT_HD inline int choose_cache(flyx_cold_split p, int rows, int misses, int available_slots,
-                                      const int* job_rows, int limit) {
-  if (!cache_rates(p) || rows <= 0) return 0;
+// Compare the best split hidden by the fills with the fastest one by price.
+// A CPU job may finish last and still beat another copy. Keep the final
+// fill for the device's timed probe. A null histogram models distinct routes.
+struct CacheChoice {
+  int covered = 0;
+  int priced = 0;
+};
+
+FLYX_SPLIT_HD inline CacheChoice choose_cache(flyx_cold_split p, int rows, int misses, int available_slots,
+                                              const int* job_rows, int limit) {
+  CacheChoice choice;
+  if (!cache_rates(p) || rows <= 0) return choice;
   p.gpu_route_ns = 0;
   const uint32_t panel_route_ns = p.cpu_route_ns;
-  int winner = 0, pairs = 0;
+  int pairs = 0;
   uint64_t best = uint64_t(misses) * p.gpu_read_ns;
   for (int k = 1; k <= limit && k < misses; ++k) {
     pairs += job_rows ? job_rows[k - 1] : 1;
@@ -87,16 +92,19 @@ FLYX_SPLIT_HD inline int choose_cache(flyx_cold_split p, int rows, int misses, i
     const int inputs = pairs < rows ? pairs : rows;
     const uint64_t cpu = uint64_t(p.wake_ns) + p.serial_ns + uint64_t(inputs) * p.row_transfer_ns +
                          longer(uint64_t(k) * p.shared_cpu_ns, uint64_t(pairs) * p.cpu_route_ns);
-    // A hit protects its slot. Overflow misses are read in place later, not copied during the handoff.
+    // Overflow reads start later. Only actual fills can hide the handoff.
     const int fills = misses - k < available_slots ? misses - k : available_slots;
-    if (cpu > uint64_t(fills) * p.gpu_read_ns) break;
+    const bool covered = cpu <= uint64_t(fills) * p.gpu_read_ns;
+    if (!covered && misses > available_slots) break;
     const uint64_t t = cost(p, rows, 0, 0, misses, pairs, k, pairs);
     if (t < best) {
       best = t;
-      winner = k;
+      choice.priced = k;
+      // CPU work grows and fills shrink, so the covered prefixes come first.
+      if (covered) choice.covered = k;
     }
   }
-  return winner;
+  return choice;
 }
 #undef FLYX_SPLIT_HD
 

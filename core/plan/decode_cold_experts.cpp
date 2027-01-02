@@ -102,7 +102,7 @@ class ColdSplits {
     if (work == t_.facts.layer_work.end() || work->second.moe_flops_per_route <= 0.0) return;
     if (t_.object(t_.facts.experts.at(layer).front()).expert_count != 1) return;
     const flyx_cold_split costs = costs_of(layer);
-    if (cold_split::choose_cache(costs, 1, top_k, top_k, nullptr, std::min(top_k, interfaces::kHybridMaxJobs)))
+    if (cold_split::choose_cache(costs, 1, top_k, top_k, nullptr, std::min(top_k, interfaces::kHybridMaxJobs)).priced)
       state_split(layer, costs);
   }
 

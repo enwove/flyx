@@ -91,7 +91,7 @@ struct CacheModel {
         for (int s = 0; s < int(used.size()); ++s) free += available(s);
         most = cold_split::choose_cache(split->policy, split->rows, int(misses.size()),
                                         std::min(free, places - int(moves.size())), jobs.data(),
-                                        std::min(int(jobs.size()), kHybridMaxJobs));
+                                        std::min(int(jobs.size()), kHybridMaxJobs)).covered;
       }
       for (int i = 0; i < std::min(most, int(order.size())); ++i) handed[size_t(offset + order[size_t(i)])] = 1;
     }
@@ -617,32 +617,69 @@ void split_timing(flyx_cold_split policy) {
   CacheSplitTiming t;
   const int paired[] = {0, 1, 1, 0, 0, 1, 1, 0};
   for (int expected : paired) {
-    const int take = t.begin(1, 1, 0, 100);
+    const int take = t.begin(1, 1, 0, 1, 100);
     check(take == expected, "paired observations");
     t.finish(take ? 120 : 200, take, false);
   }
-  check(t.begin(2, 1, 0, 100) == 0, "independent row counts");
+  check(t.begin(2, 1, 0, 1, 100) == 0, "independent row counts");
   t.finish(200, 0, false);
-  check(t.begin(1, 3, 0, 100) == 0, "independent miss counts");
+  check(t.begin(1, 3, 0, 1, 100) == 0, "independent miss counts");
   t.finish(200, 0, false);
-  check(t.begin(1, 3, 1, 100) == 1, "restart the pair when the priced split changes");
+  check(t.begin(1, 3, 1, 2, 100) == 1, "restart the pair when the priced split changes");
   t.finish(200, 1, false);
-  check(t.begin(1, 1, 0, 100) == 1, "prefer the faster handoff");
+  check(t.begin(1, 1, 0, 1, 100) == 1, "prefer the faster handoff");
   t.finish(101, 0, false);
   check(!t.start && t.samples[0][0].visits == 8 && t.samples[0][0].ns[1] == 20, "ignore an unsent job");
   CacheSplitTiming refused = t;
-  check(refused.begin(1, 1, 0, 100) == 1, "retry an unsent job");
+  check(refused.begin(1, 1, 0, 1, 100) == 1, "retry an unsent job");
   refused.finish(101, 1, true);
   for (int i = 9; i < 32; ++i) {
-    check(refused.begin(1, 1, 0, 100) == 0, "a refusal cannot win even when copying slows down");
+    check(refused.begin(1, 1, 0, 1, 100) == 0, "a refusal cannot win even when copying slows down");
     refused.finish(2000, 0, false);
   }
-  check(refused.begin(1, 1, 0, 100) == 1, "recheck the handoff");
+  check(refused.begin(1, 1, 0, 1, 100) == 1, "recheck the handoff");
   for (int i = 0; i < 8; ++i) {
-    const int take = t.begin(1, 1, 0, 100);
+    const int take = t.begin(1, 1, 0, 1, 100);
     t.finish(take ? 500 : 200, take, false);
   }
-  check(t.begin(1, 1, 0, 100) == 0, "switch back when the handoff slows down");
+  check(t.begin(1, 1, 0, 1, 100) == 0, "switch back when the handoff slows down");
+
+  // A fast CPU can take several more jobs. Only compare the same pair of
+  // candidates, including in the shared bucket for wider visits.
+  for (int expected : paired) {
+    const int take = t.begin(4, kHybridMaxJobs + 1, 3, 6, 100);
+    check(take == (expected ? 6 : 3), "probe the whole priced prefix");
+    t.finish(take == 6 ? 125 : 180, take, false);
+    const int other = t.begin(4, kHybridMaxJobs + 3, 6, 8, 100);
+    check(other == (expected ? 8 : 6), "alternating wide choices learn independently");
+    t.finish(other == 8 ? 210 : 170, other, false);
+  }
+  check(t.begin(4, kHybridPublishPairs, 3, 6, 100) == 6, "reuse the faster wide handoff");
+  t.finish(105, 6, true);
+  check(t.begin(4, kHybridMaxJobs + 1, 3, 6, 100) == 3, "a late wide handoff loses its price advantage");
+  t.finish(180, 3, false);
+  check(t.begin(4, kHybridMaxJobs + 1, 3, 5, 100) == 3 &&
+            t.samples[3][kHybridMaxJobs + 3].visits == 0, "a changed trial starts a fresh pair");
+
+  // Nine distinct misses fit. Three CPU jobs finish under the copies, but six minimize the shared read time.
+  {
+    CacheRig wide(1, 9, 9, 64, /*alone=*/0, /*room=*/9, /*vacant=*/9);
+    auto& cache = wide.t[0];
+    cache.cpu_busy = wide.put(std::vector<uint32_t>{0});
+    const auto* ids = wide.put(std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7, 8});
+    const flyx_cold_split rates{100, 130, 280, 130, 10, 1, 110, 15, 1, 10};
+    HybridVisit warm{};
+    warm.timing.begin(1, 9, 3, 6, 100);
+    warm.timing.finish(200, 3, false);
+    const ExpertCacheSplit split{wide.put(std::vector<HybridMailbox>(1)), wide.put(std::vector{warm}),
+                                 wide.put(std::vector<uint8_t>(9)), 0, rates, 1, nullptr};
+    expert_cache_plan_split(cache, split, ids, 9, TL);
+    CK(cudaStreamSynchronize(TL.st));
+    const auto timed = wide.read(split.visit, 1)[0].timing;
+    check(timed.start && timed.extra && wide.read(cache.head, 1)[0].fills == 3 &&
+              wide.read(split.handed, 9) == std::vector<uint8_t>{1, 1, 1, 1, 1, 1, 0, 0, 0},
+          "the GPU tries the full priced prefix above the mailbox capacity");
+  }
 
   // Replay a fill, an unanswered handoff, promotion and a hit. No worker reads the mailbox.
   // Retire the timeout between replays.
@@ -731,7 +768,7 @@ void skip_last_fill(flyx_cold_split policy, uint32_t copy_ns, int deferrals) {
   const auto* ids = rig.put(std::vector<int>{0, 1});
   policy.gpu_read_ns = policy.shared_gpu_ns = copy_ns;
   HybridVisit v{};
-  v.timing.begin(1, 2, 1, 100);
+  v.timing.begin(1, 2, 1, 2, 100);
   v.timing.finish(200, 1, false);  // The next visit tries one extra job.
   const ExpertCacheSplit split{rig.put(std::vector<HybridMailbox>(1)), rig.put(std::vector{v}),
                                rig.put(std::vector<uint8_t>(2)), 0, policy, 1, rig.put(std::vector<uint32_t>{9, 1})};
