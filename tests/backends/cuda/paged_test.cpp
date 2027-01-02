@@ -12703,19 +12703,23 @@ void test_d2h_ring_packs_jobs_in_order() {
         if (i % 2) EXPECT(cudaEventQuery(read[i]) == cudaSuccess);
       }
     }
-    // A job that fails: those after it are dropped, the next batch is copied.
-    int told = 0, after = 0;
+    // A job that fails: those after it are dropped, on_error has heard of it once drain() ends, the next batch goes.
+    std::atomic<int> told{0};
+    int after = 0;
     std::vector<D2hRing::Job> failing(2);
     for (D2hRing::Job& job : failing) job = {dev, dst.data(), kPage, nullptr, {}, [&] { ++after; }};
     failing[0].on_done = [] { throw std::runtime_error("refused here"); };
-    ring.submit(0, stream, std::move(failing), [&](std::exception_ptr) { ++told; });
+    ring.submit(0, stream, std::move(failing), [&](std::exception_ptr) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));  // a drain() that does not wait for this ends first
+      ++told;
+    });
     bool thrown = false;
     try {
       ring.drain();
     } catch (const std::runtime_error&) {
       thrown = true;
     }
-    EXPECT(thrown && after == 0);
+    EXPECT(thrown && told == 1 && after == 0);
     std::fill(dst.begin(), dst.end(), uint8_t(0));
     std::vector<D2hRing::Job> next(1);
     next[0] = {dev, dst.data(), 2 * kPage, nullptr, {}, [&] { ++after; }};
