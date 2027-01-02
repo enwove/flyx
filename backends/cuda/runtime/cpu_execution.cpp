@@ -50,12 +50,17 @@ void report_split_misses(flyx_seq* s) {
   const uint64_t experts = v.experts - seen->experts, copied = v.copied - seen->copied;
   if (!experts && !copied) return;
   const uint32_t visits = v.visits - seen->visits;
+  const uint64_t waited = v.waited_ns - seen->waited_ns;
+  const uint64_t timeout = v.timeout_wait_ns - seen->timeout_wait_ns;
+  const uint64_t refusal = v.refusal_wait_ns - seen->refusal_wait_ns;
   std::fprintf(stderr,
                "flyx-cuda: the reply's expert cache misses: %llu experts taken by the CPU, %llu of them late or refused; "
-               "%llu experts copied; %.1f us waited for the CPU on average in %u layer visits\n",
+               "%llu experts copied; %.1f us waited for the CPU on average in %u layer visits; "
+               "%u timed out, %u refused; total wait %.3f ms on timeouts, %.3f ms on refusals, %.3f ms on success\n",
                static_cast<unsigned long long>(experts),
                static_cast<unsigned long long>(v.late_experts - seen->late_experts),
-               static_cast<unsigned long long>(copied),
-               visits ? double(v.waited_ns - seen->waited_ns) / 1e3 / visits : 0.0, visits);
+               static_cast<unsigned long long>(copied), visits ? double(waited) / 1e3 / visits : 0.0, visits,
+               v.timeouts - seen->timeouts, v.refusals - seen->refusals, double(timeout) / 1e6, double(refusal) / 1e6,
+               double(waited - timeout - refusal) / 1e6);
 }
 }  // namespace flyx::cuda

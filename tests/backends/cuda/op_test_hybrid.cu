@@ -827,6 +827,12 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
                        v.landed_late == (handed && v.late ? v.handed : 0u) &&
                        v.cache.visits == cache_visits && v.cache.experts == cache_experts &&
                        v.cache.late_experts == (v.late ? cache_experts : 0) &&
+                       v.cache.timeouts == (mode == HybridMode::late ? cache_visits : 0) &&
+                       v.cache.refusals == (mode == HybridMode::refused || mode == HybridMode::wrap_refused
+                                                ? cache_visits
+                                                : 0) &&
+                       v.cache.timeout_wait_ns == (v.cache.timeouts ? v.cache.waited_ns : 0) &&
+                       v.cache.refusal_wait_ns == (v.cache.refusals ? v.cache.waited_ns : 0) &&
                        (!handed || (hb[size_t(i)].box->active_rows == R && hb[size_t(i)].box->rows == kHybridMaxRows));
     if (shape.rounds > 1 && same && state && round + 1 < shape.rounds) continue;  // one line for the rounds
     check(same && state, std::string("hybrid round ") + type_name(dtype) + " K=" + std::to_string(K) +

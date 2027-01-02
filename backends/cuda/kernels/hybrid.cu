@@ -162,6 +162,7 @@ __global__ void k_hybrid_wait(HybridMailbox* box, HybridVisit* visit, unsigned l
   const uint32_t gen = visit->gen;
   const unsigned long long t0 = global_ns();
   int late = 1;
+  bool refused = false;
   unsigned long long waited = 0;
   for (bool first = true;; first = false) {
     const uint32_t ticket = box->ticket;
@@ -170,7 +171,8 @@ __global__ void k_hybrid_wait(HybridMailbox* box, HybridVisit* visit, unsigned l
       late = 0;
       break;
     }
-    if (ticket == (gen | kHybridRefused) || global_ns() - t0 > wait_ns) break;
+    refused = ticket == (gen | kHybridRefused);
+    if (refused || global_ns() - t0 > wait_ns) break;
 #if __CUDA_ARCH__ >= 700
     __nanosleep(256);
 #endif
@@ -184,6 +186,13 @@ __global__ void k_hybrid_wait(HybridMailbox* box, HybridVisit* visit, unsigned l
     visit->cache.experts += visit->cache_jobs;
     visit->cache.late_experts += late ? visit->cache_jobs : 0;
     visit->cache.waited_ns += waited;
+    if (refused) {
+      ++visit->cache.refusals;
+      visit->cache.refusal_wait_ns += waited;
+    } else if (late) {
+      ++visit->cache.timeouts;
+      visit->cache.timeout_wait_ns += waited;
+    }
   }
 }
 }  // namespace

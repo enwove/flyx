@@ -104,13 +104,15 @@ __device__ __forceinline__ int split_misses(const ExpertCacheTables& t, const Ex
       const int available = min(total, room);
       const auto choice = cold_split::choose_cache(split.policy, split.rows, misses, available, s_jobs, jobs);
       s_take = choice.covered;
-      if (cold_split::cache_rates(split.policy) && split.rows > 0 && split.rows <= kHybridMaxRows &&
-          available >= misses && s_take < jobs) {
+      if (cold_split::cache_rates(split.policy) && split.rows > 0 && split.rows <= kHybridMaxRows) {
         // Where the price already favours the covered split, still probe the next
         // single-row job. Only the measured winner may displace the last fill.
         int trial = choice.priced;
-        if (trial == s_take && misses <= kHybridMaxJobs && s_jobs[s_take] == 1) ++trial;
-        if (trial > s_take)
+        if (available >= misses && trial == s_take && s_take < jobs && misses <= kHybridMaxJobs &&
+            s_jobs[s_take] == 1)
+          ++trial;
+        // Even an unopposed covered split can miss the CPU deadline.
+        if (trial)
           s_take = split.visit->timing.begin(split.rows, misses, s_take, trial, global_ns());
       }
     }

@@ -211,13 +211,33 @@ inline size_t hybrid_mailbox_layout(int K, int N, HybridMailbox* layout) {
 // Only rounds that split cache misses with the CPU (ExpertCacheSplit), across all layouts of this sequence.
 struct CacheSplitStats {
   uint64_t experts = 0, late_experts = 0, waited_ns = 0, copied = 0;
-  uint32_t visits = 0;
+  uint64_t timeout_wait_ns = 0, refusal_wait_ns = 0;
+  uint32_t visits = 0, timeouts = 0, refusals = 0;
 };
 
 // A cache copy and a CPU handoff can both finish during the layer's other work. Time the
 // whole interval on the device, including the GPU-only case. Compare the
 // covered handoff with a larger one. Each sequence owns its own samples.
 struct CacheSplitTiming {
+  // A covered prefix is a prediction, not a minimum. A late one also rules out
+  // larger handoffs on this pool, even in layers with a different miss count.
+  static constexpr unsigned kPeriod = 32;
+  struct Retry {
+    int failed = 0;
+    unsigned delay = 0, remaining = 0;
+
+    FLYX_HYBRID_HD void finish(int jobs, bool late) {
+      if (late) {
+        failed = jobs;
+        delay = !delay ? 1 : delay < kPeriod ? 2 * delay : kPeriod;
+        remaining = delay;
+      } else if (failed && jobs >= failed) {
+        *this = {};
+      } else if (remaining) {
+        --remaining;
+      }
+    }
+  };
   struct Pair {
     uint32_t ns[2]{}, visits = 0;
     uint16_t base = 0, trial = 0;
@@ -226,11 +246,11 @@ struct CacheSplitTiming {
   // covered prefixes [0, t), so its buckets follow 1 + ... + (t - 1) others.
   static constexpr int kWidePairs = kHybridMaxJobs * (kHybridMaxJobs + 1) / 2;
   Pair samples[kHybridMaxRows][kHybridMaxJobs + kWidePairs]{};
+  Retry retry[kHybridMaxRows]{};
   uint64_t start = 0;
-  int rows = 0, bucket = 0, extra = 0;
+  int rows = 0, bucket = 0, extra = 0, offered = 0;
 
-  FLYX_HYBRID_HD int begin(int r, int m, int base, int trial, uint64_t now) {
-    rows = r;
+  FLYX_HYBRID_HD int compare(int m, int base, int trial) {
     bucket = m > kHybridMaxJobs ? kHybridMaxJobs + trial * (trial - 1) / 2 + base : m - 1;
     Pair& p = samples[rows - 1][bucket];
     if (p.base != base || p.trial != trial) {
@@ -238,22 +258,39 @@ struct CacheSplitTiming {
       p.base = uint16_t(base);
       p.trial = uint16_t(trial);
     }
-    start = now;
     // Reverse successive pairs so a fixed order of layers doesn't pin every other layer to the CPU.
     const unsigned n = p.visits;
-    if (n < 8 || (n & 31) < 2)
-      extra = int((n ^ (n < 8 ? n >> 1 : n >> 5)) & 1);
+    if (n < 8 || n % kPeriod < 2)
+      extra = int((n ^ (n < 8 ? n >> 1 : n / kPeriod)) & 1);
     else
       extra = p.ns[1] && p.ns[1] < p.ns[0];
     return extra ? trial : base;
+  }
+
+  FLYX_HYBRID_HD int begin(int r, int m, int base, int trial, uint64_t now) {
+    rows = r;
+    start = now;
+    bucket = -1;
+    offered = base == trial ? base : compare(m, base, trial);
+    const Retry& b = retry[rows - 1];
+    // Keep reduced visits and recovery probes out of the original comparison.
+    // Retry the failed count before going above it, even on a larger trial.
+    if (b.failed && offered >= b.failed) {
+      bucket = -1;
+      offered = b.failed - int(b.remaining != 0);
+    }
+    return offered;
   }
 
   FLYX_HYBRID_HD void finish(uint64_t now, int jobs, bool late) {
     if (!start) return;
     const uint64_t elapsed = now - start;
     start = 0;
+    if (jobs != offered) return;
+    // A failed trial has its own, smaller alternative in the pair.
+    if (!late || bucket < 0 || !extra) retry[rows - 1].finish(jobs, late);
+    if (bucket < 0 || !elapsed || elapsed > UINT32_MAX) return;
     Pair& p = samples[rows - 1][bucket];
-    if (jobs != (extra ? p.trial : p.base) || !elapsed || elapsed > UINT32_MAX) return;
     uint32_t& ns = p.ns[extra];
     // A refusal can return immediately but the GPU still has to do the CPU's work.
     if (late && extra) {
