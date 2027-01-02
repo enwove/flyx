@@ -175,12 +175,11 @@ std::string Engine::workload_text() const {
 }
 
 plan::MoveTiming Engine::weigh_decode_layouts(plan::DecodeHome home) {
-  if (home.prompt && growth_seen_) {
-    growth_seen_ = false;
-    if (!home.ended && home.budget > 0 && home.first_output_shown) {
-      PrefillBudgetSnapshot now;
-      read_device_budget(now, nullptr, &home);
-    }
+  // A parser can hold the first token. Use the same drained return to decode as a waiting layout move.
+  const bool recover = growth_seen_ && (home.prompt || home.move_waits) && !home.ended && home.budget > 0;
+  if (recover && home.first_output_shown) {
+    PrefillBudgetSnapshot now;
+    read_device_budget(now, nullptr, &home);
   }
   home.rounds = [this] { return layout_rounds(); };
   home.prices_at = prices_.at;
@@ -189,6 +188,7 @@ plan::MoveTiming Engine::weigh_decode_layouts(plan::DecodeHome home) {
   if (opt_.verbose) log_decode_home(c);
   if (c.taken) bump_decode_state_epoch();
   if (c.install) install_round_prices(*c.install);
+  if (recover && !home.first_output_shown && !c.moved()) return plan::MoveTiming::once_shown;
   return c.timing();
 }
 

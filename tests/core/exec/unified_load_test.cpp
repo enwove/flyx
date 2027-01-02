@@ -472,20 +472,22 @@ int main(int argc, char** argv) {
         const auto epoch = e->decode_state_epoch();
         check(loop.prepare_step(prompt).ok && ceiling() == before - 512 * kMiB && !e->device_budget_moved(),
               "a prompt leaves new room unused until the first output");
-        const auto return_to_decode = [&](bool shown) {
-          e->weigh_decode_layouts({.budget = 127,
-                                   .request = [&] { return loop.plan_request(round); },
-                                   .first_output_shown = shown,
-                                   .prompt = plan::PromptTransfers{}});
+        const auto return_to_decode = [&](bool shown, bool waiting = false) {
+          plan::DecodeHome home{.move_waits = waiting,
+                                .budget = 127,
+                                .request = [&] { return loop.plan_request(round); },
+                                .first_output_shown = shown};
+          if (!waiting) home.prompt.emplace();
+          return e->weigh_decode_layouts(std::move(home));
         };
-        return_to_decode(false);
+        check(return_to_decode(false) == plan::MoveTiming::once_shown,
+              "a buffered first token must not lose the opportunity to recover");
         check(memory_reads == 1 && e->decode_state_epoch() == epoch, "no recovery before the first output");
-        check(loop.prepare_step(prompt).ok, "prompt sees room again");
-        return_to_decode(true);
-        check(memory_reads == 3 && ceiling() == before - 512 * kMiB && e->decode_state_epoch() == epoch,
+        return_to_decode(true, true);
+        check(memory_reads == 2 && ceiling() == before - 512 * kMiB && e->decode_state_epoch() == epoch,
               "recheck once but keep the bound state when the weights already fit");
         return_to_decode(true);
-        check(memory_reads == 3, "no repeated reading without another growth observation");
+        check(memory_reads == 2, "no repeated reading without another growth observation");
         check(follows(*e) && ceiling() == before, "a later poll restores the old ceiling");
         e->decode_home_solved();
         s_free_vram += 512 * kMiB;
