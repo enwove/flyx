@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// What the kernels of a round's sparse attention (indexed_attention.cu) and a prompt pass's (qsa_attend_pass.cu) share:
+// What the kernels of a round's sparse attention (indexed_attention.cu) and a prompt pass's (qsa_attend_pass.cu,
+// qsa_attend_union.cu) share:
 // a row's keys and their cells, its query, and the attention over them on the tensor cores.
 #pragma once
 
@@ -31,6 +32,8 @@ struct QsaAttendCall {
 };
 // A prompt pass's rows on the tensor cores.  q8.q8 non-null: their output in 8 bits there too, `out` then scratch.
 void qsa_attend_pass(const QsaAttendCall& c, const Out& q8);
+// The same, 8 rows a block on the union of their keys; false: not such a pass, and nothing ran.
+bool qsa_attend_union(const QsaAttendCall& c, const Out& q8);
 
 namespace {
 
