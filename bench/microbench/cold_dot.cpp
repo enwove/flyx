@@ -1,4 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "backends/cuda/runtime/offload/cold_rates.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/row_pool.h"
 
@@ -36,12 +37,15 @@ int cold_dot_bench(int argc, char** argv) {
   for (auto& x : input) x = float(int(rng() % 1024) - 512) / 512.f;
   std::vector<int> out_rows(static_cast<size_t>(count));
   std::iota(out_rows.begin(), out_rows.end(), 0);
+  auto squared = input;
+  for (float& x : squared) x = x > 0 ? x * x : 0;
   // The CPU pool's kernels: cold_split_project's block types on their split planes, and rows held as bfloat16.
   struct Type {
     int dtype;
     const char* name;
     CpuIsa isa = CpuIsa::avx512;
-    bool vnni = true;  // false: NVFP4's and Q8_0's vpmaddubsw kernels on a CPU with AVX-VNNI or AVX-512 VNNI
+    bool vnni = true;  // false: force vpmaddubsw on a CPU with AVX-VNNI or AVX-512 VNNI
+    bool relu2 = false;
   };
   const Type types[] = {{FLYX_DT_GGML_NVFP4, "NVFP4"},
                         {FLYX_DT_GGML_NVFP4, "NVFP4_512_madd", CpuIsa::avx512, false},
@@ -59,7 +63,9 @@ int cold_dot_bench(int argc, char** argv) {
                         {FLYX_DT_GGML_IQ2_XXS, "IQ2_XXS"},
                         {FLYX_DT_GGML_IQ1_S, "IQ1_S"},
                         {kColdBf16Rows, "BF16"},
-                        {kColdBf16Rows, "BF16_avx2", CpuIsa::avx2}};
+                        {kColdBf16Rows, "BF16_avx2", CpuIsa::avx2},
+                        {FLYX_DT_GGML_MXFP4, "MXFP4"},
+                        {FLYX_DT_GGML_MXFP4, "MXFP4_relu2", CpuIsa::avx512, true, true}};
   std::puts("dtype,threads,activation_rows,columns,projection_rows,compressed_GB_per_s,checksum");
   if (count == 1) {
     // Match the dot pass's expert-sized dispatches and disjoint row shards, but read unencoded words.
@@ -91,7 +97,7 @@ int cold_dot_bench(int argc, char** argv) {
     const size_t banks = std::max<size_t>(1, (256u << 20) / (p_expert + s_expert));
     std::vector<uint8_t> payload(banks * p_expert), scales(banks * s_expert);
     for (size_t j = 0; j < p_expert; ++j) payload[j] = bf16 && j % 2 ? uint8_t(0x3c) : uint8_t(rng());
-    std::fill_n(scales.data(), s_expert, uint8_t(0x38));
+    std::fill_n(scales.data(), s_expert, cold_probe_scale_byte(type.dtype));
     for (size_t n = 1; n < banks; ++n) {
       std::copy_n(payload.data(), p_expert, payload.data() + n * p_expert);
       std::copy_n(scales.data(), s_expert, scales.data() + n * s_expert);
@@ -102,7 +108,7 @@ int cold_dot_bench(int argc, char** argv) {
     std::vector<const ColdQ8*> q_rows;
     std::vector<const float*> f_rows;
     for (int r = 0; r < count; ++r) {
-      const float* x = input.data() + size_t(r) * cols;
+      const float* x = (type.relu2 ? squared : input).data() + size_t(r) * cols;
       if (bf16) {
         cold_bf16_pack(x, cols, f.data() + size_t(r) * packed, type.isa);
         f_rows.push_back(f.data() + size_t(r) * packed);

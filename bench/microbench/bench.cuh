@@ -346,6 +346,38 @@ inline Fp4Copies fp4_copies(Buffers& mem, int N, int K, size_t copies, int codes
   return w;
 }
 
+struct MoeShape {
+  const char* label;
+  int E, top, H, I;
+};
+inline constexpr MoeShape kNano{"NemoChonk Nano", 512, 10, 768, 4096};
+
+inline size_t expert_block_bytes(int dtype, int N, int K) {
+  const BlockLayout l = blocks_layout(dtype);
+  const size_t blocks = size_t(N) * K / l.values;
+  return blocks * l.stride + l.expert_scale_bytes(dtype, blocks);
+}
+
+// E8M0 exponents in 118..123, giving scales of 2^-10 to 2^-5 for the doubled codes.
+static __global__ void k_fill_mxfp4_exps(uint8_t* p, size_t pitch, size_t rows, size_t units, uint32_t seed) {
+  const size_t n = rows * units;
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
+    p[(i / units) * pitch + i % units] = uint8_t(118u + weight_hash(i, seed) % 6u);
+}
+
+// Only the separate MXFP8 plane pads the exponent rows.
+inline BlockMat mxfp4_expert_matrix(Buffers& mem, int N, int K, uint32_t seed, bool mxfp8) {
+  const BlockLayout l = blocks_layout(FLYX_DT_GGML_MXFP4);
+  const size_t units = size_t(K / l.values), pitch = mxfp8 ? size_t(mxfp4_e8_pitch(K)) : units;
+  auto* data = mem.bytes(size_t(N) * units * l.stride, seed);
+  auto* exps = mem.zeroed<uint8_t>(size_t(N) * pitch);
+  k_fill_mxfp4_exps<<<1024, 256>>>(exps, pitch, N, units, seed + 1);
+  BlockMat w{data, mxfp8 ? nullptr : reinterpret_cast<const uint16_t*>(exps), FLYX_DT_GGML_MXFP4, N};
+  if (mxfp8) w.e8 = exps;
+  w.mxfp8 = mxfp8;
+  return w;
+}
+
 // E experts N x K of random weights: NVFP4's planes, or a block type's with 8-bit inputs.
 inline ExpertMat expert_matrix(Buffers& mem, int dtype, int E, int N, int K, uint32_t seed = 0) {
   ExpertMat W{};
@@ -357,7 +389,8 @@ inline ExpertMat expert_matrix(Buffers& mem, int dtype, int E, int N, int K, uin
     W.q = mem.bytes(values / 2, 101u + seed);
     W.s = mem.bytes(values / 16, 103u + seed, 16, 32);
   } else {
-    W.blk = block_matrix(mem, dtype, E * N, K, seed);
+    W.blk = dtype == FLYX_DT_GGML_MXFP4 ? mxfp4_expert_matrix(mem, E * N, K, 101u + seed, false)
+                                         : block_matrix(mem, dtype, E * N, K, seed);
     W.blk.q8 = true;
   }
   return W;

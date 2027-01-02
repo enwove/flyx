@@ -79,7 +79,17 @@ void decode_split_row_f64(int dtype, const uint8_t* payload_row, const void* sca
   const int blk_bytes = flyx_block_bytes(dtype);
   const size_t n_blocks = size_t(K / vals);
   file_buf.resize(n_blocks * size_t(blk_bytes));
-  blocks_unpack(dtype, payload_row, static_cast<const uint16_t*>(scales_row), n_blocks, file_buf.data());
+  if (dtype == FLYX_DT_GGML_MXFP4) {
+    // Reassemble the file blocks from the expert's raw E8M0 bytes for the independent float64 decoder.
+    for (size_t bi = 0; bi < n_blocks; ++bi) {
+      ops::ggml::block_mxfp4 b;
+      b.e = static_cast<const uint8_t*>(scales_row)[bi];
+      std::memcpy(b.qs, payload_row + bi * sizeof(b.qs), sizeof(b.qs));
+      std::memcpy(file_buf.data() + bi * sizeof(b), &b, sizeof(b));
+    }
+  } else {
+    blocks_unpack(dtype, payload_row, static_cast<const uint16_t*>(scales_row), n_blocks, file_buf.data());
+  }
   if (dtype == FLYX_DT_GGML_Q4_K) {
     for (size_t bi = 0; bi < n_blocks; ++bi) {
       const auto b = ops::ggml::block_at<ops::ggml::block_q4_K>(file_buf.data(), bi);
@@ -440,7 +450,7 @@ TestExperts test_experts(int dtype, int E, int N, int K, float* rs, bool host) {
     t.scales = ds;
   } else {
     const BlockType& bt = block_type(dtype);
-    t.w.blk = up_blocks(dtype, random_blocks(bt, size_t(E) * N * (K / flyx_block_values(dtype))), E * N, host);
+    t.w.blk = up_expert_blocks(dtype, random_blocks(bt, size_t(E) * N * (K / flyx_block_values(dtype))), E * N, host);
     t.w.blk.q8 = true;
     t.payload = t.w.blk.data;
     t.scales = t.w.blk.scales;

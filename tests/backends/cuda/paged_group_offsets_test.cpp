@@ -97,7 +97,7 @@ ReferenceGroup reference_group(int group_experts, const PagedProjectionShape& ga
     else if (up.experts != E || down.experts != E) why = "projections of different expert counts";
     else if (up.rows != gate.rows) why = "a gate and an up of different widths";
     else if (!whole(gate) || !whole(up) || !whole(down)) why = "a projection whose planes are not all mapped";
-    else if (gate.e8 || up.e8 || down.e8) why = "E8M0 exponent planes (MXFP8 inputs)";
+    else if (gate.e8 || up.e8 || down.e8) why = "padded E8M0 rows for MXFP8 inputs";
     else if (gate.rs != up.rs || gate.rs != down.rs) why = "per-expert scales on some of its projections alone";
     else if (biased) why = "expert biases";
     if (why)
@@ -347,8 +347,7 @@ int main() {
   }
   {
     // Gate and up stored apart and stacked at load (gpt-oss's), with biases and MXFP4 blocks that take MXFP8 inputs:
-    // one gate|up of every part's rows, its scales in E8M0 exponents alone (the group carries no exponent plane, as
-    // describe_paged_group's never did on a stacked layer).
+    // the stack takes only padded E8M0 rows, which have no place in the group's scale plane.
     Model m;
     const int g = m.experts("gate", FLYX_DT_GGML_MXFP4, 4, 32, 64, 0, FLYX_ACT_MXFP8);
     const int u = m.experts("up", FLYX_DT_GGML_MXFP4, 4, 32, 64, 0, FLYX_ACT_MXFP8);
@@ -364,14 +363,20 @@ int main() {
           "a stack at load: both parts' rows, exponents in place of scales");
     const PagedGroupGeometry geo = l.group(3);
     check(same_bytes(geo.gu, {64 * 2 * 16, 0, false}) && same_bytes(geo.dn, {64 * 1 * 16, 0, false}), "its strides");
-    // The same projections run apart are refused: their exponent planes have no place in a separate group.
+    // The separate projections also need padded rows for MXFP8 inputs.
     f.separate_gate_up = 1;
     f.gate_b = f.up_b = f.down_b = -1;
     const PagedExpertLayer apart = paged_expert_layer(m.weights.data(), int(m.weights.size()), f, true);
     check(refusal([&] { (void)apart.group(2); }) ==
-              "runtime_error: paged expert_group: a separately stored gate and up with E8M0 exponent planes (MXFP8 "
-              "inputs) is not supported",
+              "runtime_error: paged expert_group: a separately stored gate and up with padded E8M0 rows for MXFP8 "
+              "inputs is not supported",
           "a separate layer of MXFP8 inputs is refused");
+    // The same weights with Q8 inputs keep one exponent byte per block in each projection's scale plane.
+    for (auto& w : m.weights) w.activations = FLYX_ACT_Q8;
+    const auto compact = paged_expert_layer(m.weights.data(), int(m.weights.size()), f, true).group(2);
+    check(same_bytes(compact.gu, {32 * 2 * 16, 32 * 2, false}) && same_bytes(compact.up, compact.gu) &&
+              same_bytes(compact.dn, {64 * 16, 64, false}),
+          "compact E8M0 scales fit a separate group without row padding");
   }
   {
     // A separate layer's refusals from its description, and what the description itself refuses.

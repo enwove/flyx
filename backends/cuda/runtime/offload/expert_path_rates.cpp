@@ -335,8 +335,10 @@ Q4KPanelRates cached_cold_rates(const BackendOptions& o, int dtype, const char**
   const int threads = effective_hybrid_threads(o);
   if (dtype == FLYX_DT_GGML_Q4_K) return cached_kernel_rates(o, threads, "cold-q4k", measure_q4k_panel_rates, source);
   if (dtype == kColdBf16Rows) return cached_kernel_rates(o, threads, "cold-bf16", measure_cold_bf16_rates, source);
+  // Both the MXFP4 kernel and the number of bytes it reads depend on the scale layout.
+  const std::string kernel = dtype == FLYX_DT_GGML_MXFP4 ? "cold-mxfp4-e8m0" : "cold-" + std::to_string(dtype);
   return cached_kernel_rates(
-      o, threads, ("cold-" + std::to_string(dtype)).c_str(),
+      o, threads, kernel.c_str(),
       [dtype](int n, CpuIsa limit, size_t bytes) { return measure_cold_split_rates(dtype, n, limit, bytes); }, source);
 }
 

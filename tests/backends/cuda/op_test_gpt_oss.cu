@@ -4,11 +4,10 @@
 // at its shapes and the tiny model's,
 // and its attention (a learned sink a head; a sliding window over a ring of slots; 8 query heads of 64 dims a KV head;
 // YaRN rotary factors in attn_prep).
-#include <stdexcept>
-
 #include "tests/backends/cuda/op_test.cuh"
 #include "tests/backends/cuda/moe_calls.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <stdexcept>
@@ -51,21 +50,21 @@ void round_in(In in, double* row, int K) {
 }
 
 // E MXFP4 experts [N][K] from the file's blocks raw, taking inputs as `in` says, in the planes the loader makes
-// (WeightLoader::expert_mat, ExpertLayout): the codes; the blocks' binary16 scales but where every pass takes MXFP8
-// inputs; their E8M0 exponents where passes take MXFP8 inputs.  So a kernel that read a plane the loader leaves out
+// (WeightLoader::expert_mat, ExpertLayout): the codes, tightly packed E8M0 for Q8 or bf16 inputs
+// and padded E8M0 for MXFP8 inputs.  So a kernel that read a plane the loader leaves out
 // would read address 0.
 ExpertMat expert_mat(int E, int N, int K, const std::vector<uint8_t>& raw, In in) {
   const bool e8 = in == In::mxfp8 || in == In::mxfp8_q8, scales = in != In::mxfp8;
   const size_t rows = size_t(E) * N, units = size_t(K / 32), pitch = size_t(mxfp4_e8_pitch(K));
-  const size_t file_row = units * size_t(flyx_block_bytes(FLYX_DT_GGML_MXFP4));
   std::vector<uint8_t> payload(rows * units * 16), ex(e8 ? rows * pitch : 0, 0);
-  std::vector<uint16_t> sc(scales ? rows * units : 0);
-  blocks_pack(FLYX_DT_GGML_MXFP4, raw.data(), rows * units, payload.data(), scales ? sc.data() : nullptr);
-  for (size_t r = 0; e8 && r < rows; ++r) blocks_e8m0(raw.data() + r * file_row, units, ex.data() + r * pitch);
+  std::vector<uint8_t> sc(rows * units);
+  expert_blocks_pack(FLYX_DT_GGML_MXFP4, raw.data(), rows * units, payload.data(), sc.data());
+  for (size_t r = 0; e8 && r < rows; ++r) std::copy_n(sc.data() + r * units, units, ex.data() + r * pitch);
   ExpertMat W{};
   W.n_experts = E;
   W.N = N;
-  W.blk = BlockMat{up_plane(payload), up_plane(sc), FLYX_DT_GGML_MXFP4, int(rows)};
+  W.blk = BlockMat{up_plane(payload), scales ? reinterpret_cast<const uint16_t*>(up_plane(sc)) : nullptr,
+                   FLYX_DT_GGML_MXFP4, int(rows)};
   W.blk.e8 = up_plane(ex);
   W.blk.q8 = in == In::q8 || in == In::mxfp8_q8;
   W.blk.bf16 = in == In::bf16;
@@ -735,8 +734,8 @@ void grouped_case(int E, int top_k, int H, int I, int G, int dev_groups) {
   CK(cuda_copy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
   // A group: each projection's codes, then its scales, G experts each (an expert's planes as the matrix holds them)
   const BlockLayout l = blocks_layout(FLYX_DT_GGML_MXFP4);
-  const size_t gu_d = size_t(2 * I) * H / l.values * l.stride, gu_s = size_t(2 * I) * H / l.values * l.scales * 2;
-  const size_t dn_d = size_t(H) * I / l.values * l.stride, dn_s = size_t(H) * I / l.values * l.scales * 2;
+  const size_t gu_d = size_t(2 * I) * H / l.values * l.stride, gu_s = size_t(2 * I) * H / l.values;
+  const size_t dn_d = size_t(H) * I / l.values * l.stride, dn_s = size_t(H) * I / l.values;
   auto align256 = [](size_t v) { return (v + 255) / 256 * 256; };
   const size_t gu_data = 0, gu_scales = align256(G * gu_d), dn_data = align256(gu_scales + G * gu_s);
   const size_t dn_scales = align256(dn_data + G * dn_d), group_bytes = align256(dn_scales + G * dn_s);
@@ -1402,8 +1401,7 @@ void yarn_case() {
     CK(cudaFree(p));
 }
 
-// The MXFP8 kernels refuse experts without their blocks' E8M0 exponents (BlockMat::e8, as a load that kept them
-// apart would leave them) before they launch anything: none of the pointers here is read.
+// The MXFP8 kernels reject missing exponents before reading weights or launching any work.
 void mxfp8_without_e8_case() {
   const auto* fake = reinterpret_cast<const uint8_t*>(uintptr_t(256));
   ExpertMat W{};
@@ -1439,7 +1437,7 @@ void act_rows_pairs_case() {
   ExpertMat w_gu{};
   w_gu.n_experts = E;
   w_gu.N = 2 * I;
-  w_gu.blk = up_blocks(FLYX_DT_GGML_MXFP4, random_blocks(bt, size_t(E) * 2 * I * (H / 32)), E * 2 * I);
+  w_gu.blk = up_expert_blocks(FLYX_DT_GGML_MXFP4, random_blocks(bt, size_t(E) * 2 * I * (H / 32)), E * 2 * I);
   w_gu.blk.q8 = true;
   const Vec x = randv(size_t(R) * H, 0.02), gu_b = randv(size_t(E) * 2 * I, 1.0), logits = randv(size_t(R) * E, 1.0);
   std::vector<int> eidx(size_t(R) * top_k);
@@ -1561,7 +1559,7 @@ void bf16_plan_case(const char* table, int R, int want_classes, int want_tok) {
 // The 8-bit pass kernels' arithmetic a thread an output, with no MMA, tile or staging of its own: out[p][n], expert
 // eidx[p]'s weight row n against row p (down) or p / top_k (gate|up) of the staged rows, the units' exact integer sums
 // (GGML's values twice the codes) each times weight scale * row scale added in K's order from 0 (fmaf).
-__global__ void k_q8_pass_ref(const int8_t* xa, const float* xs, const uint8_t* W, const uint16_t* D, const int* eidx,
+__global__ void k_q8_pass_ref(const int8_t* xa, const float* xs, const uint8_t* W, const uint8_t* D, const int* eidx,
                               int pairs, int top_k, bool is_down, int N, int K, float* out) {
   const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= size_t(pairs) * N) return;
@@ -1580,7 +1578,7 @@ __global__ void k_q8_pass_ref(const int8_t* xa, const float* xs, const uint8_t* 
     *reinterpret_cast<uint4*>(x + 16) = *reinterpret_cast<const uint4*>(xa + size_t(r) * K + 32 * u + 16);
     int sum = 0;
     for (int b = 0; b < 16; ++b) sum += value(q[b] & 15) * x[b] + value(q[b] >> 4) * x[16 + b];
-    const float ws = __uint_as_float(uint32_t(D[w0 + u]) << 16);
+    const float ws = ldexpf(1.f, int(D[w0 + u]) - 128);
     acc = __fmaf_rn(float(sum), __fmul_rn(ws, xs[size_t(r) * units + u]), acc);
   }
   out[i] = acc;
@@ -1600,7 +1598,7 @@ void q8_pass_case(int E, int top_k, int H, int I, int H_dn, int R) {
     ExpertMat w{};
     w.n_experts = E;
     w.N = N;
-    w.blk = up_blocks(FLYX_DT_GGML_MXFP4, random_blocks(bt, size_t(E) * N * (K / 32)), E * N);
+    w.blk = up_expert_blocks(FLYX_DT_GGML_MXFP4, random_blocks(bt, size_t(E) * N * (K / 32)), E * N);
     w.blk.q8 = true;
     return w;
   };
@@ -1629,7 +1627,8 @@ void q8_pass_case(int E, int top_k, int H, int I, int H_dn, int R) {
   float* d_os = dev<float>(size_t(M) * (I / 32));
   auto ref = [&](const int8_t* xa, const float* xs, const ExpertMat& W, bool is_down, int K, float* out) {
     const size_t n = size_t(M) * W.N;
-    k_q8_pass_ref<<<unsigned((n + 255) / 256), 256>>>(xa, xs, W.blk.data, W.blk.scales, d_eidx, M, top_k, is_down,
+    const auto* exponents = reinterpret_cast<const uint8_t*>(W.blk.scales);
+    k_q8_pass_ref<<<unsigned((n + 255) / 256), 256>>>(xa, xs, W.blk.data, exponents, d_eidx, M, top_k, is_down,
                                                      W.N, K, out);
   };
   ref(msc.q8_a, msc.q8_d, w_gu, false, H, d_raw);
@@ -2157,6 +2156,7 @@ void test_gpt_oss() {
   nvfp4_case(8, 2, 192, 256);
   // units odd in both GEMMs (scales one by one), part-full column blocks, the down GEMM's 136 outputs
   q8_pass_case(4, 2, 160, 96, 136, 324);
+  q8_pass_case(4, 2, 192, 192, 136, 132);  // six bytes a row, alternating halves of a word and a short final stage
   q8_pass_case(4, 2, 256, 160, 256, 132);  // units even (scale pairs), I a part-full fused column block
   q8_pass_case(4, 2, 256, 100, 256, 132);  // the float32 gate|up kernels' 200 and 100 columns (no staging, no down)
   q8_pass_case(4, 2, 2304, 1152, 2304, 196);   // Inkling-2's experts: the down GEMM's last stage 4 units of 8
@@ -2327,7 +2327,7 @@ void test_gpt_oss() {
         ExpertMat w{};
         w.n_experts = E;
         w.N = n;
-        w.blk = up_blocks(FLYX_DT_GGML_MXFP4, file, E * n);
+        w.blk = up_expert_blocks(FLYX_DT_GGML_MXFP4, file, E * n);
         w.blk.q8 = !bf16_mode;
         w.blk.bf16 = bf16_mode;
         return w;
@@ -2337,7 +2337,7 @@ void test_gpt_oss() {
                              std::vector<uint8_t*>* hosts, uint8_t** vram0, const uint8_t*** bases_d) {
         const size_t rb = size_t(K / l.values);
         const size_t de = size_t(m.N) * rb * l.stride;
-        const size_t se = size_t(m.N) * rb * l.scales * sizeof(uint16_t);
+        const size_t se = size_t(m.N) * rb;
         std::vector<uint8_t> hd(size_t(E) * de), hs(size_t(E) * se);
         CK(cuda_copy(hd.data(), m.blk.data, hd.size(), cudaMemcpyDeviceToHost));
         CK(cuda_copy(hs.data(), m.blk.scales, hs.size(), cudaMemcpyDeviceToHost));

@@ -13,6 +13,12 @@ struct DdrPoint {
 };
 struct DdrEnvelope {
   std::vector<DdrPoint> points;  // first point: GPU alone
+
+  // The link probe and the first DDR point time the same coalesced mapped read in isolation.
+  // Use the best solo sample for the planner. Keep the contention curve's paired readings intact.
+  double best_mapped_read(double link_read) const {
+    return points.empty() ? link_read : std::max(link_read, points.front().gpu_read);
+  }
 };
 // The machine's envelope, measured once and kept in the profile folder: the CPU as `o` gives it (the core ledger's
 // brand and quota).

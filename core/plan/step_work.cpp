@@ -172,6 +172,14 @@ StepWorkEstimate ExactStepWorkModel::estimate_step(const interfaces::ResourceMan
       });
     return out;
   }
+  if (st.kind == interfaces::StepKind::drafter_round && uses.experts && geo_.drafter_moe.has_moe) {
+    // Keep the manifest's per-use reads. A draft step routes its own row even when the target verifies many.
+    auto w = estimate_manifest_step_work(manifest, step_index, ctx_pos);
+    w.moe_flops_per_route = geo_.drafter_moe.moe_flops_per_route;
+    w.moe_hidden = geo_.drafter_moe.moe_hidden;
+    w.moe_top_k = geo_.drafter_moe.moe_top_k;
+    return w;
+  }
   const LayerStepGeometry* const g = visit_of(st);
   if (!g) return estimate_manifest_step_work(manifest, step_index, ctx_pos);
 

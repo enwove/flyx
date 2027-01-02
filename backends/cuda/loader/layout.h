@@ -16,6 +16,11 @@ namespace flyx::cuda {
 
 constexpr size_t kLoadSlotBytes = size_t(64) << 20;
 
+// The payload starts at the slot's base. Reserve alignment space only for planes that follow it.
+constexpr size_t load_slot_payload(size_t scales_row, size_t extra_row) {
+  return kLoadSlotBytes - (scales_row ? 16 : 0) - (extra_row ? 16 : 0);
+}
+
 // Every floating-point source and row order goes through a BF16 row in the pinned slot.
 // Where the run of a stack's members that begins at `i` ends (WeightLoader::lin_stack and the load estimate's shape model
 // share it, so the dry sizing sees the matrices bind makes): a run of members kept as GGML blocks continues over the
@@ -89,7 +94,7 @@ inline ExpertLayout expert_layout(const flyx_weight& w, bool packed) {
       throw std::runtime_error("invalid expert scale extent");
   }
   if (v.dtype == FLYX_DT_GGML_NVFP4) {
-    if (k / 64 * 36 > kLoadSlotBytes - 16) throw std::runtime_error("NVFP4 expert row exceeds load slot");
+    if (k / 64 * 36 > load_slot_payload(k / 16, 0)) throw std::runtime_error("NVFP4 expert row exceeds load slot");
     if (k % 64) throw std::runtime_error("GGML NVFP4 expert width must be a multiple of 64");
     return {ExpertLayout::nvfp4, rows, k / 2, k / 16, e};
   }
@@ -98,10 +103,9 @@ inline ExpertLayout expert_layout(const flyx_weight& w, bool packed) {
     const bool mxfp4 = v.dtype == FLYX_DT_GGML_MXFP4;
     const bool e8 = mxfp4 && (w.activations == FLYX_ACT_MXFP8 || w.activations == FLYX_ACT_MXFP8_Q8);
     const bool scales = !mxfp4 || w.activations != FLYX_ACT_MXFP8;
-    const size_t scales_row = scales ? blocks * lo.scales * sizeof(uint16_t) : 0;
+    const size_t scales_row = scales ? lo.expert_scale_bytes(v.dtype, blocks) : 0;
     const size_t e8_row = e8 ? size_t(mxfp4_e8_pitch(int(k))) : 0;
-    // a row's planes in the load's staging slot, each from a 16-byte boundary (WeightLoader::expert_mat)
-    if (size_add(size_mul(blocks, lo.stride), size_add(scales_row, e8_row)) > kLoadSlotBytes - (e8 ? 32 : 16))
+    if (size_add(size_mul(blocks, lo.stride), size_add(scales_row, e8_row)) > load_slot_payload(scales_row, e8_row))
       throw std::runtime_error("packed expert row exceeds load slot");
     return {ExpertLayout::ggml_blocks, rows, blocks * lo.stride, scales_row, w.scale2 ? e : 0, e8_row};
   }

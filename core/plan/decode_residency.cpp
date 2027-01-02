@@ -185,9 +185,9 @@ void search_weights(const DecodeTask& t, const WalkResult& before, const RoundRe
   const LayerMoeFn moe_of = [&](int layer) {
     LayerMoe moe;
     moe.top_k = f.routed_top_k(layer);
-    if (const auto it = f.layer_work.find(layer); it != f.layer_work.end()) {
-      moe.flops_per_route = it->second.moe_flops_per_route;
-      moe.hidden = it->second.moe_hidden;
+    if (const int s = f.expert_step(layer); s >= 0) {
+      moe.flops_per_route = f.step_work[size_t(s)].moe_flops_per_route;
+      moe.hidden = f.step_work[size_t(s)].moe_hidden;
     }
     return moe;
   };

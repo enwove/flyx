@@ -246,6 +246,39 @@ void cache_model(flyx_bmodel& m) {
 
 constexpr size_t kSegForkSurcharge = kGraphForkBytes - kGraphForkMoreBytes;
 
+void drafter_cache_split() {
+  flyx_bmodel m;
+  cache_model(m);
+  m.cpu_execution = std::make_unique<CpuExecution>();
+  auto& st = *m.paged_weights;
+  auto& el = st.expert_layers[1];
+  st.drafter_expert_layer = el.physical_layer = 1;
+  el.group_experts = 1;
+  auto& moe = std::get<MoeBlock>(m.blocks[2]);
+  moe.act.kind = FLYX_MOE_RELU2;
+  moe.latent = 128;
+  moe.inter = 256;
+  for (auto* format : {&el.layout.gate_up.format, &el.layout.down.format}) {
+    format->planes.blk_data = true;
+    format->mat.blk.dtype = FLYX_DT_GGML_MXFP4;
+    format->mat.blk.q8 = true;
+  }
+  el.layout.gate_up.format.mat.N = moe.inter;
+  el.layout.down.format.mat.N = moe.latent;
+  uint8_t mask[8]{};
+  st.expert_cache.layers[1].handed = mask;
+  for (bool side : {false, true}) {
+    moe.from_side = side;
+    require(paged::layer_splits_misses(&m, st, 1), "draft cache: the same exact MXFP4 split as a target layer");
+    const auto launches = paged::expert_cache_blocks(&m, false, 3);
+    require(launches.blocks == 4 && launches.split == 3 && launches.side == (side ? 3u : 0u) &&
+                !paged::expert_cache_blocks(&m, false, 0).split,
+            "draft cache: budget each handoff, a side branch only with side rows, and neither for lookup");
+  }
+  el.layout.down.format.mat.blk.q8 = false;
+  require(!paged::layer_splits_misses(&m, st, 1), "draft cache: both projections must have the exact path");
+}
+
 void cached() {
   BackendOptions options;
   options.graphs = true;
@@ -255,13 +288,6 @@ void cached() {
   paged::ExpertCacheState& cache = m.paged_weights->expert_cache;
   require(paged::expert_cache_blocks(&m, false, 0).blocks == 2 && paged::expert_cache_blocks(&m, true, 0).blocks == 0,
           "cached: the blocks of the layers that take the cache");
-  // The second layer an MTP's: its block launches once a draft step.
-  const int physical = m.paged_weights->expert_layers[1].physical_layer;
-  m.paged_weights->expert_layers[1].physical_layer = 1;
-  m.paged_weights->drafter_expert_layer = 1;
-  require(paged::expert_cache_blocks(&m, false, 3).blocks == 1 + 3, "cached: an MTP's block once a draft step");
-  m.paged_weights->drafter_expert_layer = -1;
-  m.paged_weights->expert_layers[1].physical_layer = physical;
   flyx_plan round{};
   make_round(round, &m, 10);
   plan_lowered(&m, &round);
@@ -805,6 +831,7 @@ int main() {
     pending_and_packed();
     flipped();
     ceiling_shapes();
+    drafter_cache_split();
     cached();
     subsumed();
     round_head();

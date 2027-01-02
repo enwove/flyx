@@ -393,9 +393,7 @@ void blocks_pack(int dtype, const uint8_t* file, size_t n, uint8_t* payload, uin
       continue;
     }
     if (dtype == FLYX_DT_GGML_MXFP4) {  // E8M0 scale stored as exact bfloat16 (high 16 bits of GGML_E8M0_TO_FP32_HALF)
-      const uint8_t e = b[0];
-      const uint32_t fbits = e < 2 ? (0x00200000u << e) : (uint32_t(e - 1) << 23);
-      s[0] = uint16_t(fbits >> 16);
+      s[0] = mxfp4_scale_bits(b[0]);
       continue;
     }
     std::memcpy(s, b + s0, 2);
@@ -403,7 +401,17 @@ void blocks_pack(int dtype, const uint8_t* file, size_t n, uint8_t* payload, uin
   }
 }
 
-// Restore the scalar CPU decoder's file blocks when a resident expert gives its slot to another.
+void expert_blocks_pack(int dtype, const uint8_t* file, size_t n, uint8_t* payload, uint8_t* scales) {
+  if (dtype != FLYX_DT_GGML_MXFP4)
+    return blocks_pack(dtype, file, n, payload, reinterpret_cast<uint16_t*>(scales));
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t* block = file + i * sizeof(block_mxfp4);
+    scales[i] = block[offsetof(block_mxfp4, e)];
+    std::memcpy(payload + i * FMXFP4::kStride, block + FMXFP4::kSkip, FMXFP4::kStride);
+  }
+}
+
+// Restore the file representation from the dense block planes.
 void blocks_unpack(int dtype, const uint8_t* payload, const uint16_t* scales, size_t n, uint8_t* file) {
   const auto [skip, s0, s1, head] = file_planes(dtype);
   const auto l = blocks_layout(dtype);
@@ -429,10 +437,6 @@ void blocks_unpack(int dtype, const uint8_t* payload, const uint16_t* scales, si
       if (s1 >= 0) std::memcpy(b + s1, s + 1, 2);
     }
   }
-}
-
-void blocks_e8m0(const uint8_t* file, size_t n, uint8_t* e8) {
-  for (size_t i = 0; i < n; ++i) e8[i] = file[i * sizeof(block_mxfp4) + offsetof(block_mxfp4, e)];
 }
 
 void blocks_stage(const float* x, int ldx, int K, int rows, const Launch& L, bool q8) {

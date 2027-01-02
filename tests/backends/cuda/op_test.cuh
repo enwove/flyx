@@ -307,6 +307,7 @@ extern const BlockType kBlockTypes[21];
 const BlockType& block_type(int dtype);
 std::vector<uint8_t> random_blocks(const BlockType& bt, size_t n);
 BlockMat up_blocks(int dtype, const std::vector<uint8_t>& file, int rows, bool host = false);
+BlockMat up_expert_blocks(int dtype, const std::vector<uint8_t>& file, int rows, bool host = false);
 
 // The test scratch's rows x K in 8 bits as a fused producer or blocks_stage left them: the integers, the scales
 // and a round's sums (up to 16 rows; round: a wide round's rows, Launch::round_rows, which have them too).

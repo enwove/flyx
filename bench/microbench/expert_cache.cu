@@ -3,7 +3,7 @@
 // this GPU, the numbers behind docs/design/weight-offload.md's.  What a layer's plan and its empty copies take in a
 // captured graph of 28 layers, every routed expert found in a slot (512 experts, 256 slots, rounds of 1, 4 and 8 rows
 // of 10 experts), against a graph of a memset a layer; and the copies' rate in and out by their count and blocks,
-// against the copy engine's, and the time to settle them, for experts of 3.54 MB (about a Mistral 5 Nano expert).  Each
+// against the copy engine's, and the time to settle them, for experts the size of a NemoChonk Nano expert.  Each
 // figure is the median of 41 launches, each timed from the host to the stream's end.
 #include <algorithm>
 #include <chrono>
@@ -69,8 +69,8 @@ struct CacheLayer {
 void bench_expert_cache() {
   header();
   std::printf("expert cache: the time of a layer's plan, and the copies' rate\n");
-  constexpr int E = 512, S = 256, top_k = 10, layers = 28;
-  constexpr size_t B = 3538944;  // about a Mistral 5 Nano expert
+  constexpr int E = kNano.E, S = 256, top_k = kNano.top, layers = 28;
+  const size_t B = 2 * expert_block_bytes(FLYX_DT_GGML_MXFP4, kNano.I, kNano.H);
   cudaStream_t st = nullptr;
   CK(cudaStreamCreate(&st));
   prepare_expert_cache();

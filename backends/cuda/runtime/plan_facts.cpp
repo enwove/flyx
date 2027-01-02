@@ -160,7 +160,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
       }
       report_shared_ddr(m, out);
       out->link = m->plan_link_rates.link * 1e9;
-      out->link_mapped = m->plan_link_rates.link_mapped * 1e9;
+      out->link_mapped = m->ddr.best_mapped_read(m->plan_link_rates.link_mapped * 1e9);
       out->cpu_cold_read = m->plan_cpu_rates.bw_gbs * 1e9;
       out->cpu_cold_flops = m->plan_cpu_rates.gflops * 1e9;
     }

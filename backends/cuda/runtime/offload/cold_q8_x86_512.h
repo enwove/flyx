@@ -145,7 +145,17 @@ struct Q8_0Split512 {
   }
 };
 
-// One step of MXFP4 split planes: groups u..u+15, two a register, codes read as code + 12, one bfloat16 scale a group.
+// The 16-lane form of mxfp4_scales. A partial step ends exactly at the last exponent byte.
+FLYX_SIMD_INLINE __m512 mxfp4_scales512(const uint8_t* scales, int remaining) {
+  const __m128i bytes = remaining >= 16 ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(scales))
+                                       : _mm_maskz_loadu_epi8(__mmask16((1u << remaining) - 1), scales);
+  const __m512i e = _mm512_cvtepu8_epi32(bytes);
+  const __m512i normal = _mm512_slli_epi32(_mm512_sub_epi32(e, _mm512_set1_epi32(1)), 23);
+  const __m512i low = _mm512_slli_epi32(_mm512_add_epi32(e, _mm512_set1_epi32(1)), 21);
+  return _mm512_castsi512_ps(_mm512_max_epi32(normal, low));
+}
+
+// One step of MXFP4 split planes: groups u..u+15, two a register, codes read as code + 12, one E8M0 scale a group.
 struct Mxfp4Split512 {
   template <int M, class Dot, int A>
   static FLYX_SIMD_INLINE void step(const uint8_t* codes, const uint8_t* scales, const Packed& in, int u, int units,
@@ -156,19 +166,16 @@ struct Mxfp4Split512 {
     __m512i w[8];
     for (int i = 0; i < 8; ++i) {
       const int g = u + 2 * i;
-      const uint8_t* at = codes + 16 * size_t(g);
-      __m512i q;
-      if (g + 1 < units)
-        q = _mm512_castsi256_si512(load256(at));
-      else if (g < units)
-        q = _mm512_zextsi128_si512(_mm_loadu_si128(reinterpret_cast<const __m128i*>(at)));
-      else
-        q = _mm512_setzero_si512();
+      __m512i q = _mm512_setzero_si512();
+      if (g < units) {
+        const uint8_t* at = codes + 16 * size_t(g);
+        q = g + 1 < units ? _mm512_castsi256_si512(load256(at))
+                          : _mm512_zextsi128_si512(_mm_loadu_si128(reinterpret_cast<const __m128i*>(at)));
+      }
       const __m512i both = _mm512_srlv_epi64(_mm512_permutexvar_epi64(twice, q), high);
       w[i] = _mm512_shuffle_epi8(table, _mm512_and_si512(both, nibble));
     }
-    const __m512 dw =
-        _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(scale_bytes512(scales, u, units)), 16));
+    const __m512 dw = mxfp4_scales512(scales + u, units - u);
     const __m512i first = first_chunks(), second = second_chunks();
     for (int r = 0; r < M; ++r) {
       const int8_t* y = in.q[r] + 32 * size_t(u);

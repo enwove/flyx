@@ -58,6 +58,8 @@ struct ModelStepGeometry {
   uint64_t weight_bytes = 0;  // every weight of the description, once
   std::vector<LayerStepGeometry> visits;  // in the order a pass runs them (a looped layer: one a loop)
   std::vector<int> first_visit;  // by physical layer: its first visit, -1 for none
+  // A drafter's own routed experts have no target visit. Each draft step runs them on one row.
+  LayerStepGeometry drafter_moe;
 };
 
 // `program`: the prefill program; empty (synthetic tests): the blocks in their order.  `kv_format`: the format of the

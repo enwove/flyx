@@ -23,6 +23,7 @@
 #include <string>
 #include <type_traits>
 
+#include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/expert_base.cuh"
@@ -96,6 +97,32 @@ constexpr bool kNoExternalScale = false;
 template <class F>
 constexpr bool kNoExternalScale<F, std::void_t<decltype(F::kNoExternalScale)>> = F::kNoExternalScale;
 
+// Only an MXFP4 expert stores the scale as E8M0. Address its plane in bytes before applying any offsets:
+// there is no padding between rows, even when a row has an odd number of blocks.
+template <class F>
+struct MoeScaleRow {
+  using Stored = std::conditional_t<std::is_same_v<F, FMXFP4>, uint8_t, uint16_t>;
+  const Stored* data;
+
+  static __device__ __forceinline__ MoeScaleRow at(const uint16_t* plane, size_t first_block) {
+    if constexpr (kScalesInBlock<F>) return {};
+    else return {reinterpret_cast<const Stored*>(plane) + first_block * F::kScales};
+  }
+  // Only formats with a block header in the scales plane pass it to block_unit and block_load.
+  __device__ __forceinline__ const uint16_t* head() const {
+    if constexpr (kHeadInScales<F>) return data;
+    else return nullptr;
+  }
+  __device__ __forceinline__ uint32_t word(const uint8_t* w, size_t blk) const {
+    if constexpr (std::is_same_v<F, FMXFP4>) return mxfp4_scale_bits(data[blk]);
+    else return block_scales_word<F>(w, data, blk);
+  }
+  __device__ __forceinline__ float scale(const uint8_t* w, size_t blk, int i) const {
+    if constexpr (F::kScales == 1) return scale_bits<F>(word(w, blk));
+    else return block_scale<F>(w, data, blk, i);
+  }
+};
+
 // Unit u of activation rows in 8 bits: its 32 values, their scale and (types with minimums) their sums by 16.
 struct MoeQ8Act {
   uint4 lo, hi;
@@ -116,7 +143,7 @@ struct MoeDecodedCol {
   uint32_t w[8];
   float f[2], m[2];
 };
-// (block_scales: a block's scale words, two a word.)
+// sc_word holds up to two 16-bit scales.
 template <class F, class Local>
 __device__ __forceinline__ MoeDecodedCol moe_decode_unit(const Tables& T, const Local& local,
                                                          const typename F::Unit& unit_val,
@@ -176,22 +203,22 @@ __device__ __forceinline__ void moe_dp4a_tile(
   const int G = lane % GROUPS;
 
   const uint8_t* wn[NC];
-  const uint16_t* dn[NC];
+  MoeScaleRow<F> dn[NC];
 #pragma unroll
   for (int c = 0; c < C; ++c) {
     const int n0 = min(col0 + c, N_exp - 1);
     const size_t r0 = size_t(e) * N_exp + n0;
     wn[c] = W + r0 * blocks * F::kStride;
-    dn[c] = D + r0 * blocks * F::kScales;
+    dn[c] = MoeScaleRow<F>::at(D, r0 * blocks);
     if constexpr (FUSE_ACT) {
       if (W_up) {
         wn[C + c] = W_up + r0 * blocks * F::kStride;
-        dn[C + c] = D_up + r0 * blocks * F::kScales;
+        dn[C + c] = MoeScaleRow<F>::at(D_up, r0 * blocks);
       } else {
         const int n1 = min(col0 + c + I_or_H, N_exp - 1);
         const size_t r1 = size_t(e) * N_exp + n1;
         wn[C + c] = W + r1 * blocks * F::kStride;
-        dn[C + c] = D + r1 * blocks * F::kScales;
+        dn[C + c] = MoeScaleRow<F>::at(D, r1 * blocks);
       }
     }
   }
@@ -206,8 +233,8 @@ __device__ __forceinline__ void moe_dp4a_tile(
     const size_t blk = size_t(u / GROUPS);
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
-      raw[slot][c] = block_unit<F>(wn[c], dn[c], blk, G);
-      if constexpr (EXT_SCALE) scales[slot][c] = block_scales_word<F>(wn[c], dn[c], blk);
+      raw[slot][c] = block_unit<F>(wn[c], dn[c].head(), blk, G);
+      if constexpr (EXT_SCALE) scales[slot][c] = dn[c].word(wn[c], blk);
     }
   };
 #pragma unroll
@@ -603,6 +630,7 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
     constexpr int C = 8 / WARPS;
     const int col = C * (threadIdx.x >> 3);
     const size_t base = (size_t(e) * N_exp + col_base + col) * units;
+    const auto scales = MoeScaleRow<F>::at(D, 0);
     float sums[4][C][BT]{};
 #pragma unroll
     for (int g = 0; g < 4; ++g) {
@@ -612,7 +640,7 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
 #pragma unroll
       for (int c = 0; c < C; ++c) {
         const size_t i = base + c * units + u;
-        dot[c] = moe_decode_unit<F>(T, local, F::unit(W + i * F::kStride, 0), D[i], 0);
+        dot[c] = moe_decode_unit<F>(T, local, F::unit(W + i * F::kStride, 0), scales.word(W, i), 0);
       }
 #pragma unroll
       for (int b = 0; b < BT; ++b) {
@@ -1184,9 +1212,9 @@ __device__ __forceinline__ void moe_dp4a_tile_half(const Tables& T, const Local&
       const int n0 = min(col0 + cg + c, N_exp - 1);
       const size_t r0 = size_t(e) * N_exp + n0;
       const uint8_t* wn = W + r0 * blocks * F::kStride;
-      const uint16_t* dn = D + r0 * blocks * F::kScales;
-      dst.raw[c] = block_unit<F>(wn, dn, blk, G);
-      if constexpr (EXT_SCALE) dst.scales[c] = block_scales_word<F>(wn, dn, blk);
+      const auto dn = MoeScaleRow<F>::at(D, r0 * blocks);
+      dst.raw[c] = block_unit<F>(wn, dn.head(), blk, G);
+      if constexpr (EXT_SCALE) dst.scales[c] = dn.word(wn, blk);
     }
   };
 
@@ -1434,11 +1462,11 @@ struct MoeBlockAhead {
 };
 template <class F>
 __device__ __forceinline__ MoeBlockAhead<F> moe_block_ahead(const uint8_t* __restrict__ wn,
-                                                            const uint16_t* __restrict__ dn, int blk, int t4) {
+                                                            MoeScaleRow<F> dn, int blk, int t4) {
   MoeBlockAhead<F> a;
-  a.raw = block_load<F>(wn, dn, size_t(blk), t4);
-  a.s0 = block_scale<F>(wn, dn, size_t(blk), 0);
-  a.s1 = F::kScales > 1 ? block_scale<F>(wn, dn, size_t(blk), 1) : 0.f;
+  a.raw = block_load<F>(wn, dn.head(), size_t(blk), t4);
+  a.s0 = dn.scale(wn, size_t(blk), 0);
+  a.s1 = F::kScales > 1 ? dn.scale(wn, size_t(blk), 1) : 0.f;
   return a;
 }
 // The 8 units of a span a stream group takes (8 sg + s, s < 8, of span j: 8 / GROUPS blocks from base_blk, those
@@ -1446,25 +1474,19 @@ __device__ __forceinline__ MoeBlockAhead<F> moe_block_ahead(const uint8_t* __res
 // span ahead; the next while this one is decoded), every unit's weights handed to unit(s, weights).
 template <class F, class Unit>
 __device__ __forceinline__ void moe_unit_walk(const Tables& T, const typename F::Local& local,
-                                              const uint8_t* __restrict__ wn, const uint16_t* __restrict__ dn,
+                                              const uint8_t* __restrict__ wn, MoeScaleRow<F> dn,
                                               int base_blk, int blocks, int t4, int lane,
                                               const MoeBlockAhead<F>& first, Unit&& unit) {
   constexpr int GROUPS = F::kValues / 32, BPW = 8 / GROUPS;
-  typename F::Raw cur = first.raw;
-  float s0_cur = first.s0;
-  float s1_cur = first.s1;
+  MoeBlockAhead<F> cur = first;
 #pragma unroll
   for (int bi = 0; bi < BPW; ++bi) {
     const int b_idx = base_blk + bi;
     if (b_idx >= blocks) break;
-    const typename F::Lane ln = F::share(cur, t4, lane);
-    const float sc0 = s0_cur, sc1 = s1_cur;
+    const typename F::Lane ln = F::share(cur.raw, t4, lane);
+    const float sc0 = cur.s0, sc1 = cur.s1;
     if constexpr (BPW > 1) {
-      if (bi + 1 < BPW && b_idx + 1 < blocks) {
-        cur = block_load<F>(wn, dn, size_t(b_idx + 1), t4);
-        s0_cur = block_scale<F>(wn, dn, size_t(b_idx + 1), 0);
-        s1_cur = F::kScales > 1 ? block_scale<F>(wn, dn, size_t(b_idx + 1), 1) : 0.f;
-      }
+      if (bi + 1 < BPW && b_idx + 1 < blocks) cur = moe_block_ahead<F>(wn, dn, b_idx + 1, t4);
     }
 #pragma unroll
     for (int G = 0; G < GROUPS; ++G) unit(bi * GROUPS + G, moe_unit_weights<F>(T, local, ln, G, sc0, sc1, t4));
@@ -1565,12 +1587,12 @@ __global__ void __launch_bounds__(32 * kMoeMmaTileWarps * CT)
   // A warp's first block of span j, loaded a span ahead: its global load is in flight while the span before computes
   // (and while the block waits at the span's barrier), not after.
   using Ahead = MoeBlockAhead<F>;
-  auto load_ahead = [&](Ahead& a, int j, const uint8_t* wn, const uint16_t* dn) {
+  auto load_ahead = [&](Ahead& a, int j, const uint8_t* wn, MoeScaleRow<F> dn) {
     const int base_blk = (32 * j + 8 * wi) / GROUPS;
     if (j >= spans || base_blk >= blocks) return;
     a = moe_block_ahead<F>(wn, dn, base_blk, t4);
   };
-  auto compute_half = [&](int j, int buf, const uint8_t* wn, const uint16_t* dn, Ahead& ahead) {
+  auto compute_half = [&](int j, int buf, const uint8_t* wn, MoeScaleRow<F> dn, Ahead& ahead) {
     const int base_blk = (32 * j + 8 * wi) / GROUPS;
     if (base_blk >= blocks) return;
     const Ahead first = ahead;
@@ -1600,7 +1622,7 @@ __global__ void __launch_bounds__(32 * kMoeMmaTileWarps * CT)
     auto run_part = [&](int part) {
       const size_t ri = size_t(e) * N_exp + min(n0 + g + part * I_or_H, N_exp - 1);
       const uint8_t* wn = W + ri * blocks * F::kStride;
-      const uint16_t* dn = D + ri * blocks * F::kScales;
+      const auto dn = MoeScaleRow<F>::at(D, ri * blocks);
       if (part) {
         __syncthreads();
         zero_acc();
@@ -1654,7 +1676,7 @@ __global__ void __launch_bounds__(32 * kMoeMmaTileWarps * CT)
   } else {
     const size_t r0_idx = size_t(e) * N_exp + min(n0 + g, N_exp - 1);
     const uint8_t* wn0 = W + r0_idx * blocks * F::kStride;
-    const uint16_t* dn0 = D + r0_idx * blocks * F::kScales;
+    const auto dn0 = MoeScaleRow<F>::at(D, r0_idx * blocks);
     if (n0 < N_work) load_ahead(ahead, 0, wn0, dn0);
     stage(0, 0);
     for (int j = 0; j < spans; ++j) {
@@ -1773,7 +1795,7 @@ __global__ void __launch_bounds__(512 / MT)
   auto column = [&](int n0, int off, float (&v)[MT][4]) {
     const size_t ri = size_t(e) * N_exp + min(n0 + g + off, N_exp - 1);
     const uint8_t* wn = W + ri * blocks * F::kStride;
-    const uint16_t* dn = D + ri * blocks * F::kScales;
+    const auto dn = MoeScaleRow<F>::at(D, ri * blocks);
     float t01[MT][4], t2[MT][4];
 #pragma unroll
     for (int sg = 0; sg < 4; ++sg) {
@@ -1879,7 +1901,7 @@ __device__ __forceinline__ void stage_a16h_smem(const float* __restrict__ x, int
 
 template <class F, int BT>
 __device__ __forceinline__ void step_a16h_smem(const Tables& T, const typename F::Local& local,
-                                               const uint8_t* __restrict__ w_row, const uint16_t* __restrict__ d_row,
+                                               const uint8_t* __restrict__ w_row, MoeScaleRow<F> d_row,
                                                int k0, int kt, int lane, int nb, const float sm[BT][kMoeBlkKT],
                                                float acc[BT]) {
   static constexpr int GROUPS = F::kValues / 32, SUB = F::kSub;
@@ -1888,9 +1910,9 @@ __device__ __forceinline__ void step_a16h_smem(const Tables& T, const typename F
   const int u = (k0 >> 5) + lane;
   const int G = lane % GROUPS;
   const size_t blk = size_t(u / GROUPS);
-  const typename F::Unit raw = block_unit<F>(w_row, d_row, blk, G);
-  const float d0 = scale_bits<F>(block_scales<F>(w_row, d_row, blk)[0]);
-  const float d1 = F::kScales > 1 ? scale_bits<F>(block_scales<F>(w_row, d_row, blk)[1]) : 0.f;
+  const typename F::Unit raw = block_unit<F>(w_row, d_row.head(), blk, G);
+  const float d0 = d_row.scale(w_row, blk, 0);
+  const float d1 = F::kScales > 1 ? d_row.scale(w_row, blk, 1) : 0.f;
   uint32_t w[8];
   float f[2], m[2];
   F::unit_codes(T, local, raw, G, w);
@@ -1942,9 +1964,9 @@ __global__ void __launch_bounds__(128)
   const size_t r0_idx = size_t(p.at) * N_exp + min(col, N_exp - 1);
   const size_t r1_idx = FUSE_ACT ? (size_t(p.at) * N_exp + min(col + I, N_exp - 1)) : 0;
   const uint8_t* w0 = p.codes + r0_idx * bpr * F::kStride;
-  const uint16_t* d0 = p.scales + r0_idx * bpr * F::kScales;
+  const auto d0 = MoeScaleRow<F>::at(p.scales, r0_idx * bpr);
   const uint8_t* w1 = FUSE_ACT ? (p.codes + r1_idx * bpr * F::kStride) : nullptr;
-  const uint16_t* d1 = FUSE_ACT ? (p.scales + r1_idx * bpr * F::kScales) : nullptr;
+  const auto d1 = FUSE_ACT ? MoeScaleRow<F>::at(p.scales, r1_idx * bpr) : MoeScaleRow<F>{};
 
   float rm = 0.f;
   for (int k = threadIdx.x; k < K; k += blockDim.x)
@@ -2001,7 +2023,7 @@ __global__ void __launch_bounds__(128)
     const float rs = p.gain();
     const size_t r0_idx = size_t(p.at) * H + min(col, H - 1);
     const uint8_t* w0 = p.codes + r0_idx * bpr * F::kStride;
-    const uint16_t* d0 = p.scales + r0_idx * bpr * F::kScales;
+    const auto d0 = MoeScaleRow<F>::at(p.scales, r0_idx * bpr);
     const int rids[1] = {r * top_k + k_slot};
     float rm = 0.f;
     for (int k = threadIdx.x; k < K; k += blockDim.x)
@@ -2056,9 +2078,9 @@ __global__ void __launch_bounds__(128)
   const size_t r0_idx = size_t(p.at) * N_exp + min(col, N_exp - 1);
   const size_t r1_idx = FUSE_ACT ? (size_t(p.at) * N_exp + min(col + I_or_H, N_exp - 1)) : 0;
   const uint8_t* w0 = p.codes + r0_idx * bpr * F::kStride;
-  const uint16_t* d0 = p.scales + r0_idx * bpr * F::kScales;
+  const auto d0 = MoeScaleRow<F>::at(p.scales, r0_idx * bpr);
   const uint8_t* w1 = FUSE_ACT ? (p.codes + r1_idx * bpr * F::kStride) : nullptr;
-  const uint16_t* d1 = FUSE_ACT ? (p.scales + r1_idx * bpr * F::kScales) : nullptr;
+  const auto d1 = FUSE_ACT ? MoeScaleRow<F>::at(p.scales, r1_idx * bpr) : MoeScaleRow<F>{};
 
   for (int off = 0; off < nb_tot; off += BT) {
     const int nb = min(BT, nb_tot - off);
@@ -2303,20 +2325,20 @@ __global__ void __launch_bounds__(32 * kMmqWarps, kMmqTwoBlocks && sizeof(MoeMmq
   const float rs_u = (!IS_DOWN && W_up) ? (RS_up ? RS_up[e] : 1.f) : rs;
 
   const uint8_t* wn[NP];
-  const uint16_t* dn[NP];
+  MoeScaleRow<F> dn[NP];
 #pragma unroll
   for (int p = 0; p < NP; ++p) {
     if constexpr (!IS_DOWN) {
       if (p == 1 && W_up) {
         const size_t r = size_t(e) * N_exp + min(n0 + g, N_exp - 1);
         wn[1] = W_up + r * blocks * F::kStride;
-        dn[1] = D_up + r * blocks * F::kScales;
+        dn[1] = MoeScaleRow<F>::at(D_up, r * blocks);
         continue;
       }
     }
     const size_t r = size_t(e) * N_exp + min(n0 + g + (p ? I_or_H : 0), N_exp - 1);
     wn[p] = W + r * blocks * F::kStride;
-    dn[p] = D + r * blocks * F::kScales;
+    dn[p] = MoeScaleRow<F>::at(D, r * blocks);
   }
 
   // SUM32: a span's sums, read with its other loads and written after the span before it is computed.
@@ -2374,31 +2396,18 @@ __global__ void __launch_bounds__(32 * kMmqWarps, kMmqTwoBlocks && sizeof(MoeMmq
       for (int e4 = 0; e4 < 4; ++e4) acc[p][s][e4] = 0.f;
 
   // A projection's first block of span j, loaded a span ahead, as k_moe_blocks_q8_mma's.
-  struct Ahead {
-    typename F::Raw raw;
-    float s0 = 0.f, s1 = 0.f;
-  };
-  Ahead ahead[NP];
+  MoeBlockAhead<F> ahead[NP];
   auto load_ahead = [&](int j) {
     const int blk = kMmqUnits * j / GROUPS;
     if (j >= spans || blk >= blocks) return;
 #pragma unroll
-    for (int p = 0; p < NP; ++p) {
-      ahead[p].raw = block_load<F>(wn[p], dn[p], size_t(blk), t4);
-      ahead[p].s0 = block_scale<F>(wn[p], dn[p], size_t(blk), 0);
-      ahead[p].s1 = F::kScales > 1 ? block_scale<F>(wn[p], dn[p], size_t(blk), 1) : 0.f;
-    }
+    for (int p = 0; p < NP; ++p) ahead[p] = moe_block_ahead<F>(wn[p], dn[p], blk, t4);
   };
   auto compute = [&](int j, int buf) {
     const int base_blk = kMmqUnits * j / GROUPS;
-    typename F::Raw cur[NP];
-    float s0[NP], s1[NP];
+    MoeBlockAhead<F> cur[NP];
 #pragma unroll
-    for (int p = 0; p < NP; ++p) {
-      cur[p] = ahead[p].raw;
-      s0[p] = ahead[p].s0;
-      s1[p] = ahead[p].s1;
-    }
+    for (int p = 0; p < NP; ++p) cur[p] = ahead[p];
     load_ahead(j + 1);
 #pragma unroll
     for (int bi = 0; bi < BPS; ++bi) {
@@ -2408,9 +2417,9 @@ __global__ void __launch_bounds__(32 * kMmqWarps, kMmqTwoBlocks && sizeof(MoeMmq
       float sc0[NP], sc1[NP];
 #pragma unroll
       for (int p = 0; p < NP; ++p) {
-        ln[p] = F::share(cur[p], t4, lane);
-        sc0[p] = s0[p];
-        sc1[p] = s1[p];
+        ln[p] = F::share(cur[p].raw, t4, lane);
+        sc0[p] = cur[p].s0;
+        sc1[p] = cur[p].s1;
       }
       float dc[NP][2];  // FOLD: the block scale d0 of the accumulators' columns 2 t4 and 2 t4 + 1
       if constexpr (FOLD) {
@@ -2423,11 +2432,7 @@ __global__ void __launch_bounds__(32 * kMmqWarps, kMmqTwoBlocks && sizeof(MoeMmq
       if constexpr (BPS > 1) {
         if (bi + 1 < BPS && b_idx + 1 < blocks) {
 #pragma unroll
-          for (int p = 0; p < NP; ++p) {
-            cur[p] = block_load<F>(wn[p], dn[p], size_t(b_idx + 1), t4);
-            s0[p] = block_scale<F>(wn[p], dn[p], size_t(b_idx + 1), 0);
-            s1[p] = F::kScales > 1 ? block_scale<F>(wn[p], dn[p], size_t(b_idx + 1), 1) : 0.f;
-          }
+          for (int p = 0; p < NP; ++p) cur[p] = moe_block_ahead<F>(wn[p], dn[p], b_idx + 1, t4);
         }
       }
 #pragma unroll

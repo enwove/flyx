@@ -171,8 +171,8 @@ FLYX_HYBRID_HD inline size_t cold_row_scale_bytes(int dtype, int K) {
     case FLYX_DT_GGML_IQ2_XS:
     case FLYX_DT_GGML_IQ2_S:
     case FLYX_DT_GGML_IQ3_XXS: return size_t(K / 256) * 2;
-    case FLYX_DT_GGML_Q8_0:
-    case FLYX_DT_GGML_MXFP4: return size_t(K / 32) * 2;
+    case FLYX_DT_GGML_Q8_0: return size_t(K / 32) * 2;
+    case FLYX_DT_GGML_MXFP4: return size_t(K / 32);
     case FLYX_DT_GGML_NVFP4: return size_t(K) / 16;
     default: return 0;
   }
@@ -215,41 +215,45 @@ struct CacheSplitStats {
 };
 
 // A cache copy and a CPU handoff can both finish during the layer's other work. Time the
-// whole interval on the device, including the GPU-only case, to compare the priced split
-// with handing one more single-row expert to the CPU. A sequence owns its own samples.
+// whole interval on the device, including the GPU-only case. Compare the
+// covered handoff with a larger one. Each sequence owns its own samples.
 struct CacheSplitTiming {
   struct Pair {
     uint32_t ns[2]{}, visits = 0;
-    int base = 0;
+    uint16_t base = 0, trial = 0;
   };
-  Pair samples[kHybridMaxRows][kHybridMaxJobs]{};
+  // Above mailbox capacity, group by both candidates. Trial t has t possible
+  // covered prefixes [0, t), so its buckets follow 1 + ... + (t - 1) others.
+  static constexpr int kWidePairs = kHybridMaxJobs * (kHybridMaxJobs + 1) / 2;
+  Pair samples[kHybridMaxRows][kHybridMaxJobs + kWidePairs]{};
   uint64_t start = 0;
-  int rows = 0, misses = 0, extra = 0;
+  int rows = 0, bucket = 0, extra = 0;
 
-  FLYX_HYBRID_HD int begin(int r, int m, int base, uint64_t now) {
-    Pair& p = samples[r - 1][m - 1];
-    if (p.base != base) {
+  FLYX_HYBRID_HD int begin(int r, int m, int base, int trial, uint64_t now) {
+    rows = r;
+    bucket = m > kHybridMaxJobs ? kHybridMaxJobs + trial * (trial - 1) / 2 + base : m - 1;
+    Pair& p = samples[rows - 1][bucket];
+    if (p.base != base || p.trial != trial) {
       p = {};
-      p.base = base;
+      p.base = uint16_t(base);
+      p.trial = uint16_t(trial);
     }
     start = now;
-    rows = r;
-    misses = m;
     // Reverse successive pairs so a fixed order of layers doesn't pin every other layer to the CPU.
     const unsigned n = p.visits;
     if (n < 8 || (n & 31) < 2)
       extra = int((n ^ (n < 8 ? n >> 1 : n >> 5)) & 1);
     else
       extra = p.ns[1] && p.ns[1] < p.ns[0];
-    return base + extra;
+    return extra ? trial : base;
   }
 
   FLYX_HYBRID_HD void finish(uint64_t now, int jobs, bool late) {
     if (!start) return;
     const uint64_t elapsed = now - start;
     start = 0;
-    Pair& p = samples[rows - 1][misses - 1];
-    if (jobs != p.base + extra || !elapsed || elapsed > UINT32_MAX) return;
+    Pair& p = samples[rows - 1][bucket];
+    if (jobs != (extra ? p.trial : p.base) || !elapsed || elapsed > UINT32_MAX) return;
     uint32_t& ns = p.ns[extra];
     // A refusal can return immediately but the GPU still has to do the CPU's work.
     if (late && extra) {

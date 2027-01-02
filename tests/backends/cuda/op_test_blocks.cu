@@ -59,23 +59,16 @@ std::vector<uint8_t> random_blocks(const BlockType& bt, size_t n) {
 // The file's blocks on the device as the kernels read them (scales null where the payload has them); host: in pinned,
 // mapped host memory the kernels read over the bus, as the backend keeps an embedding no head reads (freed with
 // cudaFreeHost).
-BlockMat up_blocks(int dtype, const std::vector<uint8_t>& file, int rows, bool host) {
-  const BlockLayout l = blocks_layout(dtype);
-  const size_t n = file.size() / size_t(l.bytes);
-  std::vector<uint8_t> payload(n * size_t(l.stride));
-  std::vector<uint16_t> scales(n * size_t(l.scales));
-  blocks_pack(dtype, file.data(), n, payload.data(), scales.data());
-  std::vector<uint8_t> restored(file.size());
-  blocks_unpack(dtype, payload.data(), scales.data(), n, restored.data());
-  if (restored != file) throw std::runtime_error("expert eviction changed file blocks of dtype " + std::to_string(dtype));
+static BlockMat upload_planes(int dtype, int rows, bool host, const std::vector<uint8_t>& payload, const void* scales,
+                              size_t scale_bytes) {
   uint8_t* dp = nullptr;
   uint16_t* ds = nullptr;
   if (host) {  // the device's pointers (the host's are the same here: mapped, not write-combined)
     CK(cudaHostAlloc(&dp, payload.size(), cudaHostAllocMapped));
     void *d1 = nullptr, *d2 = nullptr;
     CK(cudaHostGetDevicePointer(&d1, dp, 0));
-    if (!scales.empty()) {
-      CK(cudaHostAlloc(&ds, scales.size() * 2, cudaHostAllocMapped));
+    if (scale_bytes) {
+      CK(cudaHostAlloc(&ds, scale_bytes, cudaHostAllocMapped));
       CK(cudaHostGetDevicePointer(&d2, ds, 0));
     }
     if (d1 != dp || d2 != ds) {
@@ -84,11 +77,31 @@ BlockMat up_blocks(int dtype, const std::vector<uint8_t>& file, int rows, bool h
     }
   } else {
     dp = dev<uint8_t>(payload.size());
-    if (!scales.empty()) ds = dev<uint16_t>(scales.size());
+    if (scale_bytes) ds = reinterpret_cast<uint16_t*>(dev<uint8_t>(scale_bytes));
   }
   CK(cuda_copy(dp, payload.data(), payload.size(), cudaMemcpyDefault));
-  if (ds) CK(cuda_copy(ds, scales.data(), scales.size() * 2, cudaMemcpyDefault));
+  if (ds) CK(cuda_copy(ds, scales, scale_bytes, cudaMemcpyDefault));
   return {dp, ds, dtype, rows};
+}
+
+BlockMat up_blocks(int dtype, const std::vector<uint8_t>& file, int rows, bool host) {
+  const BlockLayout l = blocks_layout(dtype);
+  const size_t n = file.size() / size_t(l.bytes);
+  std::vector<uint8_t> payload(n * size_t(l.stride));
+  std::vector<uint16_t> scales(n * size_t(l.scales));
+  blocks_pack(dtype, file.data(), n, payload.data(), scales.data());
+  std::vector<uint8_t> restored(file.size());
+  blocks_unpack(dtype, payload.data(), scales.data(), n, restored.data());
+  if (restored != file) throw std::runtime_error("round trip changed file blocks of dtype " + std::to_string(dtype));
+  return upload_planes(dtype, rows, host, payload, scales.data(), scales.size() * sizeof(uint16_t));
+}
+
+BlockMat up_expert_blocks(int dtype, const std::vector<uint8_t>& file, int rows, bool host) {
+  const BlockLayout l = blocks_layout(dtype);
+  const size_t n = file.size() / size_t(l.bytes);
+  std::vector<uint8_t> payload(n * size_t(l.stride)), scales(l.expert_scale_bytes(dtype, n));
+  expert_blocks_pack(dtype, file.data(), n, payload.data(), scales.empty() ? nullptr : scales.data());
+  return upload_planes(dtype, rows, host, payload, scales.data(), scales.size());
 }
 
 // Q5_0, Q4_0 and IQ4_NL weights on gemm_q8_0_pass's tiles (a GPU table's [[q5_0_pass]] / [[q4_0_pass]] /
@@ -1130,9 +1143,7 @@ void test_blocks() {
     CK(cudaFree(const_cast<uint16_t*>(W.scales)));
   }
   {  // MXFP4's E8M0 exponents, all 256 (e < 2: a subnormal scale): blocks_pack's codes with the scales or without them;
-     // its scales exact (2^(e - 128): GGML's values are twice the e2m1 codes); blocks_e8m0's bytes e, the E8M0 exponent
-     // of that scale too (its bf16 exponent field plus one, the two subnormals' from the mantissa).  The planes of
-     // experts with MXFP8 inputs (BlockMat::e8, the scales beside them where rounds take 8 bits) say the same.
+     // dense scales are exact (2^(e - 128): GGML's values are twice the e2m1 codes). Experts keep the original byte.
     const BlockType& bt = block_type(FLYX_DT_GGML_MXFP4);
     const size_t bytes = size_t(flyx_block_bytes(bt.dtype));
     std::vector<uint8_t> file = random_blocks(bt, 256);
@@ -1141,8 +1152,9 @@ void test_blocks() {
     std::vector<uint16_t> scales(256);
     blocks_pack(bt.dtype, file.data(), 256, codes.data(), scales.data());
     blocks_pack(bt.dtype, file.data(), 256, bare.data(), nullptr);
-    blocks_e8m0(file.data(), 256, e8.data());
-    bool ok = codes == bare;
+    std::vector<uint8_t> expert_codes(codes.size());
+    expert_blocks_pack(bt.dtype, file.data(), 256, expert_codes.data(), e8.data());
+    bool ok = codes == bare && codes == expert_codes;
     for (int e = 0; e < 256; ++e) {
       const uint32_t s = scales[size_t(e)], field = (s >> 7) & 0xFFu;
       const uint32_t of_scale = field ? field + 1 : (s & 0x40u) ? 1u : 0u;

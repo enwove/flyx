@@ -10,8 +10,7 @@
 namespace flyx::cuda {
 
 size_t RowFormat::slot_rows() const {
-  const size_t edges = 16 * (kRowPlanes - size_t(std::count(row.begin(), row.end(), size_t(0))) - 1);
-  const size_t rows = std::min((kLoadSlotBytes - edges) / total(row), kLoadSlotBytes / file_row);
+  const size_t rows = std::min(load_slot_payload(row[1], row[2]) / total(row), kLoadSlotBytes / file_row);
   if (!rows) throw std::runtime_error("a row larger than the load's staging buffer");
   return rows;
 }
@@ -75,20 +74,21 @@ RowFormat expert_rows(const flyx_tensor_view& v, const ExpertLayout& layout) {
   const size_t K = size_t(v.shape[2]);
   if (layout.format == ExpertLayout::nvfp4) return nvfp4_rows(K, std::nullopt);
   if (layout.format == ExpertLayout::bf16_rows) return bf16_rows(v, K, 1);
-  RowFormat f = block_rows(v.dtype, K);
-  f.row = {layout.payload_row, layout.scales_row, layout.e8_row};
-  if (!layout.e8_row) return f;
-  const size_t units = K / size_t(blocks_layout(v.dtype).values);
-  f.pack = [blocks = f.pack, units, file_row = f.file_row, pitch = layout.e8_row](const uint8_t* in, size_t rows,
+  const BlockLayout l = blocks_layout(v.dtype);
+  const size_t units = K / size_t(l.values), file_row = units * size_t(l.bytes), pitch = layout.e8_row;
+  return {file_row,
+          {layout.payload_row, layout.scales_row, pitch},
+          [dtype = v.dtype, units, file_row, pitch, payload = layout.payload_row](const uint8_t* in, size_t rows,
                                                                                 const RowPlanes& out) {
-    blocks(in, rows, out);
-    for (size_t r = 0; r < rows; ++r) {
-      uint8_t* const e8 = out.at[2] + r * pitch;
-      blocks_e8m0(in + r * file_row, units, e8);
-      std::memset(e8 + units, 0, pitch - units);
-    }
-  };
-  return f;
+            if (!pitch) return expert_blocks_pack(dtype, in, rows * units, out.at[0], out.at[1]);
+            // Extract the exponents once. Mixed inputs also need the same bytes without the row padding.
+            for (size_t r = 0; r < rows; ++r) {
+              uint8_t* const e8 = out.at[2] + r * pitch;
+              expert_blocks_pack(dtype, in + r * file_row, units, out.at[0] + r * payload, e8);
+              if (out.at[1]) std::memcpy(out.at[1] + r * units, e8, units);
+              std::memset(e8 + units, 0, pitch - units);
+            }
+          }};
 }
 
 size_t RowSource::rows_before(size_t p, size_t r) const {

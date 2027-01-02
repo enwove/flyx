@@ -50,9 +50,9 @@ using Situ = void (*)(const float* gate, const float* up, int n, float beta, flo
 // situ_exact::relu2 of n values (whole eights); false where a result is not finite (cold_relu2).
 using Relu2 = bool (*)(const float* v, int n, float limit, float* out);
 
-// A single MXFP4 input row. Returns false without writing the output when it needs the general signed Q8 tile.
-using Mxfp4Nonnegative = bool (*)(const uint8_t* codes, size_t code_stride, const uint8_t* scales, size_t scale_stride,
-                                  int count, const ColdQ8* x, int cols, uint8_t* buffer, float gain, float* out);
+// A single MXFP4 input row. Pairs of groups, when the row has a whole number of eight-group steps.
+using Mxfp4Single = void (*)(const uint8_t* codes, size_t code_stride, const uint8_t* scales, size_t scale_stride,
+                            int count, const ColdQ8* x, int cols, uint8_t* buffer, float gain, float* out);
 
 // One instruction set's kernels over split planes (cold_q8*.cpp), in tiles, with the scalar forms' bits.
 struct Q8Set {
@@ -62,7 +62,7 @@ struct Q8Set {
   Pack pack;
   Situ situ;
   Relu2 relu2;
-  Mxfp4Nonnegative mxfp4_nonnegative = nullptr;
+  Mxfp4Single mxfp4_single = nullptr;
 };
 
 // The cold_dot.cpp kernels of one instruction set: one row, or 2, 4 or 8 rows sharing one decode of a weight row.

@@ -33,6 +33,10 @@ namespace {
 
 constexpr int kSetWarps = 4;
 
+__device__ __forceinline__ uint32_t scale_pair(uint8_t e) {
+  return __byte_perm(uint32_t(mxfp4_scale_bits(e)), 0u, 0x1010);
+}
+
 // Rows of float32 values as bf16 (nearest), each block of 32 values interleaved: positions 2 c, 2 c + 1 values c,
 // c + 16.  A block a row and 256 threads; a thread a pair.
 __global__ void __launch_bounds__(256) k_moe_stage_mxfp4_bf16(const float* x, int ldx, int K,
@@ -71,13 +75,13 @@ __device__ __forceinline__ void mxfp4x8_to_bf16(uint32_t w, uint32_t out[4]) {
 constexpr int kSpan = 16;
 constexpr int kRow = kSpan * 32 + 32;   // bf16 a row: rows 16 banks apart
 constexpr int kWcol = kSpan * 16 + 16;  // bytes a column: 68 words, 4 banks apart (a warp's 8 columns x 4 lanes)
-constexpr int kScol = kSpan + 4;        // scales a column (u16): 10 words
+constexpr int kScol = kSpan + 4;        // exponents a column: 5 words
 template <int BM, int SETS>
 struct Smem {
   struct Stage {
     alignas(16) bf16 rows[BM][kRow];
     alignas(16) uint8_t w[8 * SETS][kWcol];
-    alignas(16) uint16_t s[8 * SETS][kScol];
+    alignas(16) uint8_t s[8 * SETS][kScol];
   };
   union {
     Stage st[2];
@@ -89,7 +93,7 @@ struct Smem {
 
 template <bool FUSE_ACT, bool IS_DOWN, int BM, int SETS>
 __global__ void __launch_bounds__(32 * kSetWarps * SETS)
-    k_moe_mxfp4_bf16_mma(const bf16* xa, const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
+    k_moe_mxfp4_bf16_mma(const bf16* xa, const uint8_t* __restrict__ W, const uint8_t* __restrict__ D,
                      const float* __restrict__ RS, int N_exp, int I_or_H, int K, const MoeTask* tasks,
                      const int* n_tasks, const int* pairs, int top_k, MoeAct mact,
                      float* __restrict__ out, int ld_out, ExpertGroupTable gt) {
@@ -100,7 +104,7 @@ __global__ void __launch_bounds__(32 * kSetWarps * SETS)
   if (tid_y >= *n_tasks) return;
   const MoeTask tk = tasks[tid_y];
   const int e_global = tk.expert, nb = tk.nb;
-  const ExpertPlanes<uint16_t> expert = expert_planes(gt, e_global, W, D, RS);
+  const ExpertPlanes<uint8_t> expert = expert_planes(gt, e_global, W, D, RS);
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<Smem<BM, SETS>*>(smem_raw);
   const int tid = threadIdx.x;
@@ -136,19 +140,10 @@ __global__ void __launch_bounds__(32 * kSetWarps * SETS)
       const bool ok = u < n_s;
       cp_async16(&S.w[c][16 * u], expert.codes + (r * size_t(units) + size_t(kSpan) * j + (ok ? u : 0)) * 16, ok);
     }
-    if ((units & 1) == 0) {  // their scales two at a time (4 bytes, aligned where a row's units are even)
-      for (int i = tid; i < NC * (kSpan / 2); i += NT) {
-        const int c = i / (kSpan / 2), u = 2 * (i % (kSpan / 2));
-        const size_t r = size_t(expert.at) * N_exp + min(row0 + c0 + c, N_exp - 1);
-        const bool ok = u < n_s;
-        cp_async4(&S.s[c][u], expert.scales + r * size_t(units) + size_t(kSpan) * j + (ok ? u : 0), ok);
-      }
-    } else {
-      for (int i = tid; i < NC * n_s; i += NT) {
-        const int c = i / n_s, u = i - c * n_s;
-        const size_t r = size_t(expert.at) * N_exp + min(row0 + c0 + c, N_exp - 1);
-        S.s[c][u] = expert.scales[r * size_t(units) + size_t(kSpan) * j + u];
-      }
+    for (int i = tid; i < NC * (kSpan / 4); i += NT) {
+      const int c = i / (kSpan / 4), u = 4 * (i % (kSpan / 4));
+      const size_t r = size_t(expert.at) * N_exp + min(row0 + c0 + c, N_exp - 1);
+      mxfp4_stage_exponents(&S.s[c][u], expert.scales + r * size_t(units), units, kSpan * j + u);
     }
     cp_async_commit();
   };
@@ -161,8 +156,8 @@ __global__ void __launch_bounds__(32 * kSetWarps * SETS)
       const int ul = 4 * wi + s;
       if (s >= n_w) break;
       const uint32_t q = *reinterpret_cast<const uint32_t*>(&S.w[cl][16 * ul + 4 * t4]);
-      // the stored scale 0.5 2^(e - 127) on both halves: times GGML's values, 2 e2m1
-      const uint32_t sb = __byte_perm(uint32_t(S.s[cl][ul]), 0u, 0x1010);
+      // the scale 0.5 2^(e - 127) on both halves: times GGML's values, 2 e2m1
+      const uint32_t sb = scale_pair(S.s[cl][ul]);
       const __nv_bfloat162 s2 = *reinterpret_cast<const __nv_bfloat162*>(&sb);
       uint32_t bw[4];
       mxfp4x8_to_bf16(q, bw);
@@ -194,12 +189,12 @@ void launch(const bf16* xa, const ExpertMat& W, int N_work, int I_or_H, int K, c
   static const bool ready = set_dynamic_smem(kernel, sizeof(Smem<BM, SETS>));
   if (!ready) throw std::runtime_error("moe_mxfp4_bf16_mma: the device refused its shared memory");
   launch_dependent_smem(kernel, dim3(ceil_div(N_work, 8 * SETS), max_tiles), dim3(32 * kSetWarps * SETS),
-                        sizeof(Smem<BM, SETS>), L, xa, W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc.tasks,
+                        sizeof(Smem<BM, SETS>), L, xa, W.blk.data, mxfp4_exponents(W), W.rs, W.N, I_or_H, K, sc.tasks,
                         sc.n_tasks, sc.pairs, top_k, mact, out, ld_out, W.table);
 }
 
 // ---- Prefill passes (more than FLYX_MAX_ROWS rows): swap-AB tiles ----------------------------------------------
-// A the experts' weight rows (their codes times the stored scale, exact in bf16), B the task's rows (bf16, staged in
+// A the experts' weight rows (their codes times the scale, exact in bf16), B the task's rows (bf16, staged in
 // the blocks' pairs (c, c + 16)), C[weight row][row]: one float32 sum an output, MMA after MMA in K's order, so every
 // tile shape gives the same bits (numerics.md K) and the shape follows the rows each expert has
 // (moe_mxfp4_bf16_pass_plan).  Rounds take the K-split kernels above.  A block: 16 MT WM weight rows (fused gate|up:
@@ -212,11 +207,11 @@ template <int BM, int BN, int NS, int SU>
 struct PassSmem {
   static constexpr int kXrow = SU * 64;                      // bytes a row a stage
   static constexpr int kWrow = SU == 2 ? 32 : SU * 16 + 16;  // bytes a weight row a stage
-  static constexpr int kSrow = SU + 2;                       // a weight row's scales a stage (u16): 4-byte pairs
+  static constexpr int kSrow = kMxfp4ScaleRow<SU>;           // E8M0 bytes a weight row a stage
   struct Stage {
     alignas(16) uint8_t x[BN * kXrow];
     alignas(16) uint8_t w[BM * kWrow];
-    alignas(16) uint16_t s[BM * kSrow];
+    alignas(16) uint8_t s[BM * kSrow];
   };
   Stage st[NS];
   int pids[BN];
@@ -224,21 +219,21 @@ struct PassSmem {
 
 template <bool FUSE_ACT, bool IS_DOWN, int MT, int NT, int WM, int NS, int SU, int MINB>
 __global__ void __launch_bounds__(32 * WM, MINB)
-    k_moe_mxfp4_bf16_pass(const bf16* xa, const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
+    k_moe_mxfp4_bf16_pass(const bf16* xa, const uint8_t* __restrict__ W, const uint8_t* __restrict__ D,
                           const float* __restrict__ RS, int N_exp, int I_or_H, int K, const MoeTask* tasks,
                           const int* n_tasks, const int* pairs, int top_k, MoeAct mact, float* __restrict__ out,
                           int ld_out, bf16* __restrict__ out16, ExpertGroupTable gt) {
   constexpr int BM = 16 * MT * WM, BN = 8 * NT, NTH = 32 * WM, COLS = FUSE_ACT ? BM / 2 : BM;
   using S_t = PassSmem<BM, BN, NS, SU>;
   constexpr int XR = S_t::kXrow, WR = S_t::kWrow, SR = S_t::kSrow;
-  static_assert(SU % 2 == 0 && NT % 4 == 0, "stages of pairs of units (scales 4 bytes at a time), chunks of NT / 4");
+  static_assert(SU % 2 == 0 && NT % 4 == 0, "stages of pairs of units, chunks of NT / 4");
   pdl_trigger();
   pdl_wait();  // the staged rows and the tasks: the kernels before
   const int tid_y = int(blockIdx.y);
   if (tid_y >= *n_tasks) return;
   const MoeTask tk = tasks[tid_y];
   const int e_global = tk.expert, nb = tk.nb;
-  const ExpertPlanes<uint16_t> expert = expert_planes(gt, e_global, W, D, RS);
+  const ExpertPlanes<uint8_t> expert = expert_planes(gt, e_global, W, D, RS);
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<S_t*>(smem_raw);
   const int tid = threadIdx.x, lane = tid & 31, wm = tid >> 5, g = lane >> 2, t4 = lane & 3;
@@ -248,7 +243,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   for (int i = tid; i < nb; i += NTH) sm.pids[i] = pairs[tk.p0 + i];
   __syncthreads();
   // a thread's copies, the same every stage: chunk xc (16 bytes) of rows xr + q XRP (past nb: zeros); chunks
-  // (weight row, unit) tid + q NTH; scale pairs tid + q NTH (4 bytes, where a row's units are even, else one by one)
+  // (weight row, unit) tid + q NTH; words of exponents tid + q NTH
   constexpr int XC = 4 * SU, XRP = NTH / XC, XQ = BN / XRP;
   static_assert(NTH % XC == 0 && BN % XRP == 0 && XRP % 2 == 0, "row copies");
   const int xc = tid % XC, xr = tid / XC;
@@ -302,10 +297,8 @@ __global__ void __launch_bounds__(32 * WM, MINB)
         const int wo = wl + 16 * mt * WR + 16 * (SU == 2 ? u ^ wsw : u);
         const uint32_t qa = *reinterpret_cast<const uint32_t*>(S.w + wo);
         const uint32_t qb = *reinterpret_cast<const uint32_t*>(S.w + wo + 8 * WR);
-        const uint32_t sel = (u & 1) ? 0x3232u : 0x1010u;  // the stored scale 0.5 2^(e - 127) on both halves
-        const uint16_t* sp = S.s + sl + 16 * mt * SR + (u & ~1);
-        const uint32_t sa = __byte_perm(*reinterpret_cast<const uint32_t*>(sp), 0u, sel);
-        const uint32_t sb = __byte_perm(*reinterpret_cast<const uint32_t*>(sp + 8 * SR), 0u, sel);
+        const uint8_t* sp = weights.exponents(S, j, g) + sl + 16 * mt * SR + u;
+        const uint32_t sa = scale_pair(sp[0]), sb = scale_pair(sp[8 * SR]);
         uint32_t pa[4], pb[4];
         mxfp4x8_to_bf16(qa, pa);
         mxfp4x8_to_bf16(qb, pb);
@@ -409,8 +402,8 @@ void launch_pass_cfg(const bf16* xa, const ExpertMat& W, int N_work, int I_or_H,
   if (!moe_mxfp4_pass_offsets_fit(W.experts_a_base(), W.N, K, sc.chunk_rows, sc.max_top_k))
     throw std::logic_error("moe_mxfp4_bf16_pass: offsets past 32 bits, which a load refuses (kernel_limits)");
   launch_dependent_smem(kernel, dim3(ceil_div(N_work, COLS), max_tiles), dim3(32 * WM), sizeof(S_t), L, xa,
-                        W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc.tasks, sc.n_tasks, sc.pairs, top_k, mact,
-                        out, ld_out, out16, W.table);
+                        W.blk.data, mxfp4_exponents(W), W.rs, W.N, I_or_H, K, sc.tasks, sc.n_tasks, sc.pairs, top_k,
+                        mact, out, ld_out, out16, W.table);
 }
 
 template <bool FUSE_ACT, bool IS_DOWN, int TOK>
