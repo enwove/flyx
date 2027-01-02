@@ -43,6 +43,10 @@ bool routed_group(const ResourceObject& o) {
   return o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer;
 }
 
+bool cached_layer(const DecodeRoundModel& model, int layer) {
+  return model.cache_layers && std::ranges::find(*model.cache_layers, layer) != model.cache_layers->end();
+}
+
 // What a use reads where it lies, a round: all its bytes but where it states fewer.
 double read_bytes(const interfaces::StepUse& u) {
   return double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
@@ -112,7 +116,7 @@ struct RoutedReads {
   }
 
   static double miss_share(const DecodeRoundModel& model, int layer) {
-    if (!model.cache_layers || std::ranges::count(*model.cache_layers, layer) == 0) return 1.0;
+    if (!cached_layer(model, layer)) return 1.0;
     return model.shares->known(layer) ? kCacheMissKnown : kCacheMissUniform;
   }
 };
@@ -140,6 +144,10 @@ class RoundPrice {
     ReadBytes sum;
     for (size_t s = 0; s < m_.steps.size(); ++s) {
       if (!target_step(m_.steps[s])) continue;
+      // Even initially resident experts can be evicted. Fitting predicted misses as GPU reads credits
+      // the GPU with the CPU's work too and can price the CPU out of the next layout.
+      const int layer = m_.steps[s].physical_layer;
+      if (cached_layer(model_, layer) || model_.cache_misses.contains(layer)) return {};
       const StepPrice p = step(s);
       if (p.off.layer >= 0 || p.stages || p.scans) return {};
       sum.device_bytes += p.reads.device_bytes;

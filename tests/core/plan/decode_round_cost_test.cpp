@@ -18,7 +18,7 @@
 //     them, apart from its parts, priced as a layer's groups (pinned ones in place, a pageable group copied whole);
 //   * of a round with its drafter's steps, what each further draft step reads again;
 //   * plan::decode_round_reads: what the round reads by where the placement keeps it, in all what it reads with every
-//     weight on the device; none where copies run beside the steps or a low-bit K/V copy is scanned;
+//     weight on the device; none where copies overlap, a low-bit K/V copy is scanned or cache misses are estimated;
 //   * nothing priced without a manifest, an estimate or valid speeds.
 #include <cmath>
 #include <cstdint>
@@ -549,10 +549,17 @@ void reads_by_where_they_are() {
         "half the experts in host memory: half the experts' bytes over the link");
   check(on_cpu && near(on_cpu->cpu_bytes, group * touch) && on_cpu->host_bytes == 0.0,
         "computed by the CPU: its bytes, none over the link");
-  const std::vector<int> cached = {kLayer};
-  const auto found = at(cold, 4, &cached);
-  check(found && found->host_bytes < in_place->host_bytes && near(found->host_bytes + found->device_bytes, all),
-        "an expert cache finds part of them on the device");
+  const std::vector<int> cached = {kLayer}, other = {kLayer + 1};
+  check(!at(cold, 4, &cached), "a cache's estimated misses cannot measure the GPU's host read rate");
+  check(!at(res, 4, &cached), "a shared cache can evict experts that start on the device");
+  const ExpertGroupShares shares(x.m, nullptr);
+  check(!decode_round_reads({.manifest = &x.m, .walk = &res, .estimate = estimate(), .shares = &shares, .speeds = &sp,
+                             .cache_misses = {{kLayer, 0.5}}},
+                            4, 64),
+        "a predicted miss share cannot stand in for measured reads");
+  const auto unrelated = at(cold, 4, &other);
+  check(unrelated && near(unrelated->host_bytes, in_place->host_bytes),
+        "a cache on another layer leaves the measured reads alone");
   check(near(at(dense, 4)->host_bytes, double(kDenseBytes)) && near(at(hosted, 4)->host_bytes, kv),
         "dense weights and K/V in host memory are read from it");
 
