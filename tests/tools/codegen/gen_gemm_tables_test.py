@@ -1552,27 +1552,27 @@ refusals = {
         "maybe rows, and columns and units"),
     "moe_down half on unsupported Q2_K": (
         f'[rules]\nmoe_down = [{{ types = ["Q2_K"], half = 2 }}, {{ types = ["Q2_K"], columns = 0, units = 0 }}, {MOE_REST}]\n',
-        "support the half-warp tile"),
+        "support k_moe_blocks_q8_dp4a_half"),
     "moe_down half on unsupported Q3_K": (
         f'[rules]\nmoe_down = [{{ types = ["Q3_K"], half = 4 }}, {{ types = ["Q3_K"], columns = 0, units = 0 }}, {MOE_REST}]\n',
-        "support the half-warp tile"),
+        "support k_moe_blocks_q8_dp4a_half"),
     "moe_down half on unsupported Q5_K": (
         f'[rules]\nmoe_down = [{{ types = ["Q5_K"], half = 1 }}, {{ types = ["Q5_K"], columns = 0, units = 0 }}, {MOE_REST}]\n',
-        "support the half-warp tile"),
+        "support k_moe_blocks_q8_dp4a_half"),
     "moe_down half on unsupported Q6_K": (
         f'[rules]\nmoe_down = [{{ types = ["Q6_K"], half = 2 }}, {{ types = ["Q6_K"], columns = 0, units = 0 }}, {MOE_REST}]\n',
-        "support the half-warp tile"),
+        "support k_moe_blocks_q8_dp4a_half"),
     "moe_down half on unsupported Q4_1": (
         f'[rules]\nmoe_down = [{{ types = ["Q4_1"], half = 2 }}, {{ types = ["Q4_1"], columns = 0, units = 0 }}, {MOE_REST}]\n',
-        "support the half-warp tile"),
+        "support k_moe_blocks_q8_dp4a_half"),
     "moe_down half on unsupported Q5_1": (
         f'[rules]\nmoe_down = [{{ types = ["Q5_1"], half = 2 }}, {{ types = ["Q5_1"], columns = 0, units = 0 }}, {MOE_REST}]\n',
-        "support the half-warp tile"),
+        "support k_moe_blocks_q8_dp4a_half"),
     "moe_down half on unsupported IQ4_XS": (
         f'[rules]\nmoe_down = [{{ types = ["IQ4_XS"], half = 4 }}, {{ types = ["IQ4_XS"], columns = 0, units = 0 }}, {MOE_REST}]\n',
-        "support the half-warp tile"),
+        "support k_moe_blocks_q8_dp4a_half"),
     "moe_down half on untyped rule": (
-        f"[rules]\nmoe_down = [{{ half = 2 }}, {MOE_REST}]\n", "support the half-warp tile"),
+        f"[rules]\nmoe_down = [{{ half = 2 }}, {MOE_REST}]\n", "support k_moe_blocks_q8_dp4a_half"),
     "moe_down half combined with columns and units": (
         f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], half = 4, columns = 4, units = 1 }}, '
         f'{{ types = ["IQ3_XXS"], columns = 4, units = 1 }}, {MOE_REST}]\n', "not both"),

@@ -394,9 +394,8 @@ MOE_DP4A_TYPES = frozenset({"IQ3_XXS", "IQ3_S", "IQ2_S", "IQ2_XXS", "IQ2_XS", "I
 # The 32-value tables-free types that default to half-warp C = 2 on original moe_down for K <= 512
 # (variants/moe_down.h: is_moe_dp4a_half_default_type).
 MOE_DP4A_HALF_DEFAULT_TYPES = frozenset({"Q4_0", "Q5_0", "Q8_0", "IQ4_NL", "NVFP4"})
-# All block types the half-warp tile (moe_blocks_dp4a.cuh) takes (launchers/moe.cuh: kMoeDp4aHalfTypes): 32-value
-# tables-free types plus 256-value MOE_DP4A_TYPES whose <= 8-lane block/shuffle groups stay inside each 16-lane
-# half-warp.
+# All block types k_moe_blocks_q8_dp4a_half supports (launchers/moe.cuh: kMoeDp4aHalfTypes): 32-value tables-free
+# types plus 256-value MOE_DP4A_TYPES whose <= 8-lane block/shuffle groups stay inside each 16-lane half-warp.
 MOE_DP4A_HALF_TYPES = MOE_DP4A_HALF_DEFAULT_TYPES | MOE_DP4A_TYPES
 MOE_DOWN_HALF_CS = (1, 2, 4)
 MOE_HALF_MAX_K = 512  # 16 units of 32 values: maximum K for half-warp down tile
@@ -745,7 +744,7 @@ def moe_rules(rules, where, c: Compiled, family: str = "moe_gate_up"):
     (dtype, rows, K) — including K > 512 and moe_down_half=off — is served by its own rules alone.
     - Full-warp rules name `columns` and `units`; only MOE_DP4A_TYPES may pick a configuration beside MOE_ORIGINAL.
     - In moe_down alone, a rule may instead name `half = 1 | 2 | 4` (mutually exclusive with `columns`/`units`,
-      `k_max <= 512`, types in MOE_DP4A_HALF_TYPES) for the half-warp tile.
+      `k_max <= 512`, types in MOE_DP4A_HALF_TYPES) for k_moe_blocks_q8_dp4a_half.
     Returns (types, lo, hi, cfg) for moe_gate_up, and (types, lo, hi, k_max, cfg, half) for moe_down."""
     is_down = family == "moe_down"
     allowed = {"types", "rows", *MOE_KEYS, "k_max", "half"} if is_down else {"types", "rows", *MOE_KEYS}
@@ -778,7 +777,7 @@ def moe_rules(rules, where, c: Compiled, family: str = "moe_gate_up"):
                 raise SystemExit(f"{where}: moe_down half takes 1, 2 or 4 (outputs per half-warp): {r}")
             if not types or any(t not in MOE_DP4A_HALF_TYPES for t in types):
                 raise SystemExit(f"{where}: moe_down half rule {r}: only {', '.join(sorted(MOE_DP4A_HALF_TYPES))} "
-                                 "support the half-warp tile")
+                                 "support k_moe_blocks_q8_dp4a_half")
             k_max = r.get("k_max", MOE_HALF_MAX_K)
             if type(k_max) is not int or not 1 <= k_max <= MOE_HALF_MAX_K:
                 raise SystemExit(f"{where}: moe_down half-warp rules require k_max within 1..{MOE_HALF_MAX_K}: {r}")

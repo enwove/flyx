@@ -181,6 +181,28 @@ int bench_moe_projection(int dtype, bool down, const MoeShape& shape, const std:
       std::fflush(stdout);
       continue;
     }
+    // gate|up's activations straight into down's 8 bits, as a round whose down stays on the dp4a kernels takes them
+    auto run_q8out = [&] {
+      if (nvfp4) options.moe_nvfp4_rounds = kNvfp4RoundsQ8;
+      options.moe_dp4a = options.moe_down_half = -1;
+      if (!moe_dp4a_q8out_takes(W, rows, top, I, K, &sc, launch)) return;
+      const float* in = nvfp4 ? act_f32 : x;
+      moe_stage_q8(in, K, K, rows, sc, moe_q8_mins(W), st);
+      const size_t n = size_t(rows) * size_t(top) * size_t(I);
+      const MoeQ8Out q8 = moe_q8_out_in(gu_out, rows * top, I, moe_q8_mins(W));
+      auto call = [&](const int* eidx) {
+        moe_gate_up(in, K, W, eidx, rows, top, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, nullptr, I, &sc, launch,
+                    [&](MoeGateUp& p) { p.out_q8 = q8; p.q8_ready = true; });
+      };
+      call(indices);
+      std::vector<int8_t> host(n);
+      CK(cudaStreamSynchronize(st));
+      CK(cudaMemcpy(host.data(), q8.q8_a, n, cudaMemcpyDeviceToHost));
+      report(
+          "q8out", [&] { for (int i = 0; i < kMoeRouteSets; ++i) call(indices + size_t(i) * rows * top); },
+          fnv1a(host.data(), n), "ok");
+    };
+    if (!down) run_q8out();
     std::optional<uint64_t> ref_hash;
     auto run_case = [&](int rounds_kind, int dp4a_cfg, int down_half, const char* label, bool check_ref) {
       if (nvfp4) options.moe_nvfp4_rounds = rounds_kind;
@@ -347,7 +369,8 @@ void bench_moe(int argc, char** argv) {
   std::printf("%s, E=%d top=%d H=%d I=%d, CUDA driver API %d\n"
               "32 calls per graph, rotating expert sets, 3 warmup replays and 5 timed replays. "
               "Effective GB/s uses the distinct packed expert bytes per call.\n"
-              "Gate|up reads pre-staged Q8 and writes fused SiTU in BF16 (NVFP4: float32). Down includes the weighted "
+              "Gate|up reads pre-staged Q8 and writes fused SiTU in BF16 (NVFP4: float32), `q8out` in the 8 bits down "
+              "reads, as most rounds do. Down includes the weighted "
               "sum and reads staged BF16 (NVFP4 mma) or stages Q8 (packed / NVFP4 q8). Each call builds its grouping "
               "when rows > 1.\n"
               "Rows past 16 are a wide round's (the rounds' kernels as the generic layer runs them: gate|up and its "
@@ -355,7 +378,7 @@ void bench_moe(int argc, char** argv) {
               "NVFP4 on bf16 inputs (moe_nvfp4_rounds=mma).\n"
               "K rounds up to each format's block alignment (256-weight blocks: next multiple of 256; Q4_1/Q5_1: 128; "
               "NVFP4: 64; 32-weight blocks: 32). For down with K <= 512, full and compiled half1/half2/half4 sweep "
-              "the half-warp tile (C in {1, 2, 4} outputs/half-warp). Every dp4a variant is verified "
+              "k_moe_blocks_q8_dp4a_half (C in {1, 2, 4} outputs/half-warp). Every dp4a variant is verified "
               "bit-identical on route set 0.\n"
               "op      format      N    K rows experts  distinct_MB variant        us/call  eff_GB/s  checksum          "
               "check\n",

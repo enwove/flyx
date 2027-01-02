@@ -169,14 +169,6 @@ bool moe_down_half_compiled(int dtype, int c, int rows) {
 #endif
 }
 
-int moe_down_tile_half(const KernelOptions& o, int dtype, int rows, int K, int cfg) {
-  const bool forced = o.moe_dp4a >= 0 && moe_dp4a_compiled(dtype, o.moe_dp4a, false, rows, true);
-  const int c = moe_down_resolve_half(tables::kMoeDown, static_cast<size_t>(tables::kMoeDownCount),
-                                      tables::rules_sku(o.tuning, tables::kFamilyMoeDown), dtype, rows, K,
-                                      o.moe_down_half, forced, cfg);
-  return c && moe_down_half_compiled(dtype, c, rows) ? c : 0;
-}
-
 void hybrid_finish(HybridFinish a, bool fuse_act, int pairs, cudaStream_t st) {
   // (an up of another format than its gate's: its raw rows are a call of their own)
   if (fuse_act && (!moe_act_base(a.act) || (a.up.n_experts && hybrid_dtype(a.up) != hybrid_dtype(a.w))))
