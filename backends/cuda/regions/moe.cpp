@@ -1217,11 +1217,10 @@ bool MoeRun::stage_x_both() {
 void MoeRun::gate_and_up(const Slice& x, Activations& a) {
   const ExpertMat &gate = f.gate_up, &up = f.up;
   const int rows = x.rows;
-  // One launch for both: a round on the dp4a kernels, which write down's 8-bit rows where they can, or a prompt pass on
-  // the 64-row MMQ ones.  The bits of two launches and moe_act_rows.
+  // One launch for both on the block kernels (a round's write down's 8-bit rows where they can): the bits of two
+  // launches and moe_act_rows.
   if (halves_fuse() && moe_act_base(f.act) && pairs_up(rows) &&
-      (ps.round ? rows <= FLYX_MAX_ROWS && rounds_q8(rows)
-                : !moe_situ_exact(L, R, gate) && moe_separate_mmq_takes(gate, up, rows, K, Hx, msc, L))) {
+      (!ps.round || rows > FLYX_MAX_ROWS || rounds_q8(rows))) {
     if (ps.round && dn_by == GroupedMoe::dp4a && rv.b.moe_act &&
         moe_dp4a_q8out_takes(gate, rows, K, I, Hx, msc, L, &up))
       a.q8 = act_q8(rows);
