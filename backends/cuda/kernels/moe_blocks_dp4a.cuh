@@ -18,19 +18,17 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/int8_tile.cuh"
 #include "backends/cuda/kernels/common/launch.h"
-#include "backends/cuda/kernels/expert_base.cuh"
 #include "backends/cuda/kernels/gemm_blocks_types.cuh"
 #include "backends/cuda/kernels/gemm_internal.h"
 #include "backends/cuda/kernels/launchers/moe.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/moe_act.cuh"
+#include "backends/cuda/kernels/moe_blocks_call.cuh"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 
 namespace flyx::cuda {
 namespace {
-
-// ---- What a launch takes ------------------------------------------------------------------------------------------
 
 // Rows staged in 8 bits, units of 32 values: the values, a unit's scale and (types with minimums) the sums of its
 // halves.
@@ -38,64 +36,8 @@ struct MoeQ8Rows {
   const int8_t* values = nullptr;
   const float *scales = nullptr, *sums = nullptr;
 };
-
-// A fused activation: of its two betas (moe_act_base), or with MACT (gpt-oss's instances) act's own.
-struct MoeFusedAct {
-  MoeAct act{};
-  float beta = 0.f, linear_beta = 0.f;
-  bool exact = false;
-  template <bool MACT>
-  __device__ __forceinline__ float of(float gate, float up, int e, int col, int I) const {
-    return moe_act_of<MACT>(act, beta, linear_beta, gate, up, e, col, I, exact);
-  }
-};
-
-struct MoeDp4aCall {
-  Tables T;
-  MoeQ8Rows x;
-  ExpertMat w, up;  // gate | up in one matrix, a gate and its up, or the one matrix of raw columns
-  int K = 0;
-  int cols = 0;     // the outputs of a row: a fused activation's I, else w.N
-  // One row: its experts' ids (of a bank those inside it).  More: the tasks.  A pair's row is the pair / row_div.
-  const int* eidx = nullptr;
-  const MoeTask* tasks = nullptr;
-  const int *n_tasks = nullptr, *pairs = nullptr;
-  int row_div = 1;
-  BankRange bank{};
-  MoeFusedAct act{};
-};
-
-// The staged rows, tasks and activation of a gate|up launch (fused, or its matrix's raw columns) and of a down's.
-inline MoeDp4aCall moe_dp4a_call(const MoeGateUp& p, const MoeScratch& sc, bool exact_situ) {
-  MoeDp4aCall a{block_tables(), {sc.q8_a, sc.q8_d, sc.q8_s}, p.W, p.W_up, p.K, p.fuse_act ? p.I : p.W.N, p.eidx,
-                sc.tasks, sc.n_tasks, sc.pairs, p.top_k, p.bank};
-  a.act = {p.act, moe_situ_beta(p.act), moe_situ_linear_beta(p.act), exact_situ};
-  return a;
-}
-inline MoeDp4aCall moe_dp4a_call(const MoeDown& p, const MoeScratch& sc) {
-  return {block_tables(), {sc.q8_a, sc.q8_d, sc.q8_s}, p.W, {}, p.K, p.H, p.eidx,
-          sc.tasks, sc.n_tasks, sc.pairs, 1, p.bank};
-}
-
-// Block `at` of the launch's pairs: an expert of its one row (ONE_ROW), or a task.  False: none for this launch (past
-// the tasks; outside the bank; an id below 0, a pair the CPU computes, hybrid_publish).
-template <bool ONE_ROW>
-__device__ __forceinline__ bool moe_take_task(const MoeDp4aCall& a, int at, MoeTask& t) {
-  if constexpr (!ONE_ROW) {
-    if (at >= *a.n_tasks) return false;
-    t = a.tasks[at];
-    return true;
-  }
-  t = {a.eidx[at], at, 1};
-  if (t.expert < 0) return false;
-  if (a.bank.first < 0) return true;
-  t.expert -= a.bank.first;
-  return t.expert >= 0 && t.expert < a.bank.count;
-}
-template <bool ONE_ROW>
-__device__ __forceinline__ int moe_task_pair(const MoeDp4aCall& a, const MoeTask& t, int b) {
-  return ONE_ROW ? t.p0 : a.pairs[t.p0 + b];
-}
+using MoeDp4aCall = MoeCall<MoeQ8Rows>;
+inline MoeQ8Rows moe_q8_rows(const MoeScratch& sc) { return {sc.q8_a, sc.q8_d, sc.q8_s}; }
 
 // ---- The tile ------------------------------------------------------------------------------------------------------
 
@@ -130,12 +72,6 @@ __device__ __forceinline__ MoeQ8Unit moe_q8_unit(const MoeQ8Rows& rows, uint32_t
   return x;
 }
 
-// A column's unit: its codes as signed bytes, their scales and minimums by sub-group.
-struct MoeWeightUnit {
-  uint32_t w[8];
-  float f[2], m[2];
-};
-
 // acc + the unit's product with the row's: the sub-groups' integer sums times their scales, one after the other.
 template <class F>
 __device__ __forceinline__ void moe_dp4a_dot(const MoeWeightUnit& d, const MoeQ8Unit& x, float& acc) {
@@ -151,51 +87,6 @@ __device__ __forceinline__ void moe_dp4a_dot(const MoeWeightUnit& d, const MoeQ8
     if constexpr (MINS) acc = fmaf(x.sums.y, d.m[1], acc);
   }
 }
-
-// A type whose unit holds its scales (FNvfp4Planes), the others' lying beside the blocks' codes.
-template <class F, class = void>
-constexpr bool kNoExternalScale = false;
-template <class F>
-constexpr bool kNoExternalScale<F, std::void_t<decltype(F::kNoExternalScale)>> = F::kNoExternalScale;
-
-// A run of a matrix's columns (rows of its expert p) by where the first one's blocks start: a register for all of them,
-// where pointers took four each.
-struct MoeRun {
-  ExpertPlanes<uint16_t> p;
-  uint32_t first, blocks;  // of the first column, and a column's
-  int last;                // the run's last column inside the matrix: one past it reads that, and is written nowhere
-};
-__device__ __forceinline__ MoeRun moe_run(const ExpertPlanes<uint16_t>& p, int N, int blocks, int n) {
-  n = min(n, N - 1);
-  return {p, (uint32_t(p.at) * N + n) * blocks, uint32_t(blocks), N - 1 - n};
-}
-
-// The AHEAD units of its columns a lane has on their way.
-template <class F, int AHEAD>
-struct MoeUnits {
-  static constexpr int GROUPS = F::kValues / 32;
-  typename F::Unit unit[AHEAD];
-  uint32_t scales[AHEAD];  // as stored, two a word
-
-  // Unit u of column c of r, one of this lane's.
-  __device__ __forceinline__ void load(int slot, const MoeRun& r, int c, int lane, uint32_t u) {
-    const size_t at = r.first + uint32_t(min(c, r.last)) * r.blocks + u / uint32_t(GROUPS);
-    unit[slot] = block_unit<F>(r.p.codes, r.p.scales, at, lane % GROUPS);
-    if constexpr (!kNoExternalScale<F>) scales[slot] = block_scales_word<F>(r.p.codes, r.p.scales, at);
-  }
-  template <class Local>
-  __device__ __forceinline__ MoeWeightUnit decode(const Tables& T, const Local& local, int slot, int lane) const {
-    MoeWeightUnit d;
-    float s0 = 0.f, s1 = 0.f;
-    if constexpr (!kNoExternalScale<F>) {
-      s0 = scale_bits<F>(scales[slot]);
-      if constexpr (F::kScales > 1) s1 = scale_bits<F>(scales[slot] >> 16);
-    }
-    F::unit_codes(T, local, unit[slot], lane % GROUPS, d.w);
-    F::unit_factors(unit[slot], lane % GROUPS, s0, s1, d.f, d.m);
-    return d;
-  }
-};
 
 // warp_tree_sum of 16 streams in a half-warp whose other 16 hold +0.f: the tree 1, 2, 4, 8 within the half (lanes
 // 0..15 and 16..31 alike), then the xor-16 step's addition of the other half's +0.f sum (-0.f becomes +0.f there, as in
@@ -221,24 +112,13 @@ __device__ __forceinline__ void moe_dp4a_tile(const MoeDp4aCall& a, const Local&
   const int col = first + int(threadIdx.x % 32 / LANES) * C;
   const bool idle = first >= a.cols;  // the warp: where one lane stays, all take its shuffles
 
-  const int N = a.w.N, blocks = a.K / F::kValues;
-  const MoeRun gate =
-      moe_run(expert_planes(a.w.table, t.expert, a.w.blk.data, a.w.blk.scales, a.w.rs), N, blocks, col);
-  MoeRun up = gate;
-  if constexpr (Tile::FUSED) {
-    if (a.up.table.group_base)
-      up = moe_run(expert_up_planes(a.w.table, a.up.table, t.expert, gate.p), N, blocks, col);
-    else if (a.up.n_experts)
-      up = moe_run({a.up.blk.data, a.up.blk.scales, a.up.rs, t.expert}, N, blocks, col);
-    else
-      up = moe_run(gate.p, N, blocks, col + a.cols);
-  }
+  const MoeRuns runs = moe_runs<F, Tile::FUSED>(a, t.expert, col);
   MoeUnits<F, AHEAD> units_ahead;
   // The i-th unit the lane takes from group u0 on, where its column has it (HALF: a lane's first is its last).
   const auto load = [&](int i, int u0) {
     if (Tile::HALF && i >= NC) return;
     const int u = u0 + 32 * (i / NC), c = i % NC;
-    if (u < units) units_ahead.load(i % AHEAD, c < C ? gate : up, c % C, lane, opaque(u));
+    if (u < units) units_ahead.load(i % AHEAD, c < C ? runs.gate : runs.up, c % C, lane, opaque(u));
   };
   if (!idle) {
 #pragma unroll
@@ -250,7 +130,7 @@ __device__ __forceinline__ void moe_dp4a_tile(const MoeDp4aCall& a, const Local&
   }
   if (idle) return;
 
-  const float gate_gain = gate.p.gain(), up_gain = Tile::FUSED ? up.p.gain() : 1.f;
+  const float gate_gain = runs.gate.p.gain(), up_gain = Tile::FUSED ? runs.up.p.gain() : 1.f;
   uint32_t row[BT];  // each row's unit 0
 #pragma unroll
   for (int b = 0; b < BT; ++b) row[b] = b < nb ? uint32_t(moe_task_pair<ONE_ROW>(a, t, b) / a.row_div) * units : 0u;
@@ -308,19 +188,6 @@ __device__ __forceinline__ void moe_dp4a_tile(const MoeDp4aCall& a, const Local&
   put(b, moe_task_pair<ONE_ROW>(a, t, b), n, v);
 }
 
-// run(the tables F's units decode with): in the block's shared memory, or none.
-template <class F, class Run>
-__device__ __forceinline__ void moe_with_tables(const Tables& T, Run&& run) {
-  using Local = typename F::Q8Local;
-  if constexpr (std::is_same_v<Local, Q8EmptyLocal>) {
-    run(Local{});
-  } else {
-    __shared__ Local local;
-    F::q8_tables(T, local);
-    __syncthreads();
-    run(local);
-  }
-}
 // run(BT): the tile for a task of nb rows: of one, of up to 4, and (TWO) of two.
 template <bool ONE_ROW, bool TWO, class Run>
 __device__ __forceinline__ void moe_with_rows(int nb, Run&& run) {
@@ -652,7 +519,7 @@ void launch_dp4a_q8out(const MoeGateUp& p, const MoeScratch* sc, const MoeBlockR
   const bool gateless = p.act.kind == FLYX_MOE_RELU2;
   if (!moe_act_base(p.act) && !gateless)
     throw std::logic_error("moe_gate_up: 8-bit activations of SwiGLU, SiTU or RELU2 without biases alone");
-  MoeDp4aCall a = moe_dp4a_call(p, *sc, run.exact_situ);
+  MoeDp4aCall a = moe_call(moe_q8_rows(*sc), p, sc, run.exact_situ);
   a.cols = p.I;
   constexpr bool MXFP4 = std::is_same_v<F, FMXFP4>;
   const int tasks = p.rows == 1 ? p.top_k : run.max_tiles;

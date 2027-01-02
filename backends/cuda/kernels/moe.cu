@@ -524,7 +524,7 @@ int blocks_gate_up(const MoeGateUp& p, const MoeScratch* sc, const Launch& L) {
     // (the prompt kernel and the dp4a one read a gate and an up of two matrices, the 16-row tensor-core ones do not)
     if (separate && run.mma != kMoeMmqRows) run.mma = 0;
     int bm = 0;
-    if (tiles && (c.rows > 1 || run.mma || (!q8 && c.bank.first >= 0))) {
+    if (tiles && (c.rows > 1 || run.mma)) {
       bm = run.mma ? run.mma : 4;
       const MoeTaskPlan plan = tasks_of(c, bm);
       group_rows(c, plan, *sc, L, W.in_groups() || c.out_q8);
@@ -557,7 +557,7 @@ void blocks_down(const MoeDown& p, const MoeScratch* sc, const Launch& L) {
     if (q8 && tiles && !ops.rounds_only)
       run.mma = moe_mma_rows(L, pass_rows, c.rows, M, W.n_experts, ops, c.K);
     bool grouped = false;
-    if (tiles && (c.rows > 1 || run.mma || (!q8 && c.bank.first >= 0))) {
+    if (tiles && (c.rows > 1 || run.mma)) {
       const MoeTaskPlan plan = tasks_of(c, run.mma ? run.mma : 4);
       grouped = group_rows(c, plan, *sc, L, W.in_groups());
       run.max_tiles = plan.cap[0];
