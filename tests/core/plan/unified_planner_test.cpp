@@ -4520,6 +4520,26 @@ void test_sessions_weighing_with_drafter() {
           "a smaller session budget displaces weights before decoding and refreshes prices only once");
   }
 
+  // Before the next poll only the reply at hand can pay to take memory back.
+  {
+    UnifiedPlanner changed;
+    changed.start_workload(true, 7, lookups, 0.0);
+    changed.take_decode_layouts(first, rounds, kSolveMs);
+    auto room = base.state.budgets;
+    room.device_bytes = 8 * kGiB;
+    const auto pays = [&](int tokens) {
+      return changed.recover_decode_room(base, room, tokens, rounds, cache_layers);
+    };
+    check(!pays(4096), "a token limit alone promises no decode work");
+    changed.generation_decoded(4096, 1024);
+    check(!pays(1), "a short reply cannot pay for moving weights both ways");
+    check(pays(4096), "a long reply can pay for returning to the larger layout before the poll");
+    check(changed.entered_layout() == int(in) && changed.prepared_layouts()[in].device_need == first[in].device_need,
+          "pricing a return does not install it");
+    room = base.state.budgets;
+    check(!pays(4096), "room that buys no placement change pays nothing");
+  }
+
   // Another program gave memory back. A lone layout still fits, borrows nothing and has not run a round yet.
   {
     UnifiedPlanner changed;

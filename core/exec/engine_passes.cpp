@@ -308,7 +308,7 @@ bool Engine::unified_loop_available() const {
   return bm_ && model_ && flyx_backend_has_resource_plan(api_) && unified_manifest_ready_ && hardware_speeds_.valid();
 }
 
-exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t prefill_end) {
+exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t prefill_end, int decode_tokens) {
   exec::LoopContext ctx;
   ctx.api = api_;
   ctx.bmodel = bm_;
@@ -389,14 +389,28 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
   };
   const bool pageable_weights_only = (placement_.pinned_host_mb == 0);
   ctx.decode_state_epoch = [this]() -> uint64_t { return decode_state_epoch(); };
-  ctx.prefill_budget_scope = [this, solve_scope, session_id](plan::WorkBatch* prompt, bool preview) {
-    solve_scope->active = false;
+  ctx.prefill_budget_scope = [this, solve_scope, session_id, decode_tokens, available](
+                                 plan::WorkBatch* prompt, bool preview, const exec::UnifiedExecutionLoop* solve) {
+    solve_scope->active = prompt != nullptr;
     if (!prompt) return;
     solve_scope->kv_count = 0;
     auto& snap = solve_scope->snap;
-    solve_scope->snap_ok = preview || !session_id ? capture_prefill_budget_snapshot(&snap, prompt->rows)
-                                                 : read_device_budget(snap, prompt);
-    solve_scope->active = true;
+    if (preview || !session_id) {
+      solve_scope->snap_ok = capture_prefill_budget_snapshot(&snap, prompt->rows);
+      return;
+    }
+    solve_scope->snap_ok = read_device_budget(snap, prompt, [&](plan::PrefillBudgets live) {
+      if (!solve || !decode_tokens) return false;
+      // Both layouts use this session's geometry and the same K/V debit as the prompt's return.
+      auto work = *prompt;
+      work.pos_begin = prompt->post_ctx() - 1;
+      work.rows = 1;
+      work.is_decode_round = true;
+      work.prefill_passes.reset();
+      const auto room = available(live, work.decode_demand_end(work.post_ctx()));
+      return unified_planner_.recover_decode_room(solve->plan_request(work), room, decode_tokens, layout_rounds(),
+                                                 plan_allocator_.expert_cache_live_layers());
+    });
   };
   ctx.snapshot_state = [this, snapshot_max_prefill_rows, pageable_weights_only, available,
                         budget_for](const plan::WorkBatch& work) -> plan::RuntimeStateSnapshot {

@@ -137,6 +137,9 @@ class UnifiedPlanner {
   // ObjectLocation::host_compute (CPU) or ObjectLocation::host_read (GPU direct PCIe).
   // Set `use_cache = false` for read-only speculative/preview solves so decode_layout_cache_ is never polluted.
   UnifiedPlan solve_decode_layout(const PlanRequest& req, int64_t post_ctx, bool use_cache = true);
+  // Can this reply alone pay to use room already seen by its prompt, even if it goes away again?
+  bool recover_decode_room(PlanRequest here, PrefillBudgets room, int tokens, const LayoutRounds& rounds,
+                           const std::vector<int>& cache_layers);
   // The decode layouts to prepare for `workload`: for each class of replies the load decodes (drafted where `req`
   // drafts, WorkBatch::speculation; plain where it runs plain rounds, LayoutRounds::plans; lookups where the workload
   // states their drafts) the one its rounds are fastest in, in ReplyClass's order.  `decode` is the caller's solve of

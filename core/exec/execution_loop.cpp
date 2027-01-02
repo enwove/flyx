@@ -99,12 +99,13 @@ plan::PlanRequest active_decode_request(const LoopContext& ctx, const interfaces
 struct PrefillBudgetScopeGuard {
   const LoopContext& ctx;
   bool entered;
-  PrefillBudgetScopeGuard(const LoopContext& c, plan::WorkBatch& work, bool preview)
+  PrefillBudgetScopeGuard(const LoopContext& c, plan::WorkBatch& work, bool preview,
+                          const UnifiedExecutionLoop* solve = nullptr)
       : ctx(c), entered(!work.is_decode_round && c.prefill_budget_scope) {
-    if (entered) ctx.prefill_budget_scope(&work, preview);
+    if (entered) ctx.prefill_budget_scope(&work, preview, solve);
   }
   ~PrefillBudgetScopeGuard() {
-    if (entered) ctx.prefill_budget_scope(nullptr, false);
+    if (entered) ctx.prefill_budget_scope(nullptr, false, nullptr);
   }
 };
 
@@ -391,7 +392,7 @@ PreparedStep UnifiedExecutionLoop::solve_step(const plan::WorkBatch& work,
   if (std::string why = freeze_split_limits(read_limits, &preq.work); !why.empty()) return refused(std::move(why));
 
   // What the solve's candidate shapes and the first pass's bind ask of the OS and the driver is captured once.
-  const PrefillBudgetScopeGuard prefill_budget_scope(ctx_, preq.work, preview != nullptr);
+  const PrefillBudgetScopeGuard prefill_budget_scope(ctx_, preq.work, preview != nullptr, this);
   if (!live) live = ctx_.snapshot_state ? ctx_.snapshot_state(preq.work) : plan::RuntimeStateSnapshot{};
   preq.state = *live;
   // A decode layout is first solved from the bound layout's own facts, as without the cache: where it is the bound

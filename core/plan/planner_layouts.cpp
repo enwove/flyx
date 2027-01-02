@@ -301,6 +301,38 @@ bool UnifiedPlanner::weighing_due(const WeighingAt& at) const {
   return (at.move_waits && at.first_output_shown) || (trial_at > 0 && rounds_read_ >= trial_at);
 }
 
+namespace {
+double move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const LayoutRounds& rounds) {
+  const std::vector<DenseCpuFit> no_fits;
+  return layout_move_ms(from, to, *rounds.speeds, rounds.dense_cpu ? *rounds.dense_cpu : no_fits);
+}
+}  // namespace
+
+bool UnifiedPlanner::recover_decode_room(PlanRequest here, PrefillBudgets room, int tokens, const LayoutRounds& rounds,
+                                         const std::vector<int>& cache_layers) {
+  const double ahead = tokens_ahead(reply_estimates(), tokens);
+  if (!(ahead > 0.0)) return false;
+  const auto in = decode_round();
+  in.stamp(&here);
+  const auto end = here.work.post_ctx();
+  const auto from = solve_decode_layout(here, end, /*use_cache=*/false);
+  if (!from.ok) return false;
+  here.state.budgets = room;
+  here.state.decode_budgets = room;
+  const auto to = solve_decode_layout(here, end, /*use_cache=*/false);
+  if (!to.ok || holds_all_of(from, to)) return false;
+
+  // Price the same rounds on both placements. No past loss buys the move: memory may be taken
+  // again at the very next prompt, so this reply must cover both transitions.
+  const auto mix = whole_mix(choices_.recent);
+  const auto rate = [&](const UnifiedPlan& p) {
+    const auto prices = price_layout_rounds(rounds, p, *p.manifest, kLayoutPriceContext, cache_layers, in.sessions);
+    return layout_rate(rounds, prices, mix, in.sessions);
+  };
+  const double cost = move_ms(from, to, rounds) + move_ms(to, from, rounds) + decode_solve_ms_;
+  return LayoutRental{}.leave(0.0, rate(from), rate(to), cost, ahead) == MoveTiming::now;
+}
+
 MoveTiming UnifiedPlanner::weigh_sessions(const DecodeHome& home, PlanRequest here,
                                           const std::function<const LayoutRounds&()>& rounds,
                                           const LayoutTimes& times, SessionRentals* rentals, DecodeHomeChoice* choice) {
@@ -316,7 +348,6 @@ MoveTiming UnifiedPlanner::weigh_sessions(const DecodeHome& home, PlanRequest he
   UnifiedPlan to = solve_decode_layout(there, post_ctx);
   if (!from.ok || !to.ok || !from.manifest || !to.manifest) return MoveTiming::stay;
   const LayoutRounds& r = rounds();
-  const std::vector<DenseCpuFit> no_fits;
   // Both for the sessions that decoded together, on the layers the published expert cache serves, as the prepared
   // layouts are priced (price_published_layouts).
   const auto priced = [&](const UnifiedPlan& p) {
@@ -324,7 +355,7 @@ MoveTiming UnifiedPlanner::weigh_sessions(const DecodeHome& home, PlanRequest he
   };
   const SessionsQuote quote{.current = priced(from),
                             .measured = priced(to),
-                            .move_ms = layout_move_ms(from, to, *r.speeds, r.dense_cpu ? *r.dense_cpu : no_fits)};
+                            .move_ms = move_ms(from, to, r)};
   const LayoutChoice weighing = weigh_session_layouts(quote, current, decode_solve_ms_, choice->weighing, r, rentals);
   choice->sessions = weighing;
   if (weighing.timing != MoveTiming::now) return weighing.timing;
@@ -384,8 +415,6 @@ std::vector<PreparedLayout> UnifiedPlanner::prepare_decode_layouts(const PlanReq
   // Before a layout is published, each on the layers its solve gave the expert cache.  Priced without them, a fresh
   // load's rounds read every cold expert they route to over the bus, a cost the layouts share that hides what the
   // drafter's place makes them differ by.
-  const std::vector<DenseCpuFit> no_fits;
-  const std::vector<DenseCpuFit>& fits = rounds.dense_cpu ? *rounds.dense_cpu : no_fits;
   for (size_t i = 0; i < layouts.size(); ++i) {
     PreparedLayout& l = layouts[i];
     l.graphs = {req.state.graph_room, l.plan.lent_graph_bytes, round_graph_bits(l.plan)};
@@ -393,7 +422,7 @@ std::vector<PreparedLayout> UnifiedPlanner::prepare_decode_layouts(const PlanReq
                           cache_layers ? *cache_layers : l.plan.expert_cache_layers);
     l.move_ms.assign(layouts.size(), 0.0);
     for (size_t j = 0; j < layouts.size(); ++j)
-      if (j != i) l.move_ms[j] = layout_move_ms(l.plan, layouts[j].plan, *rounds.speeds, fits);
+      if (j != i) l.move_ms[j] = move_ms(l.plan, layouts[j].plan, rounds);
   }
   return layouts;
 }

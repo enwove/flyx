@@ -1307,10 +1307,11 @@ void Engine::take_device_memory() {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (!steady_decode_budgets_) return;
   PrefillBudgetSnapshot now;
-  read_device_budget(now, nullptr);
+  read_device_budget(now, nullptr, {});
 }
 
-bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* prompt) {
+bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* prompt,
+                                const std::function<bool(plan::PrefillBudgets)>& recover) {
   const double began = os::now_ms();
   const bool read = capture_prefill_budget_snapshot(&now, prompt ? prompt->rows : 0);
   if (prompt && (!read || !steady_decode_budgets_ || shrink_refused_)) return read;
@@ -1323,9 +1324,9 @@ bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* pro
     prefill_budgets_from_snapshot(now, {0, interfaces::ManifestOrder::pass_by_pass, 0, 0}, &live);
   }
   const int64_t move = plan::device_budget_move(solved.device_bytes, live.device_bytes);
-  // Returning to the old decode budget would remap pages the prompt just released. Growth still waits
-  // for the regular poll, even if the next prompt sees more room.
-  if (prompt && move >= 0) return read;
+  // A drop always matters: returning to the old budget would remap pages the prompt just released.
+  // Growth can wait for the poll unless the reply pays for the move.
+  if (prompt && (!move || (move > 0 && !recover(live)))) return read;
   shrink_refused_ = false;
   double ended = os::now_ms();
   if (move) {
@@ -1363,10 +1364,8 @@ bool Engine::read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* pro
       };
       weigh_decode_layouts(std::move(home));
       if (prompt) {
-        // This reading was already part of the prompt. Keep the poll deadline, including any wait
-        // for an earlier move back, and price the prompt against the newly chosen round.
         unified_planner_.decode_round().stamp(prompt);
-        return true;
+        if (move < 0) return true;  // keep the existing poll deadline on a drop
       }
     } else {
       budget = held;

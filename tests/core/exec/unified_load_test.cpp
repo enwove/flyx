@@ -432,7 +432,7 @@ int main(int argc, char** argv) {
         check(session.init(&err), "session for a budget change during prefill: " + err);
         const auto id = session.plan_session_id();
         exec::UnifiedExecutionLoop loop;
-        auto ctx = e->make_unified_loop_context(id, 40);
+        auto ctx = e->make_unified_loop_context(id, 40, 128);
         uint64_t quoted = 0;
         ctx.snapshot_state = [&, snapshot = ctx.snapshot_state](const plan::WorkBatch& work) {
           auto state = snapshot(work);
@@ -467,8 +467,13 @@ int main(int argc, char** argv) {
               "the backend gets the reduced ceiling with the round's own pool and graph room");
         e->decode_home_solved();
         s_free_vram += 512 * kMiB;
+        e->unified_planner().generation_decoded(128, 127);
+        memory_reads = 0;
+        const auto epoch = e->decode_state_epoch();
         check(loop.prepare_step(prompt).ok && ceiling() == before - 512 * kMiB && !e->device_budget_moved(),
-              "a prompt cannot grow the decode budget before its next poll");
+              "a prompt cannot pay for a move when its weights already fit");
+        check(memory_reads == 1 && e->decode_state_epoch() == epoch,
+              "declining a return neither polls again nor invalidates the bound state");
         check(follows(*e) && ceiling() == before, "a later poll restores the old ceiling");
         e->decode_home_solved();
 
