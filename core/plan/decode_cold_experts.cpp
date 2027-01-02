@@ -32,9 +32,9 @@ class ColdSplits {
     for (const auto& [layer, steps] : layers_with_cold_experts()) {
       if (!(forced_ ? speeds_.cold_cpu_executable(layer) : speeds_.cold_cpu_auto_eligible(layer))) continue;
       if (d_->caches.count(layer) != 0) continue;  // its rounds bring the experts they miss to the device
-      const auto work = t_.facts.layer_work.find(layer);
       if (forced_) move(layer, ObjectLocation::host_compute);
-      else if (work != t_.facts.layer_work.end() && work->second.moe_top_k > 0) split_if_faster(layer, steps);
+      else if (t_.facts.has_layer_step(layer) && t_.facts.step_work[steps.front()].moe_top_k > 0)
+        split_if_faster(layer, steps);
     }
   }
 
@@ -84,7 +84,7 @@ class ColdSplits {
     const int rows = t_.problem.rows;
     const double gpu_one = price(1), gpu_round = rows > 1 ? price(rows) : gpu_one;
     const std::vector<flyx_cold_split> stated = d_->walk.cold_splits;
-    state_split(layer, costs_of(layer, t_.facts.layer_work.at(layer)));
+    state_split(layer, costs_of(layer, t_.facts.step_work[steps.front()]));
     move(layer, ObjectLocation::host_compute);
     if (price(1) < gpu_one && (rows == 1 || price(rows) <= gpu_round * 1.02)) return;
     move(layer, ObjectLocation::host_read);
@@ -99,7 +99,7 @@ class ColdSplits {
     if ((speeds_.cold_layer_caps[size_t(layer)] & (need | FLYX_COLD_CAP_CPU_GATE_UP)) != need) return;
     // Price the step that actually reads this bank. A drafter's experts have no target layer step.
     const int id = t_.facts.experts.at(layer).front();
-    const int step = t_.facts.index->timeline()[size_t(id)].first_use();
+    const int step = t_.facts.expert_step(layer);
     if (step < 0 || !t_.runs_step(size_t(step)) || t_.object(id).expert_count != 1) return;
     const auto& work = t_.facts.step_work[size_t(step)];
     if (work.moe_flops_per_route <= 0.0) return;

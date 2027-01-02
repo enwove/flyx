@@ -1892,6 +1892,7 @@ void add_mtp_experts(MoeRig& rig, int top_k) {
 void test_drafter_cache_split() {
   MoeShape sh = expert_cache_moe();
   sh.layers = 1;
+  sh.experts = 16;
   sh.top_k = 2;
   MoeRig rig(sh);
   add_mtp_experts(rig, 8);
@@ -1900,7 +1901,8 @@ void test_drafter_cache_split() {
   rig.req.state.budgets.device_bytes = 1250 * kMiB;
   rig.req.work.speculation = true;
   rig.req.work.draft_share = 1.0;
-  rig.req.work.draft_steps = rig.req.work.round_width = 3;
+  // Eight rows touch over 99% of the bank. The aggregate read cannot recover the per-step top_k.
+  rig.req.work.draft_steps = rig.req.work.round_width = 7;
   auto& hw = rig.hw;
   hw.cold_layer_caps = {FLYX_COLD_CAP_GPU_MAPPED,
                         FLYX_COLD_CAP_GPU_MAPPED | FLYX_COLD_CAP_CPU_WHOLE | FLYX_COLD_CAP_CPU_EXACT};

@@ -115,11 +115,7 @@ DecodeFacts::DecodeFacts(const DecodeProblem& p, std::shared_ptr<const ResourceM
   for (const auto& st : manifest->steps)
     if (st.kind == StepKind::layer && st.physical_layer >= 0) ++layer_visits[st.physical_layer];
   step_work.reserve(manifest->steps.size());
-  for (size_t s = 0; s < manifest->steps.size(); ++s) {
-    step_work.push_back(work_at(s, p.rows));
-    const int layer = manifest->steps[s].physical_layer;
-    if (layer >= 0) layer_work.try_emplace(layer, step_work.back());
-  }
+  for (size_t s = 0; s < manifest->steps.size(); ++s) step_work.push_back(work_at(s, p.rows));
   read_weights();
   rank_experts();
   read_step_costs();
@@ -234,13 +230,11 @@ void DecodeFacts::rank_experts() {
   const double h2d = std::max(sp.pcie_h2d_bytes_per_ms, 1.0);
   const double pageable_copy = std::max(sp.copy_back_bytes_per_ms(), 1.0);
   const double cold_read = std::max({sp.cpu_cold_bytes_per_ms, sp.host_read_bytes_per_ms, h2d});
-  const auto score = [&](const ResourceObject& o) {
+  const auto score = [&](const ResourceObject& o, int top_k) {
     double s = share[size_t(o.id)];
     if (before.empty() || before.count(object_key_of(o)) == 0) return s;
     const int layer = o.owner.index;
     const double swap_ms = double(o.bytes) / (st.pageable_weight(object_key_of(o)) ? pageable_copy : h2d);
-    const auto work = layer_work.find(layer);
-    const int top_k = work == layer_work.end() ? 8 : std::max(work->second.moe_top_k, 1);
     const double cold_round_ms =
         double(visits_of(layer)) * double(top_k) * double(problem_.rows) * (double(o.bytes) / cold_read);
     if (cold_round_ms > 1e-9) {
@@ -254,8 +248,9 @@ void DecodeFacts::rank_experts() {
   bonus.assign(m.objects.size(), 0.0);
   for (auto& [layer, ids] : experts) {
     const bool by_score = has_heat || (cacheable_layers.count(layer) != 0 && !before.empty());
+    const int top_k = before.empty() ? 0 : routed_top_k(layer);
     for (int id : ids) {
-      const double s = score(m.objects[size_t(id)]);
+      const double s = score(m.objects[size_t(id)], top_k);
       bonus[size_t(id)] = std::max(0.0, s - share[size_t(id)]);
       order[size_t(id)] = sort_value(s);
     }
@@ -307,35 +302,29 @@ int DecodeFacts::visits_of(int layer) const {
   return it == layer_visits.end() ? 1 : std::max(1, it->second);
 }
 
-// The model's top_k: its layer step's work states it, else the model tree's MoE node (a drafter's own routed layer's),
-// else what the in-place reads of the first step that reads its experts imply.
+// A drafter's step has no target layer number. Take top_k from the step that reads the bank:
+// a whole round's in-place reads can saturate even when a row touches few experts.
 int DecodeFacts::routed_top_k(int layer) const {
-  int top_k = 1;
-  if (const auto it = layer_work.find(layer); it != layer_work.end()) {
-    top_k = std::max(it->second.moe_top_k, 1);
-    if (it->second.moe_flops_per_route > 0.0) return top_k;
-  }
+  const int step = expert_step(layer);
+  const auto* work = step >= 0 ? &step_work[size_t(step)] : nullptr;
+  if (work && work->moe_flops_per_route > 0.0) return std::max(work->moe_top_k, 1);
   const interfaces::BoundModelTree* bound = problem_.req.bound_model;
   if (const int k = tree_routed_top_k(bound ? bound->tree : nullptr, layer); k > 0) return k;
+  if (!work) return 1;
   const ResourceManifest& m = *manifest;
   double whole = 0.0, read = 0.0;
-  for (const auto& st : m.steps) {
-    // Another layer's step reads that layer's experts alone.
-    if (st.kind == StepKind::layer && st.physical_layer != layer) continue;
-    for (const auto& u : st.uses) {
-      if (!names_object(m, u)) continue;
-      const ResourceObject& o = m.objects[size_t(u.object)];
-      if (o.kind != ObjectKind::expert_group || o.owner.kind != OwnerKind::layer || o.owner.index != layer) continue;
-      whole += double(u.bytes);
-      read += double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
-    }
-    if (whole > 0.0) break;
+  for (const auto& u : m.steps[size_t(step)].uses) {
+    if (!names_object(m, u)) continue;
+    const ResourceObject& o = m.objects[size_t(u.object)];
+    if (o.kind != ObjectKind::expert_group || o.owner.kind != OwnerKind::layer || o.owner.index != layer) continue;
+    whole += double(u.bytes);
+    read += double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
   }
   if (whole > 0.0 && read > 0.0 && read < whole * 0.99) {
     const int total = std::max(shares->total(layer), 1);
-    top_k = std::clamp(int(std::llround((read / whole) * double(total) / double(problem_.rows))), 1, total);
+    return std::clamp(int(std::llround((read / whole) * double(total) / double(problem_.rows))), 1, total);
   }
-  return top_k;
+  return std::max(work->moe_top_k, 1);
 }
 
 }  // namespace flyx::plan

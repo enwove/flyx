@@ -97,7 +97,6 @@ struct DecodeFacts {
   bool has_heat = false;
 
   std::vector<StepWorkEstimate> step_work;              // per step, at the round's rows
-  std::unordered_map<int, StepWorkEstimate> layer_work;  // a layer's first step's
   std::vector<int> dense_visits;                         // per object: the steps that read it (dense weights only)
   std::vector<double> dense_flops_per_row;               // per object: its steps' GEMM FLOPs a row
   RoundLaunchCosts launch;                               // of a round of all its steps
@@ -106,6 +105,8 @@ struct DecodeFacts {
   int visits_of(int layer) const;
   // Whether a layer step runs `layer`; a drafter's own expert layer has none.
   bool has_layer_step(int layer) const { return layer_visits.count(layer) != 0; }
+  // The first step reading this expert bank, including a drafter's own bank.
+  int expert_step(int layer) const { return index->timeline()[size_t(experts.at(layer).front())].first_use(); }
   // The experts of `layer` a row routes to.
   int routed_top_k(int layer) const;
   StepWorkEstimate work_at(size_t step, int rows) const;
