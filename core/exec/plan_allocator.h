@@ -208,6 +208,7 @@ class PlanAllocator {
   // The layers of the last decode plan published whose rounds replace their experts (flyx_expert_cache_layer::live,
   // asked after the publish where AllocateRequest::expert_cache), physical: their rounds may move experts, which the
   // core learns before it plans again.  A prompt pass's plan has none; invalidate() leaves them, as the backend does.
+  const plan::KeySet& fixed_va_weight_keys() const noexcept { return fixed_va_weight_keys_; }
   const std::vector<int>& expert_cache_live_layers() const noexcept { return expert_cache_live_layers_; }
   bool expert_cache_live() const noexcept { return !expert_cache_live_layers_.empty(); }
   // The last decode plan published carries a decode dense ring (plan::UnifiedPlan::decode_ring_bytes): its rounds

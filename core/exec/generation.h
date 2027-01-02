@@ -509,6 +509,7 @@ class Generation {
   // reply
   int emitted_ = 0;                // tokens counted against max_new
   plan::DecodedMix read_;          // the round read last, as the planner is told it (UnifiedPlanner::round_read)
+  exec::DecodeGrowth preparation_;
   bool memory_moved_ = false;      // other programs took device memory or gave it back before or during decoding
   int finish_ = 0;                 // flyx_finish_reason once the reply has ended
   flyx_token_logprob score_first_lp_{};

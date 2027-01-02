@@ -354,7 +354,12 @@ int main(int argc, char** argv) {
     };
     probe.place_weights = [](flyx_bmodel* m, const flyx_res_layout* layout) {
       if (s_drop_vram && s_free_vram > s_drop_vram) s_free_vram -= s_drop_vram;
-      return host->place_weights(m, layout);
+      const int rc = host->place_weights(m, layout);
+      if (!rc && layout->out_vmm_cost) {
+        auto& cost = *layout->out_vmm_cost;
+        cost.map_ms_per_granule = cost.access_ms_per_granule = cost.unmap_ms_per_granule = 0.25;
+      }
+      return rc;
     };
 
     // Whether the engine's decode budget follows the device's memory now, whenever its next reading is due.
@@ -419,7 +424,7 @@ int main(int argc, char** argv) {
         check(step.ok && !e->device_budget_moved(), "preview leaves the decode budget alone: " + step.error);
         s_free_vram += 384 * kMiB;
         memory_reads = 0;
-        check(!e->follow_device_memory() && memory_reads == 1, "the first reply polls and ignores a small drop");
+        check(!e->follow_device_memory({}) && memory_reads == 1, "the first reply polls and ignores a small drop");
         s_free_vram -= 512 * kMiB;
         check(follows(*e), "the budget follows what other programs took");
         check(e->fits_shared_kv(half.max_ctx, nullptr, {}, &fc), "  and the context served is still admitted");
@@ -495,19 +500,25 @@ int main(int argc, char** argv) {
         check(loop.prepare_step(prompt).ok, "the prompt sees the room again");
         clock_ms += 1000;
         check(return_to_decode(false) == plan::MoveTiming::stay, "no drain for a recovery the poll can already make");
+        exec::DecodeGrowth preparation;
         const auto last_token = [&] {
           return plan::DecodeHome{.budget = 1, .request = [&] { return loop.plan_request(round); }};
         };
         memory_reads = 0;
-        check(!e->poll_decode_memory(last_token) && ceiling() == before - 512 * kMiB && memory_reads == 1,
+        check(!e->poll_decode_memory(last_token, preparation) && ceiling() == before - 512 * kMiB && memory_reads == 1,
               "a due poll cannot buy an unprofitable move during a reply");
-        check(!e->poll_decode_memory(last_token) && memory_reads == 1, "a declined poll still pays for its reading");
-        check(e->follow_device_memory() && ceiling() == before && memory_reads == 2,
-              "the next admission rechecks deferred growth even before the timer expires");
+        check(!e->poll_decode_memory(last_token, preparation) && memory_reads == 1,
+              "a declined poll still pays for its reading");
+        check(!e->follow_device_memory({}) && ceiling() == before - 512 * kMiB && memory_reads == 2,
+              "admission must not spend the growth the previous reply declined");
+        clock_ms += 1001;
+        check(!e->follow_device_memory({}) && ceiling() == before - 512 * kMiB && memory_reads == 3,
+              "time alone does not pay for growth at the next scheduled admission");
+        check(follows(*e) && ceiling() == before, "a forced refresh returns to the original ceiling");
         e->decode_home_solved();
         s_free_vram -= 512 * kMiB;
         clock_ms += 1001;
-        check(e->poll_decode_memory(last_token) && ceiling() == before - 512 * kMiB,
+        check(e->poll_decode_memory(last_token, preparation) && ceiling() == before - 512 * kMiB,
               "even the last token follows a drop");
         e->decode_home_solved();
         s_free_vram += 512 * kMiB;
@@ -518,12 +529,12 @@ int main(int argc, char** argv) {
           home.request = {};
           return home;
         };
-        check(!e->poll_decode_memory(buffered), "do not even quote a move before first output");
+        check(!e->poll_decode_memory(buffered, preparation), "do not even quote a move before first output");
         s_free_vram -= 512 * kMiB;
         memory_reads = 0;
-        check(!e->follow_device_memory() && ceiling() == before - 512 * kMiB && memory_reads == 1,
+        check(!e->follow_device_memory({}) && ceiling() == before - 512 * kMiB && memory_reads == 1,
               "admission never spends room that went away after a deferred poll");
-        check(!e->follow_device_memory() && memory_reads == 1, "the reading consumed the hint");
+        check(!e->follow_device_memory({}) && memory_reads == 1, "the reading consumed the hint");
         s_free_vram += 512 * kMiB;
         check(follows(*e) && ceiling() == before, "the ceiling recovers after the last token");
         e->decode_home_solved();
@@ -552,6 +563,61 @@ int main(int argc, char** argv) {
         s_free_vram += 512 * kMiB;
         check(follows(*e) && ceiling() == before, "a poll can restore the budget again after the drop");
         e->decode_home_solved();
+
+        // One physical page to learn the cost, then only what the oldest round can hide.
+        {
+          constexpr uint64_t g = 2 * kMiB;
+          static uint64_t end = 0, stepped = 0;
+          static int trims = 0;
+          const auto original = probe.prepare_decode_growth;
+          probe.prepare_decode_growth = [](flyx_bmodel*, uint64_t target, uint64_t limit, uint64_t step,
+                                            uint64_t* ready) {
+            if (!target) {
+              ++trims;
+              check(limit == 0, "trim to the pool size before preparation");
+              end = 0;
+            } else {
+              check(target <= limit, "prepare under the live pool ceiling");
+              stepped = step;
+              end += step;
+              clock_ms += double(step / g) * 2.0;
+            }
+            *ready = end;
+            return 0;
+          };
+          e->generation_began();
+          const auto advance = [&](double slack) { return e->prepare_growth(preparation, clock_ms + slack); };
+          preparation = {.target = 6 * g, .limit = before};
+          check(advance(1) == 0 && !stepped, "the live memory check can use up the round");
+          check(advance(11) == 0 && stepped == g && !preparation.complete(), "sample a single page");
+          const int reads = memory_reads;
+          check(advance(1) == 0 && end == g && memory_reads == reads,
+                "do not read memory when even a single measured page cannot fit");
+          check(advance(6) == 0 && stepped == 2 * g && end == 3 * g, "a slow page cuts the next step");
+          check(advance(20) == 0 && stepped == 3 * g && preparation.complete(), "stop at the compact target");
+          check(!e->poll_decode_memory(last_token, preparation) && trims == 1 && !preparation.active(),
+                "completion rechecks live memory before publishing and returns idle pages if the room is gone");
+          preparation = {.target = 6 * g, .limit = before};
+          check(advance(10) == 0 && end == g, "a new preparation starts without the old pages");
+          s_free_vram -= 512 * kMiB;
+          check(advance(10) == 0 && !preparation.active() && trims == 2, "a drop interrupts the next step");
+          check(e->poll_decode_memory(last_token, preparation) && ceiling() == before - 512 * kMiB,
+                "a drop during preparation triggers an immediate poll");
+          e->decode_home_solved();
+          s_free_vram += 512 * kMiB;
+          check(follows(*e), "restore the budget after the interrupted preparation");
+          e->decode_home_solved();
+          preparation = {.target = 6 * g, .limit = before};
+          check(advance(10) == 0 && end == g, "another partial preparation");
+          e->generation_began();
+          check(advance(10) == 0 && trims == 3 && !preparation.active(), "another request takes precedence");
+          e->generation_ended();
+          e->generation_ended();
+          preparation = {.epoch = e->plan_allocator().epoch() + 1, .target = 6 * g, .ready = g};
+          e->cancel_growth(preparation);
+          check(trims == 3 && !preparation.active(), "do not trim a new binding to the old limit");
+          probe.prepare_decode_growth = original;
+        }
 
         // The same change between two passes, after the planner chose the split. Only the actual bind
         // can change the budget, even if compilation of the second pass sees the smaller reading.

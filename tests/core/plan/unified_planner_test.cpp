@@ -1731,6 +1731,11 @@ void test_layout_move_lays_out_cpu_mlps() {
   sp.vmm->create_release_ms_per_granule = 0.5;
   check(std::fabs(layout_round_trip_ms(off, on, sp, fits) - 2 * still - copy_ms - 32 * 1.1) < 1e-9,
         "only the new physical handles pay one create and release each");
+  check(std::fabs(layout_round_trip_ms(off, on, sp, fits, 17 * kMiB) -
+                  layout_round_trip_ms(off, on, sp, fits) + 8 * 0.4) < 1e-9 &&
+            std::fabs(layout_round_trip_ms(off, on, sp, fits, 128 * kMiB) - 2 * still - copy_ms - 32 * 0.7) < 1e-9 &&
+            layout_round_trip_ms(swapped, on, sp, fits, 128 * kMiB) == exchange,
+        "preparation credits map and access only for whole new pages, never for an exchange");
   check(layout_round_trip_ms(swapped, on, sp, fits) == exchange && layout_move_ms(off, on, sp, fits) == one_way,
         "a same-size exchange and ordinary layout prices keep their pooled handles");
 }
@@ -4463,6 +4468,43 @@ void test_prices_in_terms() {
         "  priced alike, or none installed: unchanged to the bit");
 }
 
+void test_recovery_window() {
+  const DecodeRecovery small{.saved_ms = 2, .move_ms = 10, .saved_per_token_ms = 2};
+  RecoveryWindow window;
+  window.observe(512 * kMiB);
+  window.quote(small);
+  window.note_tokens(3);
+  window.observe(513 * kMiB);
+  window.quote(small);
+  window.quote(small);
+  check(!window.earned({}), "polls and prompt quotes cannot earn a move without decoding");
+  window.quote({.move_ms = 8, .saved_per_token_ms = 1});
+  window.note_tokens(1);
+  check(!window.earned({}), "a revised price applies only to new tokens");
+  window.note_tokens(1);
+  check(window.earned({}) && !small.pays(), "only admission may spend the loss over several short replies");
+  const ReplyObjective streamed{.first_output_weight = kChatFirstOutputWeight};
+  check(!window.earned(streamed), "admission prices the wait for the new request's first output");
+  window.note_tokens(80);
+  check(window.earned(streamed), "a stream of short replies can still earn growth");
+  window.observe(1024 * kMiB);
+  window.note_tokens(20);
+  check(!window.priced() && !window.earned({}), "a different amount of room needs its own quote and work");
+  window.quote(small);
+  window.note_tokens(5);
+  check(window.priced() && window.earned({}), "the new window can pay independently");
+  window.observe(0);
+  window.observe(1024 * kMiB);
+  window.quote(small);
+  check(!window.earned({}), "returning room cannot spend work from before the drop");
+  window.note_tokens(4);
+  window.quote({});
+  window.note_tokens(10);
+  window.quote(small);
+  window.note_tokens(1);
+  check(!window.earned({}), "a layout that no longer gains forgets the loss and earns nothing");
+}
+
 // The sessions decoding together weighed on a load of several layouts (UnifiedPlanner::weigh_decode_layouts):
 // BlockDrafterRig with 3.1 GiB of dense weights on a card of 2 GiB, whose link copies twice as fast as the GPU reads in
 // place, so that one session's layouts stream what two sessions' read in place; no prior ranks its experts, so that a
@@ -4541,10 +4583,10 @@ void test_sessions_weighing_with_drafter() {
     changed.take_decode_layouts(first, rounds, kSolveMs);
     auto room = base.state.budgets;
     room.device_bytes = 8 * kGiB;
-    const double floor_ms = 2 * kLayoutGraphRecaptureMs + kSolveMs;
+    const double floor_ms = 2 * (kLayoutGraphRecaptureMs + kSolveMs);
     const auto price = [&](int tokens, double until_poll_ms = HUGE_VAL, int given = 0) {
       return changed.price_decode_recovery(base, room, {.budget = tokens, .given = given}, until_poll_ms, rounds,
-                                           cache_layers);
+                                           cache_layers, {});
     };
     DecodeHomeChoice choice;
     check(changed.recovery_can_pay(choice, HUGE_VAL), "a missing price leaves the full recovery quote available");
@@ -4563,6 +4605,25 @@ void test_sessions_weighing_with_drafter() {
     check(!price(1).pays(), "a short reply cannot pay for moving weights both ways");
     const auto full = price(4096), limited = price(4096, floor_ms + 1);
     check(full.pays(), "a long reply can pay for returning to the larger layout before the poll");
+    PlanRequest request = base;
+    changed.decode_round().stamp(&request);
+    const auto from = changed.solve_decode_layout(request, post_ctx, false);
+    request.state.budgets = room;
+    request.state.decode_budgets = room;
+    const auto to = changed.solve_decode_layout(request, post_ctx, false);
+    const auto rate = [&](const UnifiedPlan& p) {
+      return layout_rate(rounds, price_layout_rounds(rounds, p, *p.manifest, kLayoutPriceContext, cache_layers), {});
+    };
+    const double saving = 1.0 / rate(from) - 1.0 / (rate(to) * (1.0 - kUntriedLead));
+    check(near_to(full.saved_per_token_ms, saving) && near_to(full.saved_ms, 4096 * saving) &&
+              near_to(full.move_ms, 2 * kSolveMs + layout_round_trip_ms(from, to, rig.hw, base.dense_cpu_fits)),
+          "recovery discounts the untried rate and pays for solving each leg");
+    KeySet fixed;
+    for (const auto& o : to.manifest->objects) fixed.insert(object_key_of(o));
+    const auto ring = changed.price_decode_recovery(base, room, {.budget = 4096}, HUGE_VAL, rounds, cache_layers, fixed);
+    check(full.arena_bytes > ring.arena_bytes && full.arena_bytes <= to.held_peak_bytes &&
+              ring.arena_bytes == whole_granules(align_pool_slot(to.decode_ring_bytes), base.state.held_granule_bytes),
+          "only the ring needs pool space if all resident weights have fixed addresses");
     check(limited.saved_ms > 0 && limited.saved_ms < full.saved_ms && limited.move_ms == full.move_ms && !limited.pays(),
           "only the work done before the next poll counts toward the same round trip");
     check(price(4096, 0).move_ms == 0, "no speculative solve at the poll deadline");
@@ -5030,6 +5091,7 @@ int main(int argc, char** argv) {
   test_prices_in_terms();
   test_prepared_decode_layouts();
   test_load_layouts();
+  test_recovery_window();
   test_sessions_weighing_with_drafter();
   test_bound_layout_fits_the_budget();
   test_moe_scale(dump, have_expect ? &expect : nullptr);

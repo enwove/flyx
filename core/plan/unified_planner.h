@@ -62,9 +62,30 @@ struct DecodeMeasurements {
 ReplyEstimates reply_estimates(const DecodeMeasurements& m);
 
 struct DecodeRecovery {
-  double saved_ms = 0.0;  // what the remaining rounds save before the next poll
-  double move_ms = 0.0;   // the solve and both publishes if the room goes away again
+  double saved_ms = 0.0;            // what the remaining rounds save before the next poll
+  double move_ms = 0.0;             // both solves and publishes if the room goes away again
+  double saved_per_token_ms = 0.0;  // what staying costs for each token actually decoded
+  uint64_t arena_bytes = 0;         // the destination's compact pool, including its ring
   bool pays() const { return saved_ms > move_ms; }
+};
+
+// The loss from leaving the same extra room unused. Only admission may spend it:
+// a move during a reply must still pay for itself on that reply's remaining work.
+class RecoveryWindow {
+ public:
+  void observe(uint64_t extra_bytes);
+  void quote(const DecodeRecovery& price);
+  void note_tokens(int tokens) {
+    if (tokens > 0) lost_ms_ += tokens * per_token_ms_;
+  }
+  bool priced() const { return per_token_ms_ > 0.0; }
+  bool earned(const ReplyObjective& objective) const {
+    return move_ms_ > 0.0 && lost_ms_ >= objective.cost_ms(move_ms_, 0.0);
+  }
+
+ private:
+  uint64_t extra_bytes_ = 0;
+  double per_token_ms_ = 0.0, move_ms_ = 0.0, lost_ms_ = 0.0;
 };
 
 // Decode layout `from` walked again for another session's manifest `target` (its request `target_req`): each object
@@ -145,10 +166,12 @@ class UnifiedPlanner {
   UnifiedPlan solve_decode_layout(const PlanRequest& req, int64_t post_ctx, bool use_cache = true);
   // Before draining the rounds for a recovery quote, can the work after first output cover even its fixed cost?
   bool recovery_can_pay(const DecodeHomeChoice& choice, double until_poll_ms) const;
+  bool recovery_can_pay(double until_poll_ms) const { return until_poll_ms > recovery_floor_ms(); }
   // Can this reply alone pay to use the room seen now, even if it goes away again?
   DecodeRecovery price_decode_recovery(PlanRequest here, PrefillBudgets room, const DecodeHome& reply,
                                        double until_poll_ms, const LayoutRounds& rounds,
-                                       const std::vector<int>& cache_layers);
+                                       const std::vector<int>& cache_layers, const KeySet& fixed_weights,
+                                       uint64_t prepared_bytes = 0);
   // The decode layouts to prepare for `workload`: for each class of replies the load decodes (drafted where `req`
   // drafts, WorkBatch::speculation; plain where it runs plain rounds, LayoutRounds::plans; lookups where the workload
   // states their drafts) the one its rounds are fastest in, in ReplyClass's order.  `decode` is the caller's solve of
@@ -428,7 +451,7 @@ class UnifiedPlanner {
     SessionRentals session_rentals;       // the entered layout against each count of sessions measured
   };
   DecodeChoices choices_;
-  double recovery_floor_ms() const { return 2 * kLayoutGraphRecaptureMs + decode_solve_ms_; }
+  double recovery_floor_ms() const { return 2 * (kLayoutGraphRecaptureMs + decode_solve_ms_); }
   double decode_solve_ms_ = 0.0;  // what the load's decode solve took: a move solves a layout
   // choices_.prepared[choices_.entered].round; before a load prepares its layouts, its expected class's.
   std::atomic<DecodeLayoutRound> decode_round_{};

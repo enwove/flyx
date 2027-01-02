@@ -41,6 +41,7 @@ Generation::Generation(Session* s, const GenerateRequest& req, const plan::Reply
 }
 
 Generation::~Generation() {
+  if (preparation_.active()) e_->cancel_growth(preparation_);
   if (pass_.pending) e_->device_clock().abandon(&pass_, os::now_ms());
   restore_forced_width();
   if (request_started_ && s_->seq()) api_->request_boundary(s_->seq(), 0);

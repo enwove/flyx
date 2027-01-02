@@ -119,7 +119,7 @@ uint64_t exchange_vmm_granules(uint64_t added, uint64_t evicted, const HardwareS
 
 namespace {
 double move_leg_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds,
-                   const std::vector<DenseCpuFit>& fits, bool returning) {
+                   const std::vector<DenseCpuFit>& fits, bool returning, uint64_t prepared_bytes = 0) {
   const auto resident = [](const UnifiedPlan& p, const ResourceObject& o) {
     return size_t(o.id) < p.walk_plan.keep.size() && p.walk_plan.keep[size_t(o.id)] == Keep::resident;
   };
@@ -166,6 +166,11 @@ double move_leg_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hardwar
       handles_ms = double(count) * speeds.vmm->create_release_ms_per_granule;
     }
     added = evicted = std::min(added, evicted);
+  } else if (prepared_bytes && added > evicted && speeds.vmm && speeds.vmm->valid()) {
+    const auto& vmm = *speeds.vmm;
+    const auto credited = std::min(prepared_bytes / vmm.granule_bytes, ceil_granules(added - evicted, vmm.granule_bytes));
+    // Creation and release were measured together. Only deduct the known mapping work.
+    handles_ms = -double(credited) * (vmm.map_ms_per_granule + vmm.access_ms_per_granule);
   }
   tr.vmm_granules = exchange_vmm_granules(added, evicted, speeds);
   const double layout_ms =
@@ -186,8 +191,8 @@ double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hard
 }
 
 double layout_round_trip_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds,
-                            const std::vector<DenseCpuFit>& fits) {
-  return move_leg_ms(from, to, speeds, fits, false) + move_leg_ms(to, from, speeds, fits, true);
+                            const std::vector<DenseCpuFit>& fits, uint64_t prepared_bytes) {
+  return move_leg_ms(from, to, speeds, fits, false, prepared_bytes) + move_leg_ms(to, from, speeds, fits, true);
 }
 
 bool holds_all_of(const UnifiedPlan& a, const UnifiedPlan& b) {

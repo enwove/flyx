@@ -803,6 +803,7 @@ const flyx_backend_api kApi = {
     place_weights,
     enter_prefill,
     enter_decode,
+    nullptr,  // prepare_decode_growth: no device arena
     nullptr,  // prefill_carried_workspace
     nullptr,  // last_pass_telemetry
     cold_layer_caps,

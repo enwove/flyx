@@ -397,6 +397,19 @@ bool Generation::round(bool wait, bool* busy) {
     return true;
   }
   if (in_flight_ == 0) return finish_up();
+  // Only spend the oldest round's unexpired time. A ready result, capture or another
+  // request takes precedence. Never count the same launch twice on a polling worker.
+  if (preparation_.active() && !preparation_.complete() && launched && alone_ && !batched_) {
+    auto& first = launched_[0];
+    if (!first.job.captured && !device_ready()) {
+      // A queued round can have spent its full price waiting behind the previous one.
+      const double deadline = std::max(first.job.launched_ms, first.began_ms) +
+                              s_->rounds().price(first.round, first.at);
+      const int rc = e_->prepare_growth(preparation_, deadline);
+      if (rc < 0) return refused("prepare_decode_growth", rc);
+      if (device_ready()) first.held = true;
+    }
+  }
   if (!wait && !device_ready()) {  // the oldest round is still running
     *busy = !launched;
     return true;
@@ -412,7 +425,9 @@ bool Generation::round(bool wait, bool* busy) {
   const flyx_token_logprob* const lps = req_.logprobs ? read.logprobs : nullptr;
   const int bad = rejected(read.r, again);
   if (bad >= 0) return choose_again(read.r, bad, lps);
+  const int before = emitted_;
   if (!deliver(read.r, lps) || read.r.stopped) launching_ = false;
+  if (unified_active_) e_->note_growth_work(emitted_ - before);
   note_shown();
   if (launching_ && next_disk_stage_ && s_->state_pos() >= next_disk_stage_) stage_due_ = true;
   if (launching_ && unified_active_) check_home();

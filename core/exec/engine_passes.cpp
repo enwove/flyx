@@ -406,7 +406,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     solve_scope->kv_count = 0;
     auto& snap = solve_scope->snap;
     solve_scope->snap_ok = preview || !session_id ? capture_prefill_budget_snapshot(&snap, prompt->rows)
-                                                 : read_device_budget(snap, prompt);
+                                                 : read_device_budget(snap, {.prompt = prompt});
     solve_scope->active = true;
   };
   ctx.snapshot_state = [this, snapshot_max_prefill_rows, pageable_weights_only, session_id, solve_scope,

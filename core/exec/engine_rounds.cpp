@@ -174,12 +174,16 @@ std::string Engine::workload_text() const {
   return text;
 }
 
-plan::MoveTiming Engine::weigh_decode_layouts(plan::DecodeHome home) {
+plan::MoveTiming Engine::weigh_decode_layouts(plan::DecodeHome home, exec::DecodeGrowth* preparation) {
   // A parser can hold the first token. Use the same drained return to decode as a waiting layout move.
-  const bool recover = growth_ != Growth::none && (home.prompt || home.move_waits) && !home.ended && home.budget > 0;
+  const bool recover = growth_ && (home.prompt || home.move_waits) && !home.ended && home.budget > 0;
   if (recover && home.first_output_shown) {
     PrefillBudgetSnapshot now;
-    read_device_budget(now, nullptr, &home);
+    read_device_budget(now, {.reply = &home, .preparation = preparation});
+  } else if (recover && home.prompt && !recovery_window_.priced()) {
+    // A parser can buffer the whole reply. Price its actual work against the prompt's
+    // reading without a second poll, a drain or permission to publish before output.
+    quote_growth(home, growth_->budget, HUGE_VAL, nullptr);
   }
   home.rounds = [this] { return layout_rounds(); };
   home.prices_at = prices_.at;

@@ -2926,6 +2926,8 @@ int reserve_resources(flyx_bmodel* m, const flyx_res_layout* layout);
 int place_weights(flyx_bmodel* m, const flyx_res_layout* layout);
 int enter_prefill(flyx_bmodel* m, const flyx_res_pass_plan* plan);
 int enter_decode(flyx_bmodel* m, const flyx_res_pass_plan* plan);
+int prepare_decode_growth(flyx_bmodel* m, uint64_t target_arena_bytes, uint64_t pool_limit_bytes,
+                          uint64_t step_bytes, uint64_t* ready_bytes);
 // Waits for every stream that reads the model's weights, the rounds' expert cache settled with them.
 void drain_model_weight_streams(flyx_bmodel* m);
 // QSA prefill staging shape and lifetime (runtime/state.cpp; ensure/release require m->prefill_mu held).

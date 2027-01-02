@@ -112,7 +112,7 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom, std::optional<p
   // bound layout's, which the bound launch knows by its rounds' width alone.
   auto home = decode_home(live_pos);
   home.prompt = prompt;
-  const plan::MoveTiming timing = e_->weigh_decode_layouts(std::move(home));
+  const plan::MoveTiming timing = e_->weigh_decode_layouts(std::move(home), &preparation_);
   move_waits_ = timing == plan::MoveTiming::once_shown;
   const bool moved = timing == plan::MoveTiming::now;
   const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
@@ -197,7 +197,8 @@ void Generation::check_home() {
   if (unified_decode_replan_at_ > 0 && live_pos >= unified_decode_replan_at_) {
     unified_replan_due_ = true;
     rehome_for_move_ = false;
-  } else if (e_->poll_decode_memory([&] { return decode_home(std::max<int64_t>({live_pos, pos_, 1})); })) {
+  } else if (e_->poll_decode_memory([&] { return decode_home(std::max<int64_t>({live_pos, pos_, 1})); },
+                                   preparation_)) {
     memory_moved_ = unified_replan_due_ = true;
     rehome_for_move_ = false;
   } else if (e_->unified_planner().heat_check_due(&heat_ledger_, {.emitted = emitted_,

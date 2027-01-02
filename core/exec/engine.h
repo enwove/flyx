@@ -21,6 +21,7 @@
 
 #include "core/exec/backend_message.h"
 #include "core/exec/committed_sessions.h"
+#include "core/exec/decode_growth.h"
 #include "core/exec/device_clock.h"
 #include "core/exec/execution_loop.h"
 #include "core/exec/host_keep_monitor.h"
@@ -356,7 +357,7 @@ class Engine {
   // (Generation::ensure_decode_home), carried out: `home` is the generation's facts and its request, the load's rounds,
   // prices and cache layers are filled in here, its lines logged, a move's round prices installed.  now: a layout
   // changed; once_shown: the reply asks again once its first output is shown.
-  plan::MoveTiming weigh_decode_layouts(plan::DecodeHome home);
+  plan::MoveTiming weigh_decode_layouts(plan::DecodeHome home, exec::DecodeGrowth* preparation = nullptr);
   // Raised each time the rounds' prices are installed (install_round_prices: at load, on a move to another decode
   // layout): a copy of round_ms() and lookup_ms() taken at another epoch is stale.  The scheduler, whose thread runs
   // every generation, copies them; a generation on a thread of its own reads round_costs() and lookup_costs().
@@ -473,13 +474,25 @@ class Engine {
   // reply starts and after each round; periodic readings target kFollowShare of the time. A prompt solve also
   // follows a drop it already read and flags room to recover after the first output.
   // Whether the decode layout bound was solved on a budget that has moved since (true until decode_home_solved()).
-  bool follow_device_memory(const plan::DecodeHome* reply = nullptr);
+  bool follow_device_memory(const plan::ReplyObjective& admission);
   template <class Home>
-  bool poll_decode_memory(Home home) {
-    if (until_device_poll_ms() > 0.0) return device_budget_moved();
-    const auto reply = home();
-    return follow_device_memory(&reply);
+  bool poll_decode_memory(Home home, exec::DecodeGrowth& preparation) {
+    if (!preparation.complete() && until_device_poll_ms() > 0.0) return device_budget_moved();
+    std::lock_guard<std::recursive_mutex> lock(resource_plan_mu_);
+    if (steady_decode_budgets_ && (preparation.complete() || until_device_poll_ms() <= 0.0)) {
+      const auto reply = home();
+      PrefillBudgetSnapshot now;
+      read_device_budget(now, {.reply = &reply, .preparation = &preparation});
+    }
+    return device_budget_moved();
   }
+  void note_growth_work(int tokens) {
+    if (!pricing_growth_.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::recursive_mutex> lock(resource_plan_mu_);
+    recovery_window_.note_tokens(tokens);
+  }
+  int prepare_growth(exec::DecodeGrowth& preparation, double deadline_ms);
+  void cancel_growth(exec::DecodeGrowth& preparation);
   void take_device_memory();  // that reading and what follows from it, now
   // Installed by the scheduler at load. Only its worker checks a proposed move against the running requests.
   void set_running_kv_check(std::function<bool()> check) { running_kv_fits_ = std::move(check); }
@@ -702,8 +715,13 @@ class Engine {
                                     SolveBudgetScope* scope) const;
   // A prompt can shrink the budget. At its return to decode, recheck room only if the prompt saw growth.
   double until_device_poll_ms() const;
-  bool read_device_budget(PrefillBudgetSnapshot& now, plan::WorkBatch* prompt,
-                          const plan::DecodeHome* reply = nullptr);
+  struct BudgetRead {
+    plan::WorkBatch* prompt = nullptr;
+    const plan::DecodeHome* reply = nullptr;
+    exec::DecodeGrowth* preparation = nullptr;
+    const plan::ReplyObjective* admission = nullptr;
+  };
+  bool read_device_budget(PrefillBudgetSnapshot& now, BudgetRead reading);
   bool read_load_room(LoadRoom* out, std::string* err) const;
   bool take_load_room(const LoadRoom& load, std::string* err);
   void take_layout_report(const plan::FlatResourcePlan& flat, const LayoutReport& report, int phase);
@@ -993,9 +1011,16 @@ class Engine {
   // Retry a refused move at the next poll. A refused increase must not prevent a later drop.
   enum class RefusedBudget { none, shrink, grow };
   RefusedBudget refused_budget_ = RefusedBudget::none;
-  // A scheduled poll that defers growth to the next admission must not lose it to the poll timer.
-  enum class Growth { none, prompt, deferred };
-  Growth growth_ = Growth::none;  // a hint only, never a reservation
+  // A hint only. A scheduled poll can defer the next reading to admission regardless of the poll timer.
+  struct GrowthHint {
+    plan::PrefillBudgets budget;
+    bool deferred = false;
+  };
+  std::optional<GrowthHint> growth_;
+  plan::DecodeRecovery quote_growth(const plan::DecodeHome& reply, const plan::PrefillBudgets& budget,
+                                    double horizon_ms, const exec::DecodeGrowth* prepared);
+  plan::RecoveryWindow recovery_window_;
+  std::atomic<bool> pricing_growth_{false};  // avoid locking per round with no unused room
   std::function<bool()> running_kv_fits_;
   std::atomic<bool> device_budget_moved_{false};
   void forget_decode_budgets();  // steady_decode_budgets_ and what follows it: a load begins, or a model closes

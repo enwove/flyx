@@ -11,6 +11,7 @@
 #include "backends/cuda/runtime/paged/bind_kv.h"
 #include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
+#include "backends/cuda/runtime/paged/class_bindings.h"
 #include "backends/cuda/runtime/paged/expert_cache.h"
 #include "backends/cuda/runtime/paged/host_copy.h"
 #include "backends/cuda/runtime/paged/host_transfer_engine.h"
@@ -418,6 +419,65 @@ void test_stream_arena_holds_its_tail() {
   table.release_all_device(&st);
   EXPECT(table.arena().mapped_bytes() == 0 &&
          dev_pool.created_bytes() == dev_pool.lent_bytes() + dev_pool.free_bytes());
+}
+
+void test_prepare_decode_growth() {
+  if (!vmm_supported()) return;
+  const auto* api = flyx_backend_get_api();
+  flyx_bmodel model;
+  ensure_runtime(&model);
+  auto& rt = *model.paged;
+  auto& pool = rt.device_pool();
+  const size_t g = pool.granule();
+  uint64_t ready = 0;
+  const auto prepare = [&](size_t target, size_t limit, size_t step) {
+    return api->prepare_decode_growth(&model, target, limit, step, &ready);
+  };
+  EXPECT(prepare(5 * g, 5 * g, g) == 1 && ready == 0);
+  flyx_res_pass_plan plan{};
+  plan.struct_size = sizeof(plan);
+  plan.rows = plan.pass_rows = 1;
+  plan.stream_arena_bytes = 2 * g;
+  rt.enter_decode(plan);
+  const auto epoch = rt.backing_epoch();
+  const auto* const base = rt.decode_ring_span().ptr;
+  CK(cudaMemsetAsync(rt.decode_ring_span().ptr, 0x5a, 2 * g));
+  PoolBuf outside(&model.external_pool_bytes);
+  outside.hold(&pool, g, 2 * g);  // billed to the owner, outside memory().paged_device
+  EXPECT(prepare(5 * g, 5 * g - 1, g) == 1 && ready == 2 * g);
+  EXPECT(prepare(5 * g, 5 * g, g - 1) == 1 && ready == 2 * g);
+  EXPECT(prepare(5 * g, 5 * g, 2 * g - 1) == 0 && ready == 3 * g);
+  EXPECT(pool.lent_bytes() == 3 * g && pool.free_bytes() == g);
+  EXPECT(prepare(5 * g, 5 * g, 0) == 1 && ready == 3 * g);
+  EXPECT(prepare(3 * g, 5 * g, 0) == 0 && ready == 3 * g);
+
+  // After one of two new handles, creation fails. Both the original binding and the prior step survive.
+  pool.set_cap_bytes(5 * g);
+  EXPECT(prepare(5 * g, 5 * g, 2 * g) == 1 && ready == 3 * g);
+  EXPECT(pool.created_bytes() == 4 * g && rt.objects().arena().held_bytes() == g);
+  pool.set_cap_bytes(std::numeric_limits<size_t>::max());
+  EXPECT(prepare(0, 2 * g, 0) == 0 && ready == 2 * g);
+  EXPECT(pool.created_bytes() == 3 * g && pool.free_bytes() == 0);
+  EXPECT(prepare(5 * g, 5 * g, 2 * g) == 0 && ready == 4 * g);
+  EXPECT(prepare(5 * g, 5 * g, 2 * g) == 0 && ready == 5 * g);
+  outside.hold(&pool, 2 * g);  // a draw between preparation and the final check
+  EXPECT(prepare(5 * g, 5 * g, 0) == 1 && ready == 4 * g);
+  EXPECT(prepare(5 * g, 5 * g, g) == 0 && ready == 5 * g);
+  flyx_memory_info info{};
+  EXPECT(api->memory(&model, &info) == 0 && info.paged_device == 5 * g);
+  EXPECT(rt.backing_epoch() == epoch && model.layout_gen.load() == 0);
+  EXPECT(rt.decode_ring_span().ptr == base && rt.decode_ring_span().bytes == 2 * g);
+  EXPECT(rt.stream_arena_mapped_bytes() == 2 * g && rt.objects().arena().held_bytes() == 3 * g);
+
+  rt.reset_load_vmm_stats();
+  plan.stream_arena_bytes = 5 * g;
+  rt.enter_decode(plan);
+  const auto& stats = rt.load_vmm_stats();
+  EXPECT(stats.create_calls == 0 && stats.map_calls == 0 && stats.access_calls == 0 && stats.unmap_calls == 0);
+  EXPECT(rt.stream_arena_mapped_bytes() == 5 * g && pool.free_bytes() == 0);
+  uint8_t byte = 0;
+  CK(cudaMemcpy(&byte, base + 2 * g - 1, 1, cudaMemcpyDeviceToHost));
+  EXPECT(byte == 0x5a);
 }
 
 // Case 3 (F-01, F-05): Non-zero offsets, interleaved multi-slice live/release, sub-granule refcount, partial WB.
@@ -14295,6 +14355,7 @@ int main() {
   run("test_pull_without_host_copy_throws", test_pull_without_host_copy_throws);
   run("test_final_pull_sources", test_final_pull_sources);
   run("test_stream_arena_holds_its_tail", test_stream_arena_holds_its_tail);
+  run("test_prepare_decode_growth", test_prepare_decode_growth);
   run("test_nonzero_offsets_slices_and_partial_writeback", test_nonzero_offsets_slices_and_partial_writeback);
   run("test_async_overlap_untimed_and_deferred_timing", test_async_overlap_untimed_and_deferred_timing);
   run("test_release_pull_overlap_rejected", test_release_pull_overlap_rejected);

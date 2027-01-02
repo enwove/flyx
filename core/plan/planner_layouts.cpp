@@ -5,6 +5,10 @@
 #include <algorithm>
 #include <utility>
 
+#include "core/plan/budget.h"
+#include "core/plan/manifest_objects.h"
+#include "core/plan/prefill_layout.h"
+
 namespace flyx::plan {
 
 ReplyEstimates reply_estimates(const DecodeMeasurements& m) {
@@ -308,10 +312,24 @@ const std::vector<DenseCpuFit>& cpu_fits(const LayoutRounds& rounds) {
 }
 }  // namespace
 
+void RecoveryWindow::observe(uint64_t extra_bytes) {
+  // Compare with the first reading, so several small changes can't hide a large one.
+  if (extra_bytes && extra_bytes_ && !device_budget_move(extra_bytes_, extra_bytes)) return;
+  *this = {};
+  extra_bytes_ = extra_bytes;
+}
+
+void RecoveryWindow::quote(const DecodeRecovery& price) {
+  if (!extra_bytes_) return;
+  per_token_ms_ = price.saved_per_token_ms;
+  move_ms_ = price.move_ms;
+  if (!(per_token_ms_ > 0.0 && move_ms_ > 0.0)) per_token_ms_ = move_ms_ = lost_ms_ = 0.0;
+}
+
 bool UnifiedPlanner::recovery_can_pay(const DecodeHomeChoice& choice, double until_poll_ms) const {
   // Even free rounds can only save time between showing the first output and the next
   // poll or the end of this reply, whichever comes first. A lone layout may have no price.
-  if (!choice.drafters || !(choice.drafters->priced > 0.0)) return until_poll_ms > recovery_floor_ms();
+  if (!choice.drafters || !(choice.drafters->priced > 0.0)) return recovery_can_pay(until_poll_ms);
   const auto& w = choice.weighing;
   const double rate = choice.drafters->priced;
   return std::min(until_poll_ms, w.ahead / rate) - w.who.unshown_tokens / rate > recovery_floor_ms();
@@ -319,8 +337,9 @@ bool UnifiedPlanner::recovery_can_pay(const DecodeHomeChoice& choice, double unt
 
 DecodeRecovery UnifiedPlanner::price_decode_recovery(PlanRequest here, PrefillBudgets room, const DecodeHome& reply,
                                                      double until_poll_ms, const LayoutRounds& rounds,
-                                                     const std::vector<int>& cache_layers) {
-  if (until_poll_ms <= recovery_floor_ms()) return {};
+                                                     const std::vector<int>& cache_layers, const KeySet& fixed_weights,
+                                                     uint64_t prepared_bytes) {
+  if (!recovery_can_pay(until_poll_ms)) return {};
   // A long reply in progress can already exceed the mean of the completed ones (or be the first).
   auto estimates = reply_estimates();
   estimates.reply_tokens = std::max(estimates.reply_tokens, double(reply.given));
@@ -344,13 +363,22 @@ DecodeRecovery UnifiedPlanner::price_decode_recovery(PlanRequest here, PrefillBu
     const auto prices = price_layout_rounds(rounds, p, *p.manifest, kLayoutPriceContext, cache_layers, in.sessions);
     return layout_rate(rounds, prices, mix, in.sessions);
   };
-  const double current = rate(from), next = rate(to);
+  const double current = rate(from), next = rate(to) * (1.0 - kUntriedLead);
   if (!(current > 0.0 && next > current)) return {};
+  // The destination may preserve holes, but even a complete repack needs this much.
+  uint64_t packed = align_pool_slot(to.decode_ring_bytes);
+  for (const auto& o : to.manifest->objects)
+    if (in_packed_pool(to.walk_plan, o, here.state.active_classes_mask) && !fixed_weights.contains(object_key_of(o)))
+      packed += align_pool_slot(o.bytes);
   // At the poll the old placement can recover too. Only price the tokens it would have
   // decoded by then, even when the new placement could finish the reply sooner.
   const double before_poll = std::min(ahead, until_poll_ms * current);
-  return {.saved_ms = before_poll * (1.0 / current - 1.0 / next),
-          .move_ms = layout_round_trip_ms(from, to, *rounds.speeds, cpu_fits(rounds)) + decode_solve_ms_};
+  const double per_token = 1.0 / current - 1.0 / next;
+  return {.saved_ms = before_poll * per_token,
+          .move_ms = layout_round_trip_ms(from, to, *rounds.speeds, cpu_fits(rounds), prepared_bytes) +
+                     2 * decode_solve_ms_,
+          .saved_per_token_ms = per_token,
+          .arena_bytes = whole_granules(packed, here.state.held_granule_bytes)};
 }
 
 MoveTiming UnifiedPlanner::weigh_sessions(const DecodeHome& home, PlanRequest here,
