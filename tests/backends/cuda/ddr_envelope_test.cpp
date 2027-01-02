@@ -62,6 +62,10 @@ int main() {
   test_server_keeps_rate();
   test_desktop_contention();
   test_unknown();
+  const auto e = envelope({point(0, 26.0), point(1, 27.0)});
+  check(e.best_mapped_read(21e9) == 26e9, "only an isolated read can improve the link probe");
+  check(e.best_mapped_read(28e9) == 28e9, "keep a faster link probe");
+  check(DdrEnvelope{}.best_mapped_read(21e9) == 21e9, "no envelope leaves the link probe alone");
   std::printf("ddr_envelope_test: ok\n");
   return 0;
 }
