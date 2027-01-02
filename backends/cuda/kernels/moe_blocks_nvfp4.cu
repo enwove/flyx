@@ -88,7 +88,7 @@ void nvfp4_q8_gu(const MoeGateUp& p, const MoeScratch* sc, const MoeBlockRun& ru
   // SwiGLU and gate|up biases on NVFP4 planes in q8 rounds
   if (p.fuse_act && !moe_act_base(p.act))
     throw std::logic_error("moe_gate_up: NVFP4 rounds in 8 bits with the clamped SwiGLU or gate|up biases");
-  const MoeDp4aCall a = moe_dp4a_call(p, *sc, run.exact_situ);
+  const MoeDp4aCall a = moe_call(moe_q8_rows(*sc), p, sc, run.exact_situ);
   if (p.fuse_act) launch_dp4a_q8<F, true, false>(a, p.rows, p.top_k, run, L, p.out, p.ld_out, p.out16);
   else launch_dp4a_q8<F, false, false>(a, p.rows, p.top_k, run, L, p.out, p.ld_out);
 }
@@ -105,7 +105,7 @@ bool nvfp4_q8_down(const MoeDown& p, const MoeScratch* sc, const MoeBlockRun& ru
       sc->q8_capacity() < size_t(p.rows) * size_t(p.top_k) * size_t(p.K) ||
       (p.rows > 1 && (!sc->tasks || run.max_tiles <= 0)))
     throw std::logic_error("moe_down: NVFP4 rounds in 8 bits take staged rows on the dp4a tile");
-  launch_dp4a_q8<F, false, true>(moe_dp4a_call(p, *sc), p.rows, p.top_k, run, L, sc->down_buf, p.H);
+  launch_dp4a_q8<F, false, true>(moe_call(moe_q8_rows(*sc), p, sc), p.rows, p.top_k, run, L, sc->down_buf, p.H);
   return true;
 }
 

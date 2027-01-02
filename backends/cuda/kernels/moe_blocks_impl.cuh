@@ -8,6 +8,7 @@
 //   * k_moe_blocks_q8_mma:  INT8 tensor cores (mma.m16n8k32), 16 rows x 8 cols per 4-warp tile, 2-buffer
 //     cp.async span pipeline, compacted per-expert 16-row work tiles in sufficiently dense prefill.
 //   * k_moe_blocks_q8_wide: the same MMAs, FMAs and tree from a task's 16 or 32 rows staged over all of K once.
+// Blocks on 16-bit inputs have kernels of their own (moe_blocks_exact.cuh).
 #pragma once
 
 #include <algorithm>
@@ -27,19 +28,19 @@
 #include "backends/cuda/kernels/launchers/options.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/moe_blocks_dp4a.cuh"
+#include "backends/cuda/kernels/moe_blocks_exact.cuh"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 
 namespace flyx::cuda {
 namespace {
 
-constexpr int kMoeBlkKT = 1024;
 constexpr int kMoeMmaTileWarps = 4;
 constexpr int kMoeMmaSpanRow = 32 * 32 + 32;  // 1056 bytes: 8-row bank-conflict-free uint2 loads
 constexpr int kMoeMmaRowBufs = 2;
 
-// situ_val as one function a translation unit holds once, not inlined: the wide (one tile), MMA and gu_nostage kernels
-// call it for each output after their loop over K, rather than holding a copy of its fast and exact forms an output
-// (most of a fused instance's code).  The same operations on the same values: the same bits.  The dp4a, mmq, a16h and
+// situ_val as one function a translation unit holds once, not inlined: the wide (one tile) and MMA kernels call it for
+// each output after their loop over K, rather than holding a copy of its fast and exact forms an output (most of a
+// fused instance's code).  The same operations on the same values: the same bits.  The dp4a, mmq, exact-input and
 // two-tile wide kernels keep it inline: called, it took stack or registers there.
 __device__ __noinline__ float situ_val_call(float g, float u, float beta, float linear_beta, bool exact) {
   return situ_val(g, u, beta, linear_beta, exact);
@@ -50,14 +51,6 @@ __device__ __forceinline__ float moe_act_call(const MoeAct& mact, float situ_bet
                                               float u, int e, int col, int I, bool exact) {
   if constexpr (MACT) return moe_act_val(mact, g, u, e, col, I);
   else return situ_val_call(g, u, situ_beta, situ_linear_beta, exact);
-}
-
-__device__ __forceinline__ float moe_a16h_scale(float m) {
-  if (!(m > 0.f) || !isfinite(m)) return 1.f;
-  const uint32_t u = __float_as_uint(m);
-  const int e = int((u >> 23) & 0xFFu) - 127;
-  const int se = max(e, -111) - 15;
-  return __uint_as_float(uint32_t(se + 127) << 23);
 }
 
 __device__ __forceinline__ void resolve_expert_group(const ExpertGroupTable& gt, int& e, const uint8_t* __restrict__& W,
@@ -591,246 +584,6 @@ __global__ void __launch_bounds__(512 / MT)
         else
           o = vg[mi][e4];
       }
-  }
-}
-
-// ---- Exact a16h kernels (W.blk.q8 == false) ----
-template <int BT>
-__device__ __forceinline__ void stage_a16h_smem(const float* __restrict__ x, int ldx, const int* row_ids,
-                                                const float* row_sc, int nb, int k0, int kt,
-                                                float sm[BT][kMoeBlkKT]) {
-  for (int idx = threadIdx.x; idx < nb * kt; idx += blockDim.x) {
-    const int b = idx / kt, j = idx - b * kt;
-    const float bf = __bfloat162float(__float2bfloat16(x[size_t(row_ids[b]) * ldx + k0 + j]));
-    const float sc = row_sc[b];
-    sm[b][j] = __half2float(__float2half_rn(bf / sc)) * sc;
-  }
-}
-
-template <class F, int BT>
-__device__ __forceinline__ void step_a16h_smem(const Tables& T, const typename F::Local& local,
-                                               const uint8_t* __restrict__ w_row, const uint16_t* __restrict__ d_row,
-                                               int k0, int kt, int lane, int nb, const float sm[BT][kMoeBlkKT],
-                                               float acc[BT]) {
-  static constexpr int GROUPS = F::kValues / 32, SUB = F::kSub;
-  static constexpr bool MINS = F::kFlatRun != 0;
-  if (lane * 32 >= kt) return;
-  const int u = (k0 >> 5) + lane;
-  const int G = lane % GROUPS;
-  const size_t blk = size_t(u / GROUPS);
-  const typename F::Unit raw = block_unit<F>(w_row, d_row, blk, G);
-  const float d0 = scale_bits<F>(block_scales<F>(w_row, d_row, blk)[0]);
-  const float d1 = F::kScales > 1 ? scale_bits<F>(block_scales<F>(w_row, d_row, blk)[1]) : 0.f;
-  uint32_t w[8];
-  float f[2], m[2];
-  F::unit_codes(T, local, raw, G, w);
-  F::unit_factors(raw, G, d0, d1, f, m);
-  float wf[32];
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const int sub = (SUB == 16 && i >= 4) ? 1 : 0;
-    const float fs = f[sub], ms = MINS ? m[sub] : 0.f;
-    const uint32_t word = w[i];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const int8_t c = int8_t((word >> (8 * j)) & 0xFFu);
-      wf[i * 4 + j] = MINS ? fmaf(float(c), fs, ms) : (float(c) * fs);
-    }
-  }
-#pragma unroll
-  for (int b = 0; b < BT; ++b) {
-    if (b >= nb) break;
-    const float* xr = &sm[b][lane * 32];
-    float s = 0.f;
-#pragma unroll
-    for (int j = 0; j < 32; ++j) s = __fmaf_rn(xr[j], wf[j], s);
-    acc[b] += s;
-  }
-}
-
-template <class F, bool FUSE_ACT, bool MACT = false>
-__global__ void __launch_bounds__(128)
-    k_moe_blocks_gu_nostage(Tables T, const float* __restrict__ x, int ldx, const uint8_t* __restrict__ W,
-                            const uint16_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int I, int K,
-                            const int* __restrict__ eidx, int top_k, float situ_beta, float situ_linear_beta,
-                            float* __restrict__ out, int ld_out, MoeAct mact, ExpertGroupTable gt) {
-  static_assert(!MACT || FUSE_ACT);
-  pdl_trigger();
-  __shared__ typename F::Local local;
-  F::tables(T, local);
-  __shared__ float sm_f[1][kMoeBlkKT];
-  __syncthreads();
-
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int col = int(blockIdx.x) * 4 + warp;
-  const int N_work = FUSE_ACT ? I : N_exp;
-  const int k_slot = blockIdx.y, r = blockIdx.z;
-  const int e = eidx[r * top_k + k_slot];
-  const auto p = expert_planes<uint16_t>(gt, e, W, D, RS);
-  const float rs = p.gain();
-  const size_t bpr = size_t(K / F::kValues);
-  const size_t r0_idx = size_t(p.at) * N_exp + min(col, N_exp - 1);
-  const size_t r1_idx = FUSE_ACT ? (size_t(p.at) * N_exp + min(col + I, N_exp - 1)) : 0;
-  const uint8_t* w0 = p.codes + r0_idx * bpr * F::kStride;
-  const uint16_t* d0 = p.scales + r0_idx * bpr * F::kScales;
-  const uint8_t* w1 = FUSE_ACT ? (p.codes + r1_idx * bpr * F::kStride) : nullptr;
-  const uint16_t* d1 = FUSE_ACT ? (p.scales + r1_idx * bpr * F::kScales) : nullptr;
-
-  float rm = 0.f;
-  for (int k = threadIdx.x; k < K; k += blockDim.x)
-    rm = fmaxf(rm, fabsf(__bfloat162float(__float2bfloat16(x[size_t(r) * ldx + k]))));
-  const float row_sc[1] = {moe_a16h_scale(block_max(rm))};
-  float ag[1] = {0.f}, au[1] = {0.f};
-  const int rids[1] = {r};
-  for (int k0 = 0; k0 < K; k0 += kMoeBlkKT) {
-    const int kt = min(kMoeBlkKT, K - k0);
-    stage_a16h_smem<1>(x, ldx, rids, row_sc, 1, k0, kt, sm_f);
-    __syncthreads();
-    if (col < N_work) {
-      step_a16h_smem<F, 1>(T, local, w0, d0, k0, kt, lane, 1, sm_f, ag);
-      if constexpr (FUSE_ACT) step_a16h_smem<F, 1>(T, local, w1, d1, k0, kt, lane, 1, sm_f, au);
-    }
-    __syncthreads();
-  }
-  if (col < N_work) {
-    const float g = warp_tree_sum(ag[0]) * rs;
-    if constexpr (FUSE_ACT) {
-      const float u = warp_tree_sum(au[0]) * rs;
-      if (lane == 0)
-        out[size_t(r * top_k + k_slot) * ld_out + col] =
-            moe_act_call<MACT>(mact, situ_beta, situ_linear_beta, g, u, e, col, I, false);
-    } else if (lane == 0) {
-      out[size_t(r * top_k + k_slot) * ld_out + col] = g;
-    }
-  }
-}
-
-// BIAS: the down biases (bias [E, H]) added to each expert's row before its weight, as k_moe_weighted_sum adds them
-// (gpt-oss's instances); the others read no bias.
-template <class F, bool BIAS = false>
-__global__ void __launch_bounds__(128)
-    k_moe_blocks_down_nostage(Tables T, const float* __restrict__ act, int ld_act, const uint8_t* __restrict__ W,
-                              const uint16_t* __restrict__ D, const float* __restrict__ RS, int H, int K,
-                              const int* __restrict__ eidx, const float* __restrict__ ew, int top_k,
-                              float* __restrict__ out, int ld_out, int accumulate, const float* __restrict__ bias,
-                              ExpertGroupTable gt) {
-  pdl_trigger();
-  __shared__ typename F::Local local;
-  F::tables(T, local);
-  __shared__ float sm_f[1][kMoeBlkKT];
-  __syncthreads();
-
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int col = int(blockIdx.x) * 4 + warp;
-  const int r = blockIdx.y;
-  const size_t bpr = size_t(K / F::kValues);
-  float total = 0.f;
-  for (int k_slot = 0; k_slot < top_k; ++k_slot) {
-    const int e = eidx[r * top_k + k_slot];
-    const auto p = expert_planes<uint16_t>(gt, e, W, D, RS);
-    const float rs = p.gain();
-    const size_t r0_idx = size_t(p.at) * H + min(col, H - 1);
-    const uint8_t* w0 = p.codes + r0_idx * bpr * F::kStride;
-    const uint16_t* d0 = p.scales + r0_idx * bpr * F::kScales;
-    const int rids[1] = {r * top_k + k_slot};
-    float rm = 0.f;
-    for (int k = threadIdx.x; k < K; k += blockDim.x)
-      rm = fmaxf(rm, fabsf(__bfloat162float(__float2bfloat16(act[size_t(rids[0]) * ld_act + k]))));
-    const float row_sc[1] = {moe_a16h_scale(block_max(rm))};
-    float acc[1] = {0.f};
-    for (int k0 = 0; k0 < K; k0 += kMoeBlkKT) {
-      const int kt = min(kMoeBlkKT, K - k0);
-      stage_a16h_smem<1>(act, ld_act, rids, row_sc, 1, k0, kt, sm_f);
-      __syncthreads();
-      if (col < H) step_a16h_smem<F, 1>(T, local, w0, d0, k0, kt, lane, 1, sm_f, acc);
-      __syncthreads();
-    }
-    if (col < H) {
-      float v = warp_tree_sum(acc[0]) * rs;
-      if (BIAS && bias) v += bias[size_t(e) * H + col];  // as k_moe_weighted_sum adds it
-      if (lane == 0) total = __fmaf_rn(ew[r * top_k + k_slot], v, total);
-    }
-  }
-  if (col < H && lane == 0) {
-    float* dst = out + size_t(r) * ld_out + col;
-    *dst = accumulate ? (*dst + total) : total;
-  }
-}
-
-// row_div: as k_moe_blocks_q8_mma's (1 on the down projection).
-template <class F, bool FUSE_ACT, bool MACT = false>
-__global__ void __launch_bounds__(128)
-    k_moe_blocks_a16h_grouped(Tables T, const float* __restrict__ x, int ldx, const uint8_t* __restrict__ W,
-                              const uint16_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int I_or_H,
-                              int K, const MoeTask* __restrict__ tasks, const int* __restrict__ n_tasks,
-                              const int* __restrict__ pairs, int row_div, float situ_beta, float situ_linear_beta,
-                              float* __restrict__ out, int ld_out, MoeAct mact, ExpertGroupTable gt) {
-  static_assert(!MACT || FUSE_ACT);
-  constexpr int BT = 4;
-  const int tid_y = int(blockIdx.y);
-  if (tid_y >= *n_tasks) return;
-  const MoeTask tk = tasks[tid_y];
-  const int e = tk.expert, nb_tot = tk.nb;
-
-  __shared__ typename F::Local local;
-  __shared__ float sm_f[BT][kMoeBlkKT];
-  F::tables(T, local);
-  __syncthreads();
-
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int col = int(blockIdx.x) * 4 + warp;
-  const int N_work = FUSE_ACT ? I_or_H : N_exp;
-  const auto p = expert_planes<uint16_t>(gt, e, W, D, RS);
-  const float rs = p.gain();
-  const size_t bpr = size_t(K / F::kValues);
-  const size_t r0_idx = size_t(p.at) * N_exp + min(col, N_exp - 1);
-  const size_t r1_idx = FUSE_ACT ? (size_t(p.at) * N_exp + min(col + I_or_H, N_exp - 1)) : 0;
-  const uint8_t* w0 = p.codes + r0_idx * bpr * F::kStride;
-  const uint16_t* d0 = p.scales + r0_idx * bpr * F::kScales;
-  const uint8_t* w1 = FUSE_ACT ? (p.codes + r1_idx * bpr * F::kStride) : nullptr;
-  const uint16_t* d1 = FUSE_ACT ? (p.scales + r1_idx * bpr * F::kScales) : nullptr;
-
-  for (int off = 0; off < nb_tot; off += BT) {
-    const int nb = min(BT, nb_tot - off);
-    int rids[BT], pids[BT];
-#pragma unroll
-    for (int b = 0; b < BT; ++b) {
-      pids[b] = b < nb ? pairs[tk.p0 + off + b] : 0;
-      rids[b] = pids[b] / row_div;
-    }
-    float row_sc[BT] = {};
-    for (int b = 0; b < nb; ++b) {
-      float rm = 0.f;
-      for (int k = threadIdx.x; k < K; k += blockDim.x)
-        rm = fmaxf(rm, fabsf(__bfloat162float(__float2bfloat16(x[size_t(rids[b]) * ldx + k]))));
-      row_sc[b] = moe_a16h_scale(block_max(rm));
-    }
-    float ag[BT] = {}, au[BT] = {};
-    for (int k0 = 0; k0 < K; k0 += kMoeBlkKT) {
-      const int kt = min(kMoeBlkKT, K - k0);
-      stage_a16h_smem<BT>(x, ldx, rids, row_sc, nb, k0, kt, sm_f);
-      __syncthreads();
-      if (col < N_work) {
-        step_a16h_smem<F, BT>(T, local, w0, d0, k0, kt, lane, nb, sm_f, ag);
-        if constexpr (FUSE_ACT) step_a16h_smem<F, BT>(T, local, w1, d1, k0, kt, lane, nb, sm_f, au);
-      }
-      __syncthreads();
-    }
-    if (col < N_work) {
-#pragma unroll
-      for (int b = 0; b < BT; ++b) {
-        if (b >= nb) break;
-        const float g = warp_tree_sum(ag[b]) * rs;
-        if constexpr (FUSE_ACT) {
-          const float u = warp_tree_sum(au[b]) * rs;
-          if (lane == 0)
-            out[size_t(pids[b]) * ld_out + col] =
-                moe_act_of<MACT>(mact, situ_beta, situ_linear_beta, g, u, e, col, I_or_H, false);
-        } else if (lane == 0) {
-          out[size_t(pids[b]) * ld_out + col] = g;
-        }
-      }
-    }
   }
 }
 
@@ -1750,7 +1503,6 @@ void moe_blocks_own(bool own, const char* what, Run&& run) {
 template <class F>
 void moe_blocks_gu(const MoeGateUp& p, const MoeScratch* sc, const MoeBlockRun& run, const Launch& L) {
   cudaStream_t st = L.st;
-  const Tables T = block_tables();
   const ExpertMat& W = p.W;
   const ExpertMat* W_up = p.up();
   const MoeAct& mact = p.act;
@@ -1792,47 +1544,30 @@ void moe_blocks_gu(const MoeGateUp& p, const MoeScratch* sc, const MoeBlockRun& 
         });
       else
         launch_mma_q8<F, false, false>(W, I, K, top_k, mact, out, ld_out, sc, max_tiles, run.mma, st);
-    } else if (fuse_act) {
-      moe_blocks_own<F>(own, "moe_gate_up", [&](auto o) {
-        launch_dp4a_q8<F, true, false, o.value>(moe_dp4a_call(p, *sc, run.exact_situ), rows, top_k, run, L, out, ld_out,
-                                                p.out16);
-      });
     } else {
-      launch_dp4a_q8<F, false, false>(moe_dp4a_call(p, *sc, false), rows, top_k, run, L, out, ld_out);
+      const MoeDp4aCall a = moe_call(moe_q8_rows(*sc), p, sc, fuse_act && run.exact_situ);
+      if (fuse_act)
+        moe_blocks_own<F>(own, "moe_gate_up", [&](auto o) {
+          launch_dp4a_q8<F, true, false, o.value>(a, rows, top_k, run, L, out, ld_out, p.out16);
+        });
+      else
+        launch_dp4a_q8<F, false, false>(a, rows, top_k, run, L, out, ld_out);
     }
     return;
   }
   if (W.blk.q8) throw std::logic_error("moe_gate_up: Q8 block experts require Q8 staging scratch");
   if (W_up) throw std::logic_error("moe_gate_up: a separate up on blocks that take 16-bit inputs");
-  const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);
-  if ((rows > 1 || p.bank.first >= 0) && sc && sc->tasks && max_tiles > 0) {
-    const dim3 grid(ceil_div(N_work, 4), max_tiles);
-    if (fuse_act)
-      moe_blocks_own<F>(own, "moe_gate_up", [&](auto o) {
-        k_moe_blocks_a16h_grouped<F, true, o.value><<<grid, 128, 0, st>>>(
-            T, p.x, p.ldx, W.blk.data, W.blk.scales, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta,
-            lbeta, out, ld_out, mact, W.table);
-      });
-    else
-      k_moe_blocks_a16h_grouped<F, false><<<grid, 128, 0, st>>>(
-          T, p.x, p.ldx, W.blk.data, W.blk.scales, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta,
-          lbeta, out, ld_out, mact, W.table);
-    return;
-  }
-  const dim3 grid(ceil_div(N_work, 4), top_k, rows);
-  auto nostage = [&](auto fuse, auto o) {
-    k_moe_blocks_gu_nostage<F, fuse.value, o.value><<<grid, 128, 0, st>>>(
-        T, p.x, p.ldx, W.blk.data, W.blk.scales, W.rs, W.N, I, K, p.eidx, top_k, beta, lbeta, out, ld_out,
-        mact, W.table);
-  };
-  if (fuse_act) moe_blocks_own<F>(own, "moe_gate_up", [&](auto o) { nostage(std::true_type{}, o); });
-  else nostage(std::false_type{}, std::false_type{});
+  const MoeExactCall a = moe_call(MoeExactRows{p.x, p.ldx}, p, sc, false);
+  if (fuse_act)
+    moe_blocks_own<F>(own, "moe_gate_up",
+                      [&](auto o) { launch_exact<F, true, o.value>(a, rows, top_k, max_tiles, st, out, ld_out); });
+  else
+    launch_exact<F, false>(a, rows, top_k, max_tiles, st, out, ld_out);
 }
 
 template <class F>
 bool moe_blocks_down(const MoeDown& p, const MoeScratch* sc, const MoeBlockRun& run, const Launch& L) {
   cudaStream_t st = L.st;
-  const Tables T = block_tables();
   const ExpertMat& W = p.W;
   const int rows = p.rows, top_k = p.top_k, H = p.H, K = p.K, max_tiles = run.max_tiles;
   const bool has_q8 =
@@ -1862,25 +1597,18 @@ bool moe_blocks_down(const MoeDown& p, const MoeScratch* sc, const MoeBlockRun& 
     } else if (rows > 1 && run.mma) {
       launch_mma_q8<F, false, true>(W, H, K, top_k, MoeAct{}, sc->down_buf, H, sc, max_tiles, run.mma, st);
     } else {
-      launch_dp4a_q8<F, false, true>(moe_dp4a_call(p, *sc), rows, top_k, run, L, sc->down_buf, H);
+      launch_dp4a_q8<F, false, true>(moe_call(moe_q8_rows(*sc), p, sc), rows, top_k, run, L, sc->down_buf, H);
     }
     return true;
   }
   if (W.blk.q8) throw std::logic_error("moe_down: Q8 block experts require Q8 staging scratch");
-  if ((rows > 1 || p.bank.first >= 0) && sc && sc->tasks && sc->down_buf && max_tiles > 0) {
-    k_moe_blocks_a16h_grouped<F, false><<<dim3(ceil_div(H, 4), max_tiles), 128, 0, st>>>(
-        T, p.act, p.ld_act, W.blk.data, W.blk.scales, W.rs, H, H, K, sc->tasks, sc->n_tasks, sc->pairs, 1, 0.f, 0.f,
-        sc->down_buf, H, MoeAct{}, W.table);
+  const MoeExactCall a = moe_call(MoeExactRows{p.act, p.ld_act}, p, sc);
+  if (sc && sc->down_buf && (p.defer_reduce || p.bank.first >= 0 || (rows > 1 && sc->tasks && max_tiles > 0))) {
+    launch_exact<F, false>(a, rows, top_k, max_tiles, st, sc->down_buf, H);
     return true;
   }
-  // Exact a16h fallback (rows == 1 or no tasks/down_buf): writes directly to out with weighted sum (the down biases
-  // gpt-oss's instances add).
-  const dim3 grid(ceil_div(H, 4), rows);
-  moe_blocks_own<F>(p.bias != nullptr, "moe_down", [&](auto b) {
-    k_moe_blocks_down_nostage<F, b.value><<<grid, 128, 0, st>>>(
-        T, p.act, p.ld_act, W.blk.data, W.blk.scales, W.rs, H, K, p.eidx, p.ew, top_k, p.out, p.ld_out,
-        int(p.accumulate), p.bias, W.table);
-  });
+  k_moe_blocks_exact_sum<F><<<dim3(ceil_div(H, kMoeExactWarps), rows), kMoeExactThreads, 0, st>>>(
+      a, p.ew, top_k, p.bias, p.out, p.ld_out, p.accumulate);
   return false;
 }
 
