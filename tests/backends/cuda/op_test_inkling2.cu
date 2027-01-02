@@ -3330,13 +3330,13 @@ void test_moe_dp4a_variants() {
     CK(cudaFree(p));
 }
 
-// The down projection's half-warp tile where K <= 512 (moe_blocks_dp4a.cuh MoeTile::HALF: half a warp a
+// The down projection's half-warp tile where K <= 512 (moe_blocks_impl.cuh k_moe_blocks_q8_dp4a_half: half a warp a
 // column group of C in {1, 2, 4} outputs, 2*C/warp, the tree 1, 2, 4, 8 then + 0.f) across default 32-value
 // tables-free types (Q8_0, NVFP4, IQ4_NL, Q4_0, Q5_0) and, with FLYX_TUNE_CANDIDATES=1, 256-value kMoeDp4aTypes
 // (IQ3_XXS, Q4_K, IQ3_S, IQ2_S, IQ2_XXS, IQ2_XS): K = 512 (Qwen4-35B-A3B's I), 256 (and 128 for 32-value types),
 // over H of 2048, 27 and 131 (a warp's column groups cut by H): in rounds of 1, 2, 4, 8 and 16 rows each pair's down
 // row the bits it has alone (R = 1), those of full-warp (moe_down_half=off and every forced moe_dp4a config), those of
-// every compiled half-warp C in {1, 2, 4} with both PRELOAD=false (grouped=0) and PRELOAD=true (grouped=4),
+// every compiled half-warp C in {1, 2, 4} with both PDL_PRELOAD=false (grouped=0) and PDL_PRELOAD=true (grouped=4),
 // and those of experts in groups (ExpertGroupTable), nothing written past the pairs' rows; against float64 on the
 // 8-bit inputs.
 void test_moe_down_half_warp() {
@@ -3526,7 +3526,7 @@ void test_moe_down_half_warp() {
           // Full-warp explicit off switch (moe_down_half=off).
           const Vec off_got = run(0, rows, 0, 0, false);
           expect_bits(rt + " == full warp off", rows_got, Vec(off_got.begin(), off_got.begin() + ptrdiff_t(n)));
-          // Default grouped (ExpertGroupTable, grouped_in=0 -> PRELOAD=false for rows > 1).
+          // Default grouped (ExpertGroupTable, grouped_in=0 -> PDL_PRELOAD=false for rows > 1).
           const Vec grp = run(0, rows, -1, -1, true, 0);
           if (grp.empty()) {
             std::printf("  FAIL %-48s\n", (rt + ": grouped experts not taken").c_str());
@@ -3536,8 +3536,8 @@ void test_moe_down_half_warp() {
             expect_bits(rt + " grouped (G=" + std::to_string(G) + ") == unified",
                         Vec(grp.begin(), grp.begin() + ptrdiff_t(n)), rows_got);
           }
-          // Every compiled half-warp C in {1, 2, 4}: unified (grouped_in=0 -> PRELOAD=false for R>1;
-          // grouped_in=4 -> PRELOAD=true reusing sc.tasks) and grouped (ExpertGroupTable + PRELOAD=true).
+          // Every compiled half-warp C in {1, 2, 4}: unified (grouped_in=0 -> PDL_PRELOAD=false for R>1;
+          // grouped_in=4 -> PDL_PRELOAD=true reusing sc.tasks) and grouped (ExpertGroupTable + PDL_PRELOAD=true).
           // When K > 512, moe_down_half=1|2|4 cleanly falls back to full-warp with identical bits.
           for (const int c : {1, 2, 4}) {
             if (!moe_down_half_compiled(dtype, c, rows)) continue;
@@ -4927,7 +4927,7 @@ void test_moe_gu_units2() {
   }
 }
 
-// 0-ULP Q8Local support in k_moe_blocks_q8_dp4a_q8out across all five 256-value kMoeDp4aTypes with shared
+// 0-ULP UnitLocal/Q8Local support in k_moe_blocks_q8_dp4a_q8out across all five 256-value kMoeDp4aTypes with shared
 // Q8 LUTs (IQ3_XXS, IQ3_S, IQ2_S, IQ2_XS, IQ2_XXS; FIQ2_S exercises 8-lane warp shuffles inside unit_codes and
 // unit_factors, FIQ2_S/IQ2_XS exercise SUB=16): verifies moe_dp4a_q8out_takes, 0-ULP parity against
 // k_moe_blocks_q8_dp4a + moe_stage_q8 (gated SwiGLU/SiTU fast & exact, stacked & separate, flat & paged, gateless
@@ -4936,7 +4936,7 @@ void test_moe_gu_units2() {
 // 2560 and I = 64, 512, and active PDL Rule 5 verification via write_late (including end-to-end gu_q8out ->
 // pdl_preload moe_down).
 void test_moe_q8out_unitlocal() {
-  std::printf("moe q8out Q8Local (IQ3_XXS, IQ3_S, IQ2_S, IQ2_XS, IQ2_XXS)\n");
+  std::printf("moe q8out UnitLocal (IQ3_XXS, IQ3_S, IQ2_S, IQ2_XS, IQ2_XXS)\n");
   expect_dependents_start_early();
   auto align256 = [](size_t n) { return (n + 255) / 256 * 256; };
   auto same_bytes = [](const void* a, const void* b, size_t n) {
@@ -5104,7 +5104,7 @@ void test_moe_q8out_unitlocal() {
 
       const std::string stag = std::string("q8out ") + bt.name + " " + std::to_string(H) + "x" + std::to_string(I);
 
-      // Verify moe_dp4a_q8out_takes accepts all 5 Q8Local types (stacked, separate, gateless) and respects moe_dp4a.
+      // Verify moe_dp4a_q8out_takes accepts all 5 UnitLocal types (stacked, separate, gateless) and respects moe_dp4a.
       const bool takes_ok = moe_dp4a_q8out_takes(w_gu, 1, top_k, I, H, &sc, L, nullptr, FLYX_MOE_SWIGLU) &&
                             moe_dp4a_q8out_takes(w_g, Rmax, top_k, I, H, &sc, L, &w_u, FLYX_MOE_SITU) &&
                             moe_dp4a_q8out_takes(w_g, Rmax, top_k, I, H, &sc, L, nullptr, FLYX_MOE_RELU2) &&

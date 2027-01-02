@@ -1076,6 +1076,7 @@ struct FQ4_K {
   using Local = KTables;
   using Q8Local = Q8EmptyLocal;
   static __device__ __forceinline__ void q8_tables(const Tables&, Q8EmptyLocal&) {}
+  static __device__ __forceinline__ void unit_tables(const Tables&, Local&) {}  // unit_codes extracts nibbles directly
   static __device__ __forceinline__ void tables(const Tables& T, Local& L) {
     fetch(L.pairs, T.pair_u4, 256);
     fetch(L.twice, T.twice_u6, 64);
@@ -1389,10 +1390,13 @@ struct FIQ2_XXS {
     fetch(L.rows, T.iq2xxs, 256);
     fetch(L.signs, T.ksign_sel, 128);
   }
-  static __device__ __forceinline__ void tables(const Tables& T, Local& L) {
-    fetch(L.scaled, T.iq2_scaled, 16);
+  static __device__ __forceinline__ void unit_tables(const Tables& T, Local& L) {
     fetch(L.rows, T.iq2xxs, 256);
     fetch(L.signs, T.ksign_sel, 128);
+  }
+  static __device__ __forceinline__ void tables(const Tables& T, Local& L) {
+    fetch(L.scaled, T.iq2_scaled, 16);
+    unit_tables(T, L);
   }
   struct Raw {
     uint32_t own[kOwn];
@@ -1471,10 +1475,13 @@ struct FIQ2_XS {
     fetch(L.rows, T.iq2xs, 512);
     fetch(L.signs, T.ksign_sel, 128);
   }
-  static __device__ __forceinline__ void tables(const Tables& T, Local& L) {
-    fetch(L.scaled, T.iq2_scaled + 16, 16);
+  static __device__ __forceinline__ void unit_tables(const Tables& T, Local& L) {
     fetch(L.rows, T.iq2xs, 512);
     fetch(L.signs, T.ksign_sel, 128);
+  }
+  static __device__ __forceinline__ void tables(const Tables& T, Local& L) {
+    fetch(L.scaled, T.iq2_scaled + 16, 16);
+    unit_tables(T, L);
   }
   struct Raw {
     uint32_t own[kOwn], scales[2];
@@ -1559,9 +1566,10 @@ struct FIQ2_S {
     uint32_t rows[1024];
   };
   static __device__ __forceinline__ void q8_tables(const Tables& T, Q8Local& L) { fetch(L.rows, T.iq2s, 1024); }
+  static __device__ __forceinline__ void unit_tables(const Tables& T, Local& L) { fetch(L.rows, T.iq2s, 1024); }
   static __device__ __forceinline__ void tables(const Tables& T, Local& L) {
     fetch(L.scaled, T.iq2_scaled + 32, 16);
-    fetch(L.rows, T.iq2s, 1024);
+    unit_tables(T, L);
   }
   struct Raw {
     uint32_t own[kOwn], tail[4];  // a quarter's row and sign bytes; the block's qh and scales
@@ -1657,10 +1665,13 @@ struct FIQ3_XXS {
     uint2 signs[128];
     uint16_t rows[256];
   };
-  static __device__ __forceinline__ void tables(const Tables& T, Local& L) {
-    fetch(L.scaled, T.iq3xxs_scaled, 16);
+  static __device__ __forceinline__ void unit_tables(const Tables& T, Local& L) {
     fetch(L.signs, T.ksign_hi, 128);
     fetch(L.rows, T.iq3xxs, 256);
+  }
+  static __device__ __forceinline__ void tables(const Tables& T, Local& L) {
+    fetch(L.scaled, T.iq3xxs_scaled, 16);
+    unit_tables(T, L);
   }
   // The tables of the kernel that keeps the round's rows in dynamic shared memory (k_round_blocks_split): a row
   // byte with its four sign bits (bit b: value b negative) -> the four values, signed: codes() through one load (16 KB;
@@ -1676,14 +1687,16 @@ struct FIQ3_XXS {
     }
   }
   // Compact 1 KB shared table for Q8 codes / unit_codes (dense & MoE round kernels): unsigned 4-byte magnitude rows
-  // with inline negate_bits4 (replaces Local's 1.8 KB signs+rows+pick path).
-  struct Q8Local {
+  // from T.iq3xxs_signed_rows[0..255] with inline 4-ALU sign negation (negate_bits4), replacing Local's 1.8 KB
+  // signs+rows+pick path.
+  struct UnitLocal {
     uint32_t u32_rows[256];
   };
-  static __device__ __forceinline__ void q8_tables(const Tables& T, Q8Local& L) {
-    for (int i = threadIdx.x; i < 256; i += blockDim.x)
-      L.u32_rows[i] = pick(T.iq3_s8[0][0], T.iq3_s8[0][1], T.iq3xxs[i]);
+  using Q8Local = UnitLocal;
+  static __device__ __forceinline__ void unit_tables(const Tables& T, UnitLocal& L) {
+    fetch(L.u32_rows, T.iq3xxs_signed_rows, 256);
   }
+  static __device__ __forceinline__ void q8_tables(const Tables& T, Q8Local& L) { unit_tables(T, L); }
   struct Raw {
     uint32_t own[kOwn];  // a quarter's 16 row bytes and two words of signs and s
   };
@@ -1731,7 +1744,7 @@ struct FIQ3_XXS {
     w[0] = L.signed_rows[(rows & 0xFFu) | (signs & 15u) << 8];
     w[1] = L.signed_rows[((rows >> 8) & 0xFFu) | (signs >> 4) << 8];
   }
-  static __device__ __forceinline__ void codes(const Tables&, const Q8Local& L, const Lane& n, int G, uint32_t* w) {
+  static __device__ __forceinline__ void codes(const Tables&, const UnitLocal& L, const Lane& n, int G, uint32_t* w) {
     const uint32_t rows = n.rows[G], code = (n.aux[G] >> n.sign) & 127u;
     const uint32_t signs = code | (__popc(code) & 1u) << 7;
     w[0] = negate_bits4(L.u32_rows[rows & 0xFFu], signs & 15u);
@@ -1756,7 +1769,7 @@ struct FIQ3_XXS {
       w[2 * j + 1] = negate_where(pick(T.iq3_s8[0][0], T.iq3_s8[0][1], L.rows[(rows >> 8) & 0xFFu]), signs.y);
     }
   }
-  static __device__ __forceinline__ void unit_codes(const Tables&, const Q8Local& L, const Unit& u, int,
+  static __device__ __forceinline__ void unit_codes(const Tables&, const UnitLocal& L, const Unit& u, int,
                                                     uint32_t* w) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -1803,13 +1816,15 @@ struct FIQ3_S {
   }
   // Compact 2 KB shared table for Q8 codes / unit_codes (dense & MoE round kernels): unsigned 4-byte magnitude rows
   // with inline negate_bits4 (replaces Local's 3.3 KB scaled+signs+rows+pick path).
-  struct Q8Local {
+  struct UnitLocal {
     uint32_t u32_rows[512];
   };
-  static __device__ __forceinline__ void q8_tables(const Tables& T, Q8Local& L) {
+  using Q8Local = UnitLocal;
+  static __device__ __forceinline__ void unit_tables(const Tables& T, UnitLocal& L) {
     for (int i = threadIdx.x; i < 512; i += blockDim.x)
       L.u32_rows[i] = pick(T.iq3_s8[1][0], T.iq3_s8[1][1], T.iq3s[i]);
   }
+  static __device__ __forceinline__ void q8_tables(const Tables& T, Q8Local& L) { unit_tables(T, L); }
   struct Raw {
     uint32_t own[kOwn], ninth[2], scales;  // a quarter's 16 row bytes and 8 sign bytes; the block's qh and scales
   };

@@ -296,6 +296,8 @@ int main(int argc, char** argv) {
     constexpr uint64_t kDropInPublish = 512ull * kMiB;
     static uint64_t s_free_vram = kInitialFree;
     static uint64_t s_drop_vram = 0;
+    static uint64_t session_pin = 0, session_target = 0;
+    static int memory_reads = 0;
     static auto demand_for = [](const flyx_seq_layout* layout) -> uint64_t {
       if (!layout || layout->max_ctx <= 0) return 0;
       const int64_t eff = layout->demand_end > 0
@@ -311,6 +313,7 @@ int main(int argc, char** argv) {
     const auto orig_place_weights = probe.place_weights;
 
     probe.memory = [](flyx_bmodel*, flyx_memory_info* out) {
+      ++memory_reads;
       *out = {};
       out->total = kTotalVram;
       out->free = s_free_vram;
@@ -323,8 +326,7 @@ int main(int argc, char** argv) {
       out->paged = 1;
       out->device = 0;
       out->unpaged_device = 0;
-      out->host = 0;
-      out->pinned = 0;
+      out->host = out->pinned = session_pin;
       out->host_mapped = 0;
       out->demand_device = demand_for(layout);
       return 0;
@@ -337,15 +339,15 @@ int main(int argc, char** argv) {
       size->paged = 1;
       size->device = 0;
       size->unpaged_device = 0;
-      size->host = 0;
-      size->pinned = 0;
+      size->host = size->pinned = session_pin;
       size->host_mapped = 0;
       size->demand_device = demand_for(layout);
       for (int32_t i = 0; i < std::min(n, size->n_kv_home); ++i) homes[i] = FLYX_KV_HOME_PAGED;
       return 0;
     };
-    probe.kv_pool_usage = [](flyx_bmodel*, uint64_t, int64_t, flyx_kv_pool_usage* out) {
+    probe.kv_pool_usage = [](flyx_bmodel*, uint64_t session, int64_t end, flyx_kv_pool_usage* out) {
       *out = {};
+      if (session && end) out->demand_target = session_target;
       return 0;
     };
     probe.place_weights = [](flyx_bmodel* m, const flyx_res_layout* layout) {
@@ -383,6 +385,14 @@ int main(int argc, char** argv) {
         s_free_vram -= 512 * kMiB;
         check(!follows(*e), "the budget stays where the context served would not fit the memory left");
         check(e->fits_shared_kv(baseline_ctx, nullptr, {}, &fc), "  and the context is still admitted");
+        Session session(e.get());
+        check(session.init(&err), "session after a refused shrink: " + err);
+        exec::UnifiedExecutionLoop loop;
+        loop.bind(e->make_unified_loop_context(session.plan_session_id(), 40), unified_session_binding(*e, session, 0));
+        const auto epoch = e->decode_state_epoch();
+        const auto prompt = e->make_unified_work_batch(40, 0, false, session.plan_session_id());
+        check(loop.prepare_step(prompt).ok && e->decode_state_epoch() == epoch,
+              "a prompt does not retry a refused full-context solve before the next poll");
       }
     }
 
@@ -398,8 +408,14 @@ int main(int argc, char** argv) {
       check(ok, "load at half the context: " + err);
       if (ok) {
         Engine::KvForecast fc{};
-        s_free_vram -= 128 * kMiB;
-        check(!follows(*e), "what flyx's own allocations take moves no budget");
+        // The first poll is due immediately after load. A preview must leave it for the first reply.
+        s_free_vram -= 512 * kMiB;
+        exec::PrefillPreview initial_preview;
+        const auto step = Generation::preview_prefill(*e, 40, initial_preview);
+        check(step.ok && !e->device_budget_moved(), "preview leaves the decode budget alone: " + step.error);
+        s_free_vram += 384 * kMiB;
+        memory_reads = 0;
+        check(!e->follow_device_memory() && memory_reads == 1, "the first reply polls and ignores a small drop");
         s_free_vram -= 512 * kMiB;
         check(follows(*e), "the budget follows what other programs took");
         check(e->fits_shared_kv(half.max_ctx, nullptr, {}, &fc), "  and the context served is still admitted");
@@ -408,7 +424,149 @@ int main(int argc, char** argv) {
         check(!follows(*e), "  once");
         s_free_vram += 512 * kMiB;
         check(follows(*e), "the budget follows what they gave back");
+        e->decode_home_solved();
+
+        // Memory falls between the reply's poll and its prompt. The prompt sees it first. The round must
+        // not ask the backend for the pages the prompt just gave up, even on a hit for the old decode layout.
+        Session session(e.get());
+        check(session.init(&err), "session for a budget change during prefill: " + err);
+        const auto id = session.plan_session_id();
+        exec::UnifiedExecutionLoop loop;
+        auto ctx = e->make_unified_loop_context(id, 40);
+        uint64_t quoted = 0;
+        ctx.snapshot_state = [&, snapshot = ctx.snapshot_state](const plan::WorkBatch& work) {
+          auto state = snapshot(work);
+          if (!work.is_decode_round) quoted = state.decode_budgets.value().device_bytes;
+          return state;
+        };
+        loop.bind(ctx, unified_session_binding(*e, session, 0));
+        const auto prompt = e->make_unified_work_batch(40, 0, false, id);
+        const auto round = e->make_unified_work_batch(1, 40, true, id);
+        const auto ceiling = [&] { return loop.plan_request(round).state.budgets.device_bytes; };
+        const uint64_t before = ceiling();
+        s_free_vram -= 512 * kMiB;
+        exec::PrefillPreview preview;
+        check(loop.prepare_step(prompt, {}, &preview).ok && ceiling() == before && !e->device_budget_moved(),
+              "a preview cannot change the loaded budget");
+        memory_reads = 0;
+        const auto pass = loop.prepare_step(prompt);
+        check(pass.ok, "prompt with less device room: " + pass.error);
+        check(memory_reads == 1, "one device reading for the prompt and its return to decode");
+        check(quoted == before - 512 * kMiB && ceiling() == quoted && e->device_budget_moved(),
+              "the prompt prices the return and the round binds on the same reduced budget");
+        static uint64_t published = 0;
+        const auto enter = probe.enter_decode;
+        probe.enter_decode = [](flyx_bmodel* m, const flyx_res_pass_plan* plan) {
+          published = plan->device_budget_bytes;
+          return host->enter_decode(m, plan);
+        };
+        const auto decoded = loop.prepare_step(round);
+        probe.enter_decode = enter;
+        check(decoded.ok && memory_reads == 1, "decode uses the new ceiling without another poll: " + decoded.error);
+        check(published == quoted + e->decode_pool_fragment_room() + decoded.plan.lent_graph_bytes,
+              "the backend gets the reduced ceiling with the round's own pool and graph room");
+        e->decode_home_solved();
+        s_free_vram += 512 * kMiB;
+        check(loop.prepare_step(prompt).ok && ceiling() == before - 512 * kMiB && !e->device_budget_moved(),
+              "a prompt cannot grow the decode budget before its next poll");
+        check(follows(*e) && ceiling() == before, "a later poll restores the old ceiling");
+        e->decode_home_solved();
+
+        // The same change between two passes, after the planner chose the split. Only the actual bind
+        // can change the budget, even if compilation of the second pass sees the smaller reading.
+        auto split = prompt;
+        split.prefill_passes = plan::PrefillPassInputs{.end = 40, .explicit_chunk = 24};
+        s_free_vram -= 128 * kMiB;
+        const auto first = loop.prepare_step(split);
+        check(first.ok && first.passes && first.passes->passes() == 2 && ceiling() == before,
+              "the first pass ignores small changes in free memory: " + first.error);
+        if (first.passes && first.passes->passes() == 2) {
+          plan::PrefillPassCursor cursor{first.passes->first().end(), 1};
+          plan::PrefillPass pass2;
+          check(first.passes->next(&cursor, &pass2), "the split covers the rest of the prompt");
+          const auto work = e->make_unified_work_batch(pass2.rows, pass2.pos, false, id);
+          s_free_vram -= 384 * kMiB;
+          {
+            auto ahead = loop.compile_prefill_pass_ahead(work, first.plan, pass2, *first.passes);
+            check(!e->plan_allocator().ahead_joined(), "the narrower tail starts its own compilation");
+            check(!e->device_budget_moved() && ceiling() == before, "compiling a pass cannot move the budget");
+          }
+          memory_reads = 0;
+          const auto second = loop.prepare_prefill_pass(work, first.plan, pass2, *first.passes);
+          check(second.ok && memory_reads == 1 && ceiling() == before - 512 * kMiB,
+                "a later pass follows a drop with its own single reading: " + second.error);
+        }
       }
+    }
+
+    // The live reading already accounts for sessions opened beyond the one committed at load.
+    if (baseline_ctx > 0) {
+      const auto host_pinned = probe.host_pinned;
+      static uint64_t used = 0;
+      session_pin = 64 * kMiB;
+      probe.host_pinned = [](uint64_t* usage, uint64_t* cap) {
+        *usage = used;
+        *cap = 1024 * kMiB;
+        return 0;
+      };
+      os::ScopedHostMemoryForTest memory([] {
+        os::HostMemory hm{};
+        hm.total = hm.host_total = 8192 * kMiB;
+        hm.available = hm.host_available = 4096 * kMiB - used;
+        return hm;
+      });
+      s_free_vram = kInitialFree;
+      EngineOptions opts = auto_opts;
+      opts.ctx_max = false;
+      opts.max_ctx = baseline_ctx * 3 / 8;
+      opts.ram_reserve = 0;
+      opts.host_reserved = 0;
+      const auto verify = [&] {
+        auto e = std::make_unique<Engine>();
+        err.clear();
+        const bool ok = e->load(argv[1], opts, &err, /*session_limit=*/0);
+        check(ok, "load for an extra session: " + err);
+        if (!ok) return;
+        Session a(e.get()), b(e.get());
+        const bool both = a.init(&err) && b.init(&err);
+        check(both, "open a session past the committed one: " + err);
+        if (!both) return;
+        used = 2 * session_pin;
+        const auto id = a.plan_session_id();
+        exec::UnifiedExecutionLoop loop;
+        loop.bind(e->make_unified_loop_context(id, 40), unified_session_binding(*e, a, 0));
+        const auto round = e->make_unified_work_batch(1, 40, true, id);
+        const auto before = loop.plan_request(round).state.budgets;
+        s_free_vram -= 512 * kMiB;
+        const auto pass = loop.prepare_step(e->make_unified_work_batch(40, 0, false, id));
+        const auto after = loop.plan_request(round).state.budgets;
+        check(pass.ok && e->device_budget_moved(), "shrink with an extra session: " + pass.error);
+        check(before.pinned_bytes == 1024 * kMiB - used && after.pinned_bytes == before.pinned_bytes,
+              "the extra session's pinned memory is charged once across a move");
+        check(after.ram_bytes == before.ram_bytes, "the extra session's RAM is charged once across a move");
+
+        // Both requests were admitted before either mapped any K/V. One full context still fits after
+        // the drop but the two requests together would not.
+        e->decode_home_solved();
+        s_free_vram = kInitialFree;
+        check(follows(*e), "restore the budget before admitting both requests");
+        e->decode_home_solved();
+        Engine::KvForecast first, next;
+        check(e->fits_shared_kv(opts.max_ctx, nullptr, {}, &first), "admit the first long request");
+        first.session_id = id;
+        session_target = first.demand_device;
+        const auto together = [&] { return e->fits_shared_kv(opts.max_ctx, &b, {first}, &next, &b.plan()); };
+        check(together(), "admit the second long request beside the first");
+        e->set_running_kv_check(together);
+        s_free_vram -= before.device_bytes * 2 / 5;
+        const auto prompt = loop.prepare_step(e->make_unified_work_batch(40, 0, false, id));
+        check(prompt.ok && together() && !e->device_budget_moved(), "a move must preserve both admissions");
+        e->set_running_kv_check({});
+        check(follows(*e) && !together(), "the same drop fits one request when the other ends");
+      };
+      verify();
+      probe.host_pinned = host_pinned;
+      session_pin = session_target = 0;
     }
 
     // 2. --ctx max with 512 MiB drop during place_weights: must reconcile down and pass fits_shared_kv.

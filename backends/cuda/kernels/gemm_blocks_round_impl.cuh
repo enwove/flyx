@@ -1019,7 +1019,7 @@ static_assert(SplitLayout<FQ6_K, 16, true>::kLocalBytes == 0, "Q6_K Q8 split use
 static_assert(SplitLayout<FQ3_K, 16, true>::kLocalBytes == 0, "Q3_K Q8 split uses 0 B local table");
 static_assert(SplitLayout<FQ2_K, 16, true>::kLocalBytes == 0, "Q2_K Q8 split uses 0 B local table");
 static_assert(SplitLayout<FQ8_0, 16, true>::kLocalBytes == 0, "Q8_0 Q8 split uses 0 B local table");
-static_assert(Q8LocalOf<FIQ3_XXS>::kBytes == 1024, "IQ3_XXS Q8Local is 1 KB");
+static_assert(Q8LocalOf<FIQ3_XXS>::kBytes == 1024, "IQ3_XXS Q8Local is 1 KB UnitLocal");
 static_assert(Q8LocalOf<FIQ3_S>::kBytes == 2048, "IQ3_S Q8Local is 2 KB u32_rows");
 static_assert(Q8LocalOf<FIQ2_S>::kBytes == 4096, "IQ2_S Q8Local is 4 KB rows (no signs table)");
 static_assert(SplitLayout<FQ4_K, 16, true>(17408).bytes == 87808, "Q4_K R=16 K=17408 split SMEM");
@@ -1763,7 +1763,7 @@ struct WarpsType<FIQ2_XS> {
     f[1] = r.d0 * float(2 * (sc >> 4) + 1), m[1] = 0.f;
   }
 };
-// IQ3_XXS: quad-cooperative row loads + 128-bit aux broadcast, decoded with 1 KB Q8Local + negate_bits4.
+// IQ3_XXS: quad-cooperative row loads + 128-bit aux broadcast, decoded with 1 KB UnitLocal + negate_bits4.
 template <>
 struct WarpsType<FIQ3_XXS> {
   static constexpr bool kTakes = true, kRows8t = true, kUsesLocal = true;

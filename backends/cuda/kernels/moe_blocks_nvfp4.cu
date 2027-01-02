@@ -31,8 +31,8 @@ struct FNvfp4Planes {
   static constexpr bool kHeadInScales = true;     // a unit reads its two scales (block_unit passes their word)
   static constexpr bool kNoLocalTable = true;     // register prmt.b32 decode: no shared tables or barrier
   static constexpr bool kNoExternalScale = true;  // unit() already carries both e4m3 scales in Unit::s
-  using Q8Local = Q8EmptyLocal;
-  static __device__ __forceinline__ void q8_tables(const Tables&, Q8EmptyLocal&) {}
+  struct Local {};
+  static __device__ __forceinline__ void tables(const Tables&, Local&) {}
   struct Unit {
     uint32_t q[4];
     uint32_t s;
@@ -88,15 +88,22 @@ void nvfp4_q8_gu(const MoeGateUp& p, const MoeScratch* sc, const MoeBlockRun& ru
   // SwiGLU and gate|up biases on NVFP4 planes in q8 rounds
   if (p.fuse_act && !moe_act_base(p.act))
     throw std::logic_error("moe_gate_up: NVFP4 rounds in 8 bits with the clamped SwiGLU or gate|up biases");
-  const MoeDp4aCall a = moe_dp4a_call(p, *sc, run.exact_situ);
-  if (p.fuse_act) launch_dp4a_q8<F, true, false>(a, p.rows, p.top_k, run, L, p.out, p.ld_out, p.out16);
-  else launch_dp4a_q8<F, false, false>(a, p.rows, p.top_k, run, L, p.out, p.ld_out);
+  const Tables T = block_tables();
+  if (p.fuse_act)
+    launch_dp4a_q8<F, true, false>(run.dp4a, T, W, p.I, p.K, p.eidx, p.rows, p.top_k, p.act, p.out, p.ld_out, sc,
+                                   run.max_tiles, L, p.out16, run.exact_situ, p.bank, p.up());
+  else
+    launch_dp4a_q8<F, false, false>(run.dp4a, T, W, p.I, p.K, p.eidx, p.rows, p.top_k, p.act, p.out, p.ld_out, sc,
+                                    run.max_tiles, L, nullptr, false, p.bank);
 }
 
-// Two units of each column ahead at 2 to 16 rows where the GPU's own table says (KernelOptions::moe_gu_units2).
 void nvfp4_q8_gu_q8out(const MoeGateUp& p, const MoeScratch* sc, const MoeBlockRun& run, const Launch& L) {
-  if (opts(L).moe_gu_units2) launch_dp4a_q8out<F, 2>(p, sc, run, L);
-  else launch_dp4a_q8out<F>(p, sc, run, L);
+  // A lane's units in flight: two at one row (BT == 1 runs 2-pass C = 1 with cached activations and pure-register U = 2
+  // prefetch hiding K = 2048 DRAM/PCIe latency); at 2 to 16 rows two where the GPU's own table says
+  // (KernelOptions::moe_gu_units2, 128-reg cap), else one (<= 64 regs/thread, 2 CTAs/SM, 0 spills across BT = 1/2/4).
+  // A lane sums the same units in the same order either way: the same bits.
+  if (opts(L).moe_gu_units2) launch_dp4a_q8_q8out<F, 2, 2>(p, sc, run, L);
+  else launch_dp4a_q8_q8out<F, 2, 1>(p, sc, run, L);
 }
 
 // down_buf's pairs: the weighted sum after it adds the down biases.
@@ -105,7 +112,9 @@ bool nvfp4_q8_down(const MoeDown& p, const MoeScratch* sc, const MoeBlockRun& ru
       sc->q8_capacity() < size_t(p.rows) * size_t(p.top_k) * size_t(p.K) ||
       (p.rows > 1 && (!sc->tasks || run.max_tiles <= 0)))
     throw std::logic_error("moe_down: NVFP4 rounds in 8 bits take staged rows on the dp4a tile");
-  launch_dp4a_q8<F, false, true>(moe_dp4a_call(p, *sc), p.rows, p.top_k, run, L, sc->down_buf, p.H);
+  launch_dp4a_q8<F, false, true>(run.dp4a, block_tables(), p.W, p.H, p.K, p.eidx, p.rows, p.top_k, MoeAct{},
+                                 sc->down_buf, p.H, sc, run.max_tiles, L, nullptr, false, p.bank, nullptr,
+                                 run.preload);
   return true;
 }
 

@@ -97,13 +97,14 @@ plan::PlanRequest active_decode_request(const LoopContext& ctx, const interfaces
 }
 
 struct PrefillBudgetScopeGuard {
-  const std::function<void(bool)>& set_scope;
-  bool entered = false;
-  PrefillBudgetScopeGuard(const std::function<void(bool)>& fn, bool enable) : set_scope(fn), entered(enable && fn) {
-    if (entered) set_scope(true);
+  const LoopContext& ctx;
+  bool entered;
+  PrefillBudgetScopeGuard(const LoopContext& c, plan::WorkBatch& work, bool preview)
+      : ctx(c), entered(!work.is_decode_round && c.prefill_budget_scope) {
+    if (entered) ctx.prefill_budget_scope(&work, preview);
   }
   ~PrefillBudgetScopeGuard() {
-    if (entered) set_scope(false);
+    if (entered) ctx.prefill_budget_scope(nullptr, false);
   }
 };
 
@@ -390,8 +391,8 @@ PreparedStep UnifiedExecutionLoop::solve_step(const plan::WorkBatch& work,
   if (std::string why = freeze_split_limits(read_limits, &preq.work); !why.empty()) return refused(std::move(why));
 
   // What the solve's candidate shapes and the first pass's bind ask of the OS and the driver is captured once.
-  const PrefillBudgetScopeGuard prefill_budget_scope(ctx_.set_prefill_budget_scope, !work.is_decode_round);
-  if (!live) live = ctx_.snapshot_state ? ctx_.snapshot_state(work) : plan::RuntimeStateSnapshot{};
+  const PrefillBudgetScopeGuard prefill_budget_scope(ctx_, preq.work, preview != nullptr);
+  if (!live) live = ctx_.snapshot_state ? ctx_.snapshot_state(preq.work) : plan::RuntimeStateSnapshot{};
   preq.state = *live;
   // A decode layout is first solved from the bound layout's own facts, as without the cache: where it is the bound
   // one, the round runs on it and what the rounds exchanged stays the backend's to tell (each ask waits for every round
@@ -536,7 +537,9 @@ PreparedExecution UnifiedExecutionLoop::prepare_prefill_pass(const plan::WorkBat
   }
   sync_session(work, &bound_model_.session);
   steady_decode_.reset();
-  return ctx_.allocator->prepare(prefill_pass_request(work, solved, pass, split, bound_model_));
+  auto actual = work;
+  const PrefillBudgetScopeGuard scope(ctx_, actual, /*preview=*/false);
+  return ctx_.allocator->prepare(prefill_pass_request(actual, solved, pass, split, bound_model_));
 }
 
 bool UnifiedExecutionLoop::pass_matches(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,

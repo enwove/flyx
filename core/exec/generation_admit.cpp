@@ -202,6 +202,8 @@ bool Generation::admit(bool wait) {
   request_started_ = api_->request_boundary != nullptr;
   // Penalties count the reply's tokens, and a reply starts here with none.
   if (req_.shows_output() && !penalize(nullptr, 0)) return false;
+  // Poll once per reply, before either replay or prefill can solve a layout. A preview never admits a request.
+  if (e_->unified_loop_available()) memory_moved_ = e_->follow_device_memory();
   int reused = pos_;
   bool replayed = false;
   if (reused == n_) {
